@@ -105,6 +105,20 @@ pub enum Middleware {
     Hook(HookMiddleware)
 }
 
+/// Internal pre-compiled middleware entry stored in `App.middlewares` with pre-joined/pre-validated headers.
+priv enum CompiledMiddleware {
+    RequestId(CompiledRequestId)
+    Logger(LoggerConfig)
+    Cors(CompiledCors)
+    BodyLimit(BodyLimitConfig)
+    RateLimit(CompiledRateLimit)
+    Timeout(TimeoutConfig)
+    Secure(CompiledSecure)
+    BasicAuth(BasicAuthConfig)
+    KeyAuth(KeyAuthConfig)
+    Custom(CustomMiddleware)
+    Hook(HookMiddleware)
+}
 /// Maximum number of pre-composed wrapping middleware steps held inline on the stack in `Next`.
 pub const MAX_PURE_CHAIN: u64 = 16u64
 
@@ -220,6 +234,7 @@ priv struct PipelineBeforeState {
     executed_len: u64
     custom_steps: [PureStep; 16]
     custom_len: u64
+    has_hook_after: bool
     active_timeout: Option<TimeoutConfig>
     timeout_start_ns: u64
     req_method: http.Method
@@ -230,7 +245,7 @@ priv struct PipelineBeforeState {
 }
 
 priv fn run_before_phase(
-    registry: [Middleware],
+    registry: [CompiledMiddleware],
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     chain: [u32],
@@ -245,6 +260,7 @@ priv fn run_before_phase(
     let executed_len: u64 = 0u64
     let custom_steps: [PureStep; 16] = [PureStep.Empty; 16]
     let custom_len: u64 = 0u64
+    let has_hook_after = false
     let active_timeout: Option<TimeoutConfig> = .None
     let timeout_start_ns: u64 = 0u64
     let early_result: Option<Result<Response, HttpError>> = .None
@@ -256,9 +272,9 @@ priv fn run_before_phase(
             continue
         }
         match registry[mid] {
-            .RequestId(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    let _ = request_id_before(cfg, req_id_counters, mut c)
+            .RequestId(comp) => {
+                if !should_skip(comp.cfg.skipper, c) {
+                    let _ = request_id_before_compiled(comp, req_id_counters, mut c)
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep { mw_id: mid_u32, start_ns: 0u64, rate_decision: .None }
                         executed_len += 1u64
@@ -283,12 +299,12 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Cors(cfg) => {
-                if !should_skip(cfg.skipper, c) {
+            .Cors(comp) => {
+                if !should_skip(comp.cfg.skipper, c) {
                     if req_origin is .None {
                         req_origin = c.header("Origin")
                     }
-                    if cors_preflight_check(cfg, c) is .Some(preflight_res) {
+                    if cors_preflight_check_compiled(comp, c) is .Some(preflight_res) {
                         early_result = .Some(.Ok(move preflight_res))
                         break
                     }
@@ -306,9 +322,9 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .RateLimit(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    let dec = rate_limit_check(cfg, rate_tables, c)
+            .RateLimit(comp) => {
+                if !should_skip(comp.cfg.skipper, c) {
+                    let dec = rate_limit_check(comp.cfg, rate_tables, c)
                     match dec {
                         .Allowed { .. } => {
                             if executed_len < MAX_EXECUTED_STEPS {
@@ -343,8 +359,8 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Secure(cfg) => {
-                if !should_skip(cfg.skipper, c) {
+            .Secure(comp) => {
+                if !should_skip(comp.cfg.skipper, c) {
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep { mw_id: mid_u32, start_ns: 0u64, rate_decision: .None }
                         executed_len += 1u64
@@ -378,6 +394,7 @@ priv fn run_before_phase(
                             break
                         },
                         .Ok(.None) => {
+                            has_hook_after = true
                             if executed_len < MAX_EXECUTED_STEPS {
                                 executed[executed_len] = ExecutedStep { mw_id: mid_u32, start_ns: 0u64, rate_decision: .None }
                                 executed_len += 1u64
@@ -405,6 +422,7 @@ priv fn run_before_phase(
         executed_len,
         custom_steps,
         custom_len,
+        has_hook_after,
         active_timeout: move active_timeout,
         timeout_start_ns,
         req_method,
@@ -415,25 +433,48 @@ priv fn run_before_phase(
     }
 }
 
+priv struct TerminalMeta {
+    route_id: u32
+    route_pattern: str
+    request_id: str
+    request_id_header: str
+    req_path: str
+}
+
 priv fn run_terminal_pure_or_dispatch(
     custom_steps: [PureStep; 16],
     custom_len: u64,
+    has_hook_after: bool,
     move c: Context,
     slot: Option<HandlerSlot>,
     openapi_cache: Option<OpenApiCache>,
     not_found_allow: u16,
     is_405: bool,
-) -> (Context, Result<Response, HttpError>) needs { Dispatch } {
+) -> (TerminalMeta, Result<Response, HttpError>) needs { Dispatch } {
     if slot is .Some(.StaticAsset { kind }) {
-        return (move c, serve_openapi_asset(openapi_cache, kind))
+        let meta = TerminalMeta {
+            route_id: c.route_id(),
+            route_pattern: if has_hook_after { c.route_pattern().to_owned() } else { "" },
+            request_id: c.request_id_cloned(),
+            request_id_header: c.request_id_header_cloned(),
+            req_path: if has_hook_after { c.path() } else { "" },
+        }
+        return (move meta, serve_openapi_asset(openapi_cache, kind))
     }
 
     if custom_len > 0u64 {
         let term = match slot {
             .Some(.Pure { run }) => PureTerminal.Handler(run),
             .Some(.Service { .. }) | .Some(.StaticAsset { .. }) => {
+                let meta = TerminalMeta {
+                    route_id: c.route_id(),
+                    route_pattern: c.route_pattern().to_owned(),
+                    request_id: c.request_id_cloned(),
+                    request_id_header: c.request_id_header_cloned(),
+                    req_path: c.path(),
+                }
                 return (
-                    move c,
+                    move meta,
                     .Err(HttpError.internal_error("Custom fn(Next) middleware cannot wrap a Dispatch route; use Hook or built-in middleware")),
                 )
             },
@@ -446,45 +487,69 @@ priv fn run_terminal_pure_or_dispatch(
         let next = Next.from_steps(custom_steps, custom_len, term)
         let rid = c.request_id_cloned()
         let rid_hdr = c.request_id_header_cloned()
-        let rpat = c.route_pattern().to_owned()
+        let rpat = if has_hook_after { c.route_pattern().to_owned() } else { "" }
+        let rpath = c.path()
         let route_id = c.route_id()
         let res = next.call(move c)
-        let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
-        return (move snap, move res)
+        let meta = TerminalMeta { route_id, route_pattern: move rpat, request_id: move rid, request_id_header: move rid_hdr, req_path: move rpath }
+        return (move meta, move res)
     }
 
     match slot {
         .Some(.Pure { run }) => {
             let rid = c.request_id_cloned()
             let rid_hdr = c.request_id_header_cloned()
-            let rpat = c.route_pattern().to_owned()
+            let rpat = if has_hook_after { c.route_pattern().to_owned() } else { "" }
+            let rpath = if has_hook_after { c.path() } else { "" }
             let route_id = c.route_id()
             let res = run(move c)
-            let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
-            (move snap, move res)
+            let meta = TerminalMeta { route_id, route_pattern: move rpat, request_id: move rid, request_id_header: move rid_hdr, req_path: move rpath }
+            (move meta, move res)
         },
         .Some(.Service { id }) => {
             let res = try Dispatch.handle(id, mut c)
-            (move c, move res)
+            let is_err = res is .Err(_)
+            let meta = TerminalMeta {
+                route_id: c.route_id(),
+                route_pattern: if has_hook_after || is_err { c.route_pattern().to_owned() } else { "" },
+                request_id: c.request_id_cloned(),
+                request_id_header: c.request_id_header_cloned(),
+                req_path: if has_hook_after || is_err { c.path() } else { "" },
+            }
+            (move meta, move res)
         },
         .Some(.StaticAsset { kind }) => {
-            (move c, serve_openapi_asset(openapi_cache, kind))
+            let meta = TerminalMeta {
+                route_id: c.route_id(),
+                route_pattern: "",
+                request_id: c.request_id_cloned(),
+                request_id_header: c.request_id_header_cloned(),
+                req_path: "",
+            }
+            (move meta, serve_openapi_asset(openapi_cache, kind))
         },
         .None => {
+            let meta = TerminalMeta {
+                route_id: c.route_id(),
+                route_pattern: "",
+                request_id: c.request_id_cloned(),
+                request_id_header: c.request_id_header_cloned(),
+                req_path: c.path(),
+            }
             let err = if is_405 {
                 HttpError.method_not_allowed(format_allow_header(not_found_allow))
             } else {
                 HttpError.not_found("not found")
             }
-            (move c, .Err(move err))
+            (move meta, .Err(move err))
         },
     }
 }
 
 priv fn finalize_response_and_unwind(
-    registry: [Middleware],
+    registry: [CompiledMiddleware],
     executed: [ExecutedStep],
-    move c: Context,
+    move meta: TerminalMeta,
     move result: Result<Response, HttpError>,
     req_method: http.Method,
     req_path: str,
@@ -492,19 +557,20 @@ priv fn finalize_response_and_unwind(
     req_origin: Option<str>,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
-) -> (Context, Response) needs { std.Log } {
-    let rid = c.request_id_cloned()
-    let rid_hdr = c.request_id_header_cloned()
-    let rpat = c.route_pattern().to_owned()
-    let route_id = c.route_id()
+) -> Response needs { std.Log } {
+    let rid = meta.request_id
+    let rid_hdr = meta.request_id_header
+    let rpat = meta.route_pattern
+    let route_id = meta.route_id
+    let eff_path = if !meta.req_path.is_empty() { meta.req_path } else { req_path.clone() }
 
-    let (mut_ctx, resp, error_code) = match move result {
-        .Ok(r) => (move c, move r, ""),
+    let (resp, error_code) = match move result {
+        .Ok(r) => (move r, ""),
         .Err(err) => {
             let code = err.code.clone()
-            let err_resp = error_handler(move err, move c, debug)
-            let snap = context_snapshot(route_id, rpat.clone(), rid.clone(), rid_hdr.clone(), false)
-            (move snap, move err_resp, move code)
+            let err_ctx = context_snapshot(route_id, rpat.clone(), rid.clone(), rid_hdr.clone(), false, eff_path)
+            let err_resp = error_handler(move err, move err_ctx, debug)
+            (move err_resp, move code)
         },
     }
 
@@ -519,19 +585,19 @@ priv fn finalize_response_and_unwind(
             continue
         }
         match registry[mid] {
-            .RequestId(cfg) => {
-                resp = request_id_after(cfg, rid, move resp)
+            .RequestId(comp) => {
+                resp = request_id_after_compiled(comp, rid, move resp)
             },
-            .Cors(cfg) => {
-                resp = cors_apply_response(cfg, req_origin, move resp)
+            .Cors(comp) => {
+                resp = cors_apply_response_compiled(comp, req_origin, move resp)
             },
-            .RateLimit(_) => {
+            .RateLimit(comp) => {
                 if step.rate_decision is .Some(dec) {
-                    resp = rate_limit_apply_headers(dec, move resp)
+                    resp = rate_limit_apply_headers_compiled(comp, dec, move resp)
                 }
             },
-            .Secure(cfg) => {
-                resp = secure_apply(cfg, move resp)
+            .Secure(comp) => {
+                resp = secure_apply_compiled(comp, move resp)
             },
             .Logger(cfg) => {
                 logger_finish(
@@ -563,13 +629,13 @@ priv fn finalize_response_and_unwind(
         }
     }
 
-    (move mut_ctx, move resp)
+    move resp
 }
 
 /// Executes the pre-composed middleware pipeline without requiring `std.tasks.Tasks`.
 /// Enforces cooperative `Timeout` checks after completion; use `execute_pipeline_tasks` for preemptive `with_timeout`.
 priv fn execute_pipeline(
-    registry: [Middleware],
+    registry: [CompiledMiddleware],
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     chain: [u32],
@@ -580,14 +646,24 @@ priv fn execute_pipeline(
     is_405: bool,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
-) -> (Context, Response) needs { Dispatch, std.Log } {
+) -> Response needs { Dispatch, std.Log } {
     let st = run_before_phase(registry, req_id_counters, rate_tables, chain, move c)
-    let (after_ctx, res) = match move st.early_result {
-        .Some(early) => (move st.ctx, move early),
+    let (meta, res) = match move st.early_result {
+        .Some(early) => {
+            let m = TerminalMeta {
+                route_id: st.ctx.route_id(),
+                route_pattern: if st.has_hook_after { st.ctx.route_pattern().to_owned() } else { "" },
+                request_id: st.ctx.request_id_cloned(),
+                request_id_header: st.ctx.request_id_header_cloned(),
+                req_path: st.ctx.path(),
+            }
+            (move m, move early)
+        },
         .None => {
             let (hc, hres) = run_terminal_pure_or_dispatch(
                 st.custom_steps,
                 st.custom_len,
+                st.has_hook_after,
                 move st.ctx,
                 slot,
                 openapi_cache,
@@ -608,7 +684,7 @@ priv fn execute_pipeline(
     finalize_response_and_unwind(
         registry,
         st.executed[0..st.executed_len],
-        move after_ctx,
+        move meta,
         move res,
         st.req_method,
         st.req_path,
@@ -623,19 +699,26 @@ priv fn run_timed_service(
     base_ctx: Context,
     handler_id: u32,
     timeout_ms: i64,
-) -> Result<(Context, Result<Response, HttpError>), std.tasks.Timeout> needs { Dispatch, std.tasks.Tasks } {
+) -> Result<(TerminalMeta, Result<Response, HttpError>), std.tasks.Timeout> needs { Dispatch, std.tasks.Tasks } {
     try {
         with_timeout(std.time.millis(timeout_ms)) {
             let arm_ctx = base_ctx.clone()
             let res = try Dispatch.handle(handler_id, mut arm_ctx)
-            (move arm_ctx, move res)
+            let m = TerminalMeta {
+                route_id: arm_ctx.route_id(),
+                route_pattern: arm_ctx.route_pattern().to_owned(),
+                request_id: arm_ctx.request_id_cloned(),
+                request_id_header: arm_ctx.request_id_header_cloned(),
+                req_path: arm_ctx.path(),
+            }
+            (move m, move res)
         }
     }
 }
 
 /// Executes the pre-composed middleware pipeline with true preemptive `with_timeout` via `std.tasks.Tasks`.
 priv fn execute_pipeline_tasks(
-    registry: [Middleware],
+    registry: [CompiledMiddleware],
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     chain: [u32],
@@ -646,13 +729,14 @@ priv fn execute_pipeline_tasks(
     is_405: bool,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
-) -> (Context, Response) needs { Dispatch, std.Log, std.tasks.Tasks } {
+) -> Response needs { Dispatch, std.Log, std.tasks.Tasks } {
     let PipelineBeforeState {
         ctx: base_ctx,
         executed,
         executed_len,
         custom_steps,
         custom_len,
+        has_hook_after,
         active_timeout,
         timeout_start_ns,
         req_method,
@@ -662,24 +746,47 @@ priv fn execute_pipeline_tasks(
         early_result,
     } = run_before_phase(registry, req_id_counters, rate_tables, chain, move c)
 
-    let (after_ctx, res) = match move early_result {
-        .Some(early) => (move base_ctx, move early),
+    let (meta, res) = match move early_result {
+        .Some(early) => {
+            let m = TerminalMeta {
+                route_id: base_ctx.route_id(),
+                route_pattern: if has_hook_after { base_ctx.route_pattern().to_owned() } else { "" },
+                request_id: base_ctx.request_id_cloned(),
+                request_id_header: base_ctx.request_id_header_cloned(),
+                req_path: base_ctx.path(),
+            }
+            (move m, move early)
+        },
         .None => match active_timeout {
             .Some(tcfg) => {
                 if tcfg.timeout_ms <= 0 {
-                    (move base_ctx, Result<Response, HttpError>.Err(HttpError.gateway_timeout(tcfg.message)))
+                    let m = TerminalMeta {
+                        route_id: base_ctx.route_id(),
+                        route_pattern: base_ctx.route_pattern().to_owned(),
+                        request_id: base_ctx.request_id_cloned(),
+                        request_id_header: base_ctx.request_id_header_cloned(),
+                        req_path: base_ctx.path(),
+                    }
+                    (move m, Result<Response, HttpError>.Err(HttpError.gateway_timeout(tcfg.message)))
                 } else {
                     match slot {
                         .Some(.Service { id }) if custom_len == 0u64 => {
                             let rid = base_ctx.request_id_cloned()
                             let rid_hdr = base_ctx.request_id_header_cloned()
                             let rpat = base_ctx.route_pattern().to_owned()
+                            let rpath = base_ctx.path()
                             let route_id = base_ctx.route_id()
                             match run_timed_service(base_ctx, id, tcfg.timeout_ms) {
                                 .Ok(pair) => pair,
                                 .Err(_) => {
-                                    let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
-                                    (move snap, Result<Response, HttpError>.Err(HttpError.gateway_timeout(tcfg.message)))
+                                    let m = TerminalMeta {
+                                        route_id,
+                                        route_pattern: move rpat,
+                                        request_id: move rid,
+                                        request_id_header: move rid_hdr,
+                                        req_path: move rpath,
+                                    }
+                                    (move m, Result<Response, HttpError>.Err(HttpError.gateway_timeout(tcfg.message)))
                                 },
                             }
                         },
@@ -687,6 +794,7 @@ priv fn execute_pipeline_tasks(
                             let (hc, hres) = run_terminal_pure_or_dispatch(
                                 custom_steps,
                                 custom_len,
+                                has_hook_after,
                                 move base_ctx,
                                 slot,
                                 openapi_cache,
@@ -706,6 +814,7 @@ priv fn execute_pipeline_tasks(
             .None => run_terminal_pure_or_dispatch(
                 custom_steps,
                 custom_len,
+                has_hook_after,
                 move base_ctx,
                 slot,
                 openapi_cache,
@@ -717,7 +826,7 @@ priv fn execute_pipeline_tasks(
     finalize_response_and_unwind(
         registry,
         executed[0..executed_len],
-        move after_ctx,
+        move meta,
         move res,
         req_method,
         req_path,

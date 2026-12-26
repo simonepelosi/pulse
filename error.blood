@@ -1,7 +1,15 @@
 namespace pulse
 
+/// Single field validation failure carried inside `ValidationError` and structured `HttpError` envelopes.
+@derive(std.Json, Eq, Show)
+pub struct FieldError {
+    pub field: str
+    pub code: str
+    pub message: str
+}
+
 /// Structured HTTP error carrying status code, machine-readable error code,
-/// client-safe message, and server-only internal diagnostic detail.
+/// client-safe message, optional structured field errors, and server-only internal diagnostic detail.
 ///
 /// `internal` is NEVER serialized to clients unless `App` debug mode is explicitly enabled.
 @derive(Eq, Show)
@@ -13,6 +21,7 @@ pub struct HttpError {
     pub allow: str = ""
     pub retry_after: Option<u64> = .None
     pub www_authenticate: str = ""
+    pub fields: Vec<FieldError> = []
 }
 
 impl http.Status for HttpError {
@@ -46,6 +55,11 @@ pub fn HttpError.with_retry_after(move e: HttpError, secs: u64) -> HttpError {
 /// Attaches a `WWW-Authenticate` challenge header (used by `401 Unauthorized`).
 pub fn HttpError.with_www_authenticate(move e: HttpError, challenge: str) -> HttpError {
     HttpError { www_authenticate: challenge.clone(), ..e }
+}
+
+/// Attaches structured per-field validation errors serialized in client error envelopes.
+pub fn HttpError.with_fields(move e: HttpError, move fields: Vec<FieldError>) -> HttpError {
+    HttpError { fields: move fields, ..e }
 }
 
 /// `400 Bad Request` error constructor.
@@ -214,12 +228,14 @@ pub fn to_http_error<E: IntoHttpError>(move e: E) -> HttpError {
 }
 
 /// Default client-facing JSON error body:
-/// `{ "error": { "code": "...", "message": "...", "request_id": "..." } }`
+/// `{ "error": { "code": "...", "message": "...", "request_id": "...", "fields"?: [...] } }`
 @derive(std.Json, Eq, Show)
 pub struct ErrorBody {
     pub code: str
     pub message: str
     pub request_id: str
+    @std.Json(omit_empty)
+    pub fields: Vec<FieldError> = []
 }
 
 /// Outer JSON envelope for production error responses (never includes `internal`).
@@ -235,12 +251,55 @@ pub struct DebugErrorBody {
     pub message: str
     pub request_id: str
     pub internal: str
+    @std.Json(omit_empty)
+    pub fields: Vec<FieldError> = []
 }
 
 /// Outer JSON envelope for debug-mode error responses.
 @derive(std.Json, Eq, Show)
 pub struct DebugErrorEnvelope {
     pub error: DebugErrorBody
+}
+
+/// RFC 9457 Problem Details payload (`application/problem+json`).
+@derive(std.Json, Eq, Show)
+pub struct ProblemDetails {
+    pub r#type: str = "about:blank"
+    pub title: str
+    pub status: u16
+    pub detail: str
+    pub instance: str = ""
+    pub code: str
+    pub request_id: str = ""
+    @std.Json(omit_empty)
+    pub fields: Vec<FieldError> = []
+    @std.Json(omit_empty)
+    pub internal: str = ""
+}
+
+priv fn apply_error_protocol_headers(
+    move resp: Response,
+    allow: str,
+    retry_after: Option<u64>,
+    www_authenticate: str,
+    rid_header: str,
+    rid: str,
+) -> Response {
+    if !allow.is_empty() {
+        resp = resp.with_header("Allow", allow)
+    }
+    if retry_after is .Some(secs) {
+        let s: str = ""
+        std.text.push_u64(mut s, secs)
+        resp = resp.with_header("Retry-After", s)
+    }
+    if !www_authenticate.is_empty() {
+        resp = resp.with_header("WWW-Authenticate", www_authenticate)
+    }
+    if !rid.is_empty() {
+        resp = resp.with_header(rid_header, rid)
+    }
+    resp
 }
 
 /// Default global error handler producing the structured JSON envelope and protocol headers
@@ -255,6 +314,7 @@ pub fn default_error_handler(move err: HttpError, move c: Context, debug: bool) 
                 message: err.message,
                 request_id: rid.clone(),
                 internal: err.internal,
+                fields: move err.fields,
             },
         }
         http.Response.json(err.status, env)
@@ -264,25 +324,47 @@ pub fn default_error_handler(move err: HttpError, move c: Context, debug: bool) 
                 code: err.code,
                 message: err.message,
                 request_id: rid.clone(),
+                fields: move err.fields,
             },
         }
         http.Response.json(err.status, env)
     }
 
-    let resp = Response.from_raw(move raw)
-    if !err.allow.is_empty() {
-        resp = resp.with_header("Allow", err.allow)
+    apply_error_protocol_headers(
+        Response.from_raw(move raw),
+        err.allow,
+        err.retry_after,
+        err.www_authenticate,
+        rid_header,
+        rid,
+    )
+}
+
+/// Opt-in RFC 9457 `application/problem+json` error handler (`app.set_error_handler(pulse.problem_details_error_handler)`).
+/// Preserves protocol headers and never exposes `internal` unless `debug` is explicitly enabled.
+pub fn problem_details_error_handler(move err: HttpError, move c: Context, debug: bool) -> Response {
+    let rid = c.request_id_cloned()
+    let rid_header = c.request_id_header_cloned()
+    let inst = c.path()
+    let internal_out = if debug { err.internal } else { "" }
+    let body = ProblemDetails {
+        r#type: "about:blank",
+        title: http.reason(err.status),
+        status: err.status,
+        detail: err.message,
+        instance: move inst,
+        code: err.code,
+        request_id: rid.clone(),
+        fields: move err.fields,
+        internal: move internal_out,
     }
-    if err.retry_after is .Some(secs) {
-        let s: str = ""
-        std.text.push_u64(mut s, secs)
-        resp = resp.with_header("Retry-After", s)
-    }
-    if !err.www_authenticate.is_empty() {
-        resp = resp.with_header("WWW-Authenticate", err.www_authenticate)
-    }
-    if !rid.is_empty() {
-        resp = resp.with_header(rid_header, rid)
-    }
-    resp
+    let raw = http.Response.json(err.status, body).with_content_type("application/problem+json")
+    apply_error_protocol_headers(
+        Response.from_raw(move raw),
+        err.allow,
+        err.retry_after,
+        err.www_authenticate,
+        rid_header,
+        rid,
+    )
 }

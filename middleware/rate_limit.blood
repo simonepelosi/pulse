@@ -31,6 +31,34 @@ pub struct RateLimitConfig {
     priv table_idx: u32 = 0u32
 }
 
+priv struct CompiledRateLimit {
+    cfg: RateLimitConfig
+    limit_header_line: str
+}
+
+priv fn next_pow2(v: u64) -> u64 {
+    let p: u64 = 8u64
+    while p < v && p < 1_048_576u64 {
+        p = p << 1u64
+    }
+    p
+}
+
+priv fn compile_rate_limit(move cfg: RateLimitConfig, table_idx: u32) -> CompiledRateLimit {
+    let eff_burst = if cfg.burst == 0u64 {
+        1u64
+    } else if cfg.burst > MAX_BURST_TOKENS {
+        MAX_BURST_TOKENS
+    } else {
+        cfg.burst
+    }
+    let lim_line = "X-RateLimit-Limit: $eff_burst\r\n"
+    CompiledRateLimit {
+        cfg: RateLimitConfig { table_idx, ..cfg },
+        limit_header_line: move lim_line,
+    }
+}
+
 /// Default `RateLimitConfig` (10 req/s, burst 20, 256 SipHash-keyed lock-free slots, IP key extractor).
 pub fn RateLimitConfig.default() -> RateLimitConfig {
     RateLimitConfig.new(10u64, 20u64)
@@ -89,13 +117,14 @@ pub fn RateLimitConfig.with_skipper(
 /// zero-copy lock-free 64-bit CAS updates.
 pub struct RateLimitTable {
     priv epoch_ns: u64
+    priv mask: u64
     priv tags: Vec<std.sync.Atomic<u64>>
     priv states: Vec<std.sync.Atomic<u64>>
 }
 
-/// Allocates a new `RateLimitTable` sized for `cfg.slot_count`.
+/// Allocates a new `RateLimitTable` sized to the next power of two >= `cfg.slot_count` for O(1) bitmask indexing.
 pub fn RateLimitTable.new(cfg: RateLimitConfig) -> RateLimitTable {
-    let eff = if cfg.slot_count < 8u64 { 8u64 } else { cfg.slot_count }
+    let eff = next_pow2(if cfg.slot_count < 8u64 { 8u64 } else { cfg.slot_count })
     let tags = Vec.with_capacity<std.sync.Atomic<u64>>(eff)
     let states = Vec.with_capacity<std.sync.Atomic<u64>>(eff)
     for _ in 0u64..eff {
@@ -104,6 +133,7 @@ pub fn RateLimitTable.new(cfg: RateLimitConfig) -> RateLimitTable {
     }
     RateLimitTable {
         epoch_ns: std.perf.now_ns(),
+        mask: eff - 1u64,
         tags: move tags,
         states: move states,
     }
@@ -148,7 +178,8 @@ pub fn RateLimitTable.check_at(
     let raw_key: [u8] = key
     let raw_hash = cfg.hash_key.hash13(raw_key)
     let tag = if raw_hash == 0u64 { 1u64 } else { raw_hash }
-    let base = tag % n
+    let mask = table.mask
+    let base = tag & mask
 
     let now_ms = if now_ns >= table.epoch_ns {
         (now_ns - table.epoch_ns) / 1_000_000u64
@@ -165,7 +196,7 @@ pub fn RateLimitTable.check_at(
     let probe_count = if n < PROBE_LIMIT { n } else { PROBE_LIMIT }
 
     for step in 0u64..probe_count {
-        let idx = (base + step) % n
+        let idx = (base + step) & mask
         let cur_tag = tags[idx].load(std.sync.Ordering.Acquire)
         if cur_tag == tag {
             target_idx = idx
@@ -274,12 +305,27 @@ pub fn rate_limit_check(
 pub fn rate_limit_apply_headers(dec: RateLimitDecision, move res: Response) -> Response {
     match dec {
         .Allowed { remaining, limit } => {
+            if res.raw.headers.is_empty() {
+                return response_with_prevalidated_headers(move res, "X-RateLimit-Limit: $limit\r\nX-RateLimit-Remaining: $remaining\r\n")
+            }
             let s_lim: str = ""
             std.text.push_u64(mut s_lim, limit)
             let s_rem: str = ""
             std.text.push_u64(mut s_rem, remaining)
             res.with_header("X-RateLimit-Limit", s_lim)
                 .with_header("X-RateLimit-Remaining", s_rem)
+        },
+        .Denied { .. } => res,
+    }
+}
+
+priv fn rate_limit_apply_headers_compiled(comp: CompiledRateLimit, dec: RateLimitDecision, move res: Response) -> Response {
+    match dec {
+        .Allowed { remaining, limit } => {
+            if !comp.limit_header_line.is_empty() && res.raw.headers.is_empty() {
+                return response_with_prevalidated_headers(move res, "${comp.limit_header_line}X-RateLimit-Remaining: $remaining\r\n")
+            }
+            rate_limit_apply_headers(RateLimitDecision.Allowed { remaining, limit }, move res)
         },
         .Denied { .. } => res,
     }

@@ -479,6 +479,27 @@ test "middleware: CORS origins, wildcard+credentials refusal, method check, Vary
     let r_wc = test_app(move app_w).get("/data").header("Origin", "https://attacker.test").send()?
     assert r_wc.header("Access-Control-Allow-Origin") == .None
     assert r_wc.header("Access-Control-Allow-Credentials") == .None
+
+    // Group-scoped CORS handles OPTIONS preflight even without registering an explicit OPTIONS route
+    let app_grp = pulse.new()
+    let grp_cors = app_grp.register_mw(Middleware.Cors(CorsConfig {
+        allow_origins: ["https://spa.example.com"],
+        allow_methods: ["GET", "POST"],
+        ..CorsConfig.default()
+    }))
+    let _ = app_grp.group("/api") { mut api =>
+        api.use_mw(grp_cors)
+        let _ = api.post("/orders", h_ok_path)
+    }?
+    let tg = test_app(move app_grp)
+    let g_pre = tg.send(
+        TestRequest.options("/api/orders")
+            .header("Origin", "https://spa.example.com")
+            .header("Access-Control-Request-Method", "POST"),
+    )?
+    assert g_pre.status() == 204u16
+    assert g_pre.header("Access-Control-Allow-Origin") == .Some("https://spa.example.com")
+    assert g_pre.header("Access-Control-Allow-Methods") == .Some("GET, POST")
 }
 
 test "middleware: BodyLimit rejects oversized payloads with 413 and configures ServeOptions" {

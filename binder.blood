@@ -1,13 +1,5 @@
 namespace pulse
 
-/// Single field validation failure returned inside `ValidationError`.
-@derive(std.Json, Eq, Show)
-pub struct FieldError {
-    pub field: str
-    pub code: str
-    pub message: str
-}
-
 /// Structured validation failure mapping to `422 Unprocessable Entity` via `IntoHttpError`.
 @derive(std.Json, Eq, Show)
 pub struct ValidationError {
@@ -70,7 +62,7 @@ impl IntoHttpError for ValidationError {
             }
             out
         }
-        HttpError.new(422u16, "VALIDATION_ERROR", msg)
+        HttpError.new(422u16, "VALIDATION_ERROR", msg).with_fields(move e.fields)
     }
 }
 
