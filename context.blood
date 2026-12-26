@@ -75,6 +75,53 @@ pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response {
     Response { raw: http.Response.json(status, value) }
 }
 
+/// Builds a JSON response directly from pre-serialized JSON text without re-encoding.
+pub fn Response.json_raw(status: u16, move raw_json: str) -> Response {
+    Response { raw: http.Response.text(status, move raw_json).with_content_type("application/json") }
+}
+
+/// Builds a pretty-printed JSON response serialized with `std.Json` and `std.json.format_pretty`.
+pub fn Response.json_pretty<T: std.Json>(status: u16, value: T) -> Response {
+    let compact = std.json.encode(value)
+    let pretty = match try std.json.format_pretty(compact) {
+        .Ok(p) => move p,
+        .Err(_) => move compact,
+    }
+    Response.json_raw(status, move pretty)
+}
+
+priv fn sanitize_disposition_filename(filename: str) -> str {
+    let raw: [u8] = filename
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '"' || b == '\\' || b == '\r' || b == '\n' || b < 0x20u8 || b == 0x7Fu8 {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a binary file download response with `Content-Disposition: attachment; filename="..."`.
+pub fn Response.attachment(filename: str, content_type: str, move bytes: Vec<u8>) -> Response {
+    let safe_name = sanitize_disposition_filename(filename)
+    Response.blob(200u16, content_type, move bytes)
+        .with_header("Content-Disposition", "attachment; filename=\"$safe_name\"")
+}
+
+/// Builds an inline binary file response with `Content-Disposition: inline; filename="..."`.
+pub fn Response.inline_file(filename: str, content_type: str, move bytes: Vec<u8>) -> Response {
+    let safe_name = sanitize_disposition_filename(filename)
+    Response.blob(200u16, content_type, move bytes)
+        .with_header("Content-Disposition", "inline; filename=\"$safe_name\"")
+}
+
+/// Pluggable HTML/template renderer service used by `Context.render` (Echo `e.Renderer` parity).
+pub shareable service Renderer {
+    fn render(name: str, data_json: str) -> str fails { HttpError }
+}
+
 /// Builds a plain-text (`text/plain; charset=utf-8`) response.
 pub fn Response.text(status: u16, move body: str) -> Response {
     Response { raw: http.Response.text(status, move body) }
@@ -478,6 +525,129 @@ pub fn Context.query(c: Context, name: str) -> Option<str> {
     .None
 }
 
+/// Returns the first decoded value for query parameter `name`, or `default_val` if absent.
+pub fn Context.query_or(c: Context, name: str, default_val: str) -> str {
+    c.query(name) ?? default_val.clone()
+}
+
+/// Returns all decoded values for repeated query parameter `name` (e.g. `?tag=a&tag=b`) in wire order.
+pub fn Context.query_all(c: Context, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = c.req.query()
+    let n = raw.len()
+    if n == 0u64 {
+        return out
+    }
+    let pos: u64 = 0u64
+    while pos <= n {
+        let amp = std.bytes.find_byte(raw, pos, n, '&')
+        if amp > pos {
+            let eq = std.bytes.find_byte(raw, pos, amp, '=')
+            let key_end = if eq < amp { eq } else { amp }
+            let k = percent_decode_form_bytes(raw[pos..key_end])
+            if k == name {
+                if eq < amp {
+                    out.push(percent_decode_form_bytes(raw[(eq + 1u64)..amp]))
+                } else {
+                    out.push("")
+                }
+            }
+        }
+        if amp >= n {
+            break
+        }
+        pos = amp + 1u64
+    }
+    out
+}
+
+/// Returns all request header values matching `name` (ASCII case-insensitive) in wire order.
+pub fn Context.headers_all(c: Context, name: str) -> Vec<str> {
+    let target = ascii_lower_str(name)
+    let out: Vec<str> = []
+    for pair in c.headers_all_pairs() {
+        if pair.0 == target {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
+/// Returns the request `Host` header value (or `""` if absent).
+pub fn Context.host(c: Context) -> str {
+    c.req.header("Host") ?? ""
+}
+
+/// Returns `"https"` or `"http"` (honoring `X-Forwarded-Proto` only when `trust_proxy` is enabled).
+pub fn Context.scheme(c: Context) -> str {
+    if c.proxy_cfg.trust_proxy {
+        if c.req.header("X-Forwarded-Proto") is .Some(proto) {
+            let clean = proto.trim()
+            if clean.eq_ignore_ascii_case("https") {
+                return "https"
+            }
+            if clean.eq_ignore_ascii_case("http") {
+                return "http"
+            }
+        }
+    }
+    "http"
+}
+
+/// Returns true when the resolved request scheme is `"https"`.
+pub fn Context.is_tls(c: Context) -> bool {
+    c.scheme() == "https"
+}
+
+/// Returns true when `X-Requested-With: XMLHttpRequest` is present (Echo `c.IsWebSocket` / AJAX ergonomics).
+pub fn Context.is_ajax(c: Context) -> bool {
+    match c.req.header("X-Requested-With") {
+        .Some(v) => v.trim().eq_ignore_ascii_case("XMLHttpRequest"),
+        .None => false,
+    }
+}
+
+/// Negotiates the best matching media type from `offers` against the client's `Accept` header
+/// per RFC 9110 §12.5.1 (respecting `;q=` quality weights and exact > `type/*` > `*/*` specificity).
+/// Returns the first offer when no `Accept` header is sent, or `.None` if none is acceptable.
+pub fn Context.accepts(c: Context, offers: [str]) -> Option<str> {
+    if offers.is_empty() {
+        return .None
+    }
+    let .Some(accept_raw) = c.req.header("Accept") else {
+        return .Some(offers[0].clone())
+    }
+    let trimmed = accept_raw.trim()
+    if trimmed.is_empty() || trimmed == "*/*" {
+        return .Some(offers[0].clone())
+    }
+
+    let ranges = parse_accept_ranges(trimmed)
+    let best_idx: Option<u64> = .None
+    let best_q: u64 = 0u64
+    let best_spec: u8 = 0u8
+
+    for i in 0u64..offers.len() {
+        let offer = ascii_lower_str(offers[i]).trim()
+        let (q, spec) = best_accept_match(offer, ranges.view_of())
+        if q > 0u64 {
+            let better = match best_idx {
+                .None => true,
+                .Some(_) => q > best_q || (q == best_q && spec > best_spec),
+            }
+            if better {
+                best_idx = .Some(i)
+                best_q = q
+                best_spec = spec
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(offers[idx].clone()),
+        .None => .None,
+    }
+}
+
 /// OWS-trimmed UTF-8 value of the first request header named `name` (ASCII case-insensitive).
 pub fn Context.header(c: Context, name: str) -> Option<str> {
     c.req.header(name)
@@ -613,6 +783,35 @@ priv fn context_set_request_id_with_header(mut c: Context, id: str, header_name:
 /// Builds a JSON response (`application/json`).
 pub fn Context.json<T: std.Json>(_c: Context, status: u16, value: T) -> Response {
     Response.json(status, value)
+}
+
+/// Builds a JSON response directly from pre-serialized JSON text.
+pub fn Context.json_raw(_c: Context, status: u16, move raw_json: str) -> Response {
+    Response.json_raw(status, move raw_json)
+}
+
+/// Builds a pretty-printed JSON response (`application/json`).
+pub fn Context.json_pretty<T: std.Json>(_c: Context, status: u16, value: T) -> Response {
+    Response.json_pretty(status, value)
+}
+
+/// Builds a file download response (`Content-Disposition: attachment`).
+pub fn Context.attachment(_c: Context, filename: str, content_type: str, move bytes: Vec<u8>) -> Response {
+    Response.attachment(filename, content_type, move bytes)
+}
+
+/// Builds an inline file response (`Content-Disposition: inline`).
+pub fn Context.inline_file(_c: Context, filename: str, content_type: str, move bytes: Vec<u8>) -> Response {
+    Response.inline_file(filename, content_type, move bytes)
+}
+
+/// Renders template `name` with JSON-encoded `data` via the provided `pulse.Renderer` service.
+pub fn Context.render<T: std.Json>(_c: Context, status: u16, name: str, data: T) -> Response
+    needs { Renderer }
+    fails { HttpError }
+{
+    let markup = Renderer.render(name, std.json.encode(data))?
+    Response.html(status, move markup)
 }
 
 /// Builds a plain-text (`text/plain; charset=utf-8`) response.
@@ -801,6 +1000,101 @@ priv fn extract_xff_right_to_left(raw: str, cfg: TrustedProxyConfig) -> str {
     clean[0].clone()
 }
 
+
+priv struct AcceptRange {
+    media: str
+    q_milli: u64
+}
+
+priv fn parse_q_milli(val: str) -> u64 {
+    let raw: [u8] = val.trim()
+    let n = raw.len()
+    if n == 0u64 {
+        return 1000u64
+    }
+    if raw[0] == '1' {
+        return 1000u64
+    }
+    if raw[0] != '0' {
+        return 0u64
+    }
+    if n == 1u64 {
+        return 0u64
+    }
+    if raw[1] != '.' {
+        return 0u64
+    }
+    let acc: u64 = 0u64
+    let mult: u64 = 100u64
+    let i: u64 = 2u64
+    while i < n && mult >= 1u64 {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            break
+        }
+        acc += (b - '0').to_u64() * mult
+        mult = mult / 10u64
+        i += 1u64
+    }
+    acc
+}
+
+priv fn parse_accept_ranges(raw: str) -> Vec<AcceptRange> {
+    let out: Vec<AcceptRange> = []
+    for item in raw.split(",") {
+        let parts = item.split(";")
+        if parts.is_empty() {
+            continue
+        }
+        let media = ascii_lower_str(parts[0]).trim()
+        if media.is_empty() {
+            continue
+        }
+        let q: u64 = 1000u64
+        for idx in 1u64..parts.len() {
+            let p = parts[idx].trim()
+            if p.starts_with("q=") || p.starts_with("Q=") {
+                let pb: [u8] = p
+                q = parse_q_milli(std.text.from_utf8_lossy(pb[2..pb.len()]))
+                break
+            }
+        }
+        out.push(AcceptRange { media: move media, q_milli: q })
+    }
+    out
+}
+
+priv fn media_type_prefix(media: str) -> str {
+    let raw: [u8] = media
+    let slash = std.bytes.find_byte(raw, 0u64, raw.len(), '/')
+    if slash < raw.len() {
+        std.text.from_utf8_lossy(raw[0..slash])
+    } else {
+        media.clone()
+    }
+}
+
+priv fn best_accept_match(offer: str, ranges: [AcceptRange]) -> (u64, u8) {
+    let offer_type = media_type_prefix(offer)
+    let best_spec: u8 = 0u8
+    let best_q: u64 = 0u64
+    for r in ranges {
+        let spec: u8 = if r.media == offer {
+            3u8
+        } else if r.media.ends_with("/*") && media_type_prefix(r.media) == offer_type {
+            2u8
+        } else if r.media == "*/*" {
+            1u8
+        } else {
+            0u8
+        }
+        if spec > best_spec || (spec == best_spec && spec > 0u8 && r.q_milli > best_q) {
+            best_spec = spec
+            best_q = r.q_milli
+        }
+    }
+    (best_q, best_spec)
+}
 
 /// Total, panic-free query/form component decoder (`+` -> space, `%XX` -> byte, malformed kept verbatim).
 pub fn percent_decode_form_bytes(raw: [u8]) -> str {

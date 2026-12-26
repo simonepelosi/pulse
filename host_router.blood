@@ -1,0 +1,122 @@
+namespace pulse
+
+priv struct HostEntry {
+    pattern: str
+    is_wildcard: bool
+    suffix: str
+    app: App
+}
+
+/// Virtual-host / subdomain router dispatching requests across independent `pulse.App` instances
+/// based on the HTTP `Host` header (exact hostnames, `*.example.com` subdomain wildcards, and fallback).
+///
+/// Zero overhead on single-host apps (lives completely outside `pulse.App`).
+pub struct HostRouter {
+    priv hosts: Vec<HostEntry>
+    priv fallback: Option<App>
+}
+
+/// Creates an empty `HostRouter`.
+pub fn HostRouter.new() -> HostRouter {
+    HostRouter {
+        hosts: [],
+        fallback: .None,
+    }
+}
+
+priv fn normalize_host_header(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    if n == 0u64 {
+        return ""
+    }
+    // IPv6 host literal "[::1]:8080" -> "[::1]"
+    if bytes[0] == '[' {
+        let close = std.bytes.find_byte(bytes, 0u64, n, ']')
+        if close < n {
+            return ascii_lower_str(bytes[0..(close + 1u64)])
+        }
+        return ascii_lower_str(bytes)
+    }
+    let colon = std.bytes.find_byte(bytes, 0u64, n, ':')
+    ascii_lower_str(bytes[0..colon])
+}
+
+/// Registers an `App` for `host_pattern` (exact like `"api.example.com"` or wildcard `"*.example.com"`).
+pub fn HostRouter.host(mut hr: HostRouter, host_pattern: str, move app: App) {
+    let norm = normalize_host_header(host_pattern)
+    let is_wild = norm.starts_with("*.")
+    let sfx = if is_wild {
+        let b: [u8] = norm
+        std.text.from_utf8_lossy(b[1..b.len()])
+    } else {
+        ""
+    }
+    hr.hosts.push(HostEntry {
+        pattern: move norm,
+        is_wildcard: is_wild,
+        suffix: move sfx,
+        app: move app,
+    })
+}
+
+/// Registers a fallback `App` invoked when no host pattern matches the request's `Host` header.
+pub fn HostRouter.fallback(mut hr: HostRouter, move app: App) {
+    hr.fallback = .Some(move app)
+}
+
+priv fn HostRouter.resolve_index(hr: HostRouter, host: str) -> Option<u64> {
+    // Exact host match takes precedence over wildcard subdomain match.
+    for i in 0u64..hr.hosts.len() {
+        if !hr.hosts[i].is_wildcard && hr.hosts[i].pattern == host {
+            return .Some(i)
+        }
+    }
+    for i in 0u64..hr.hosts.len() {
+        if hr.hosts[i].is_wildcard && host.len() > hr.hosts[i].suffix.len() && host.ends_with(hr.hosts[i].suffix) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Dispatches one `http.Request` to the matching virtual host `App` (using `std.Log.Null`).
+pub fn HostRouter.handle_request(hr: HostRouter, mut req: http.Request) -> http.Response needs { Dispatch } {
+    provide { std.Log.Null } {
+        hr.handle_request_with_log(mut req)
+    }
+}
+
+/// Dispatches one `http.Request` to the matching virtual host `App`, forwarding `std.Log`.
+pub fn HostRouter.handle_request_with_log(hr: HostRouter, mut req: http.Request) -> http.Response
+    needs { Dispatch, std.Log }
+{
+    let host = match req.header("Host") {
+        .Some(h) => normalize_host_header(h),
+        .None => "",
+    }
+    if hr.resolve_index(host) is .Some(idx) {
+        return hr.hosts[idx].app.handle_request_with_log(mut req)
+    }
+    if hr.fallback is .Some(fb) {
+        return fb.handle_request_with_log(mut req)
+    }
+    let env = ErrorEnvelope {
+        error: ErrorBody {
+            code: "NOT_FOUND",
+            message: "unknown virtual host",
+            request_id: "",
+        },
+    }
+    http.Response.json(404u16, env)
+}
+
+/// Borrowing `http.App` layer over `view HostRouter` (for loopback testing & virtual-host servers).
+pub layer HostHttpView(hr: view HostRouter): http.App needs { Dispatch } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        hr.handle_request(mut req)
+    }
+}

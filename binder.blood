@@ -66,6 +66,120 @@ impl IntoHttpError for ValidationError {
     }
 }
 
+/// Typed parser trait for URL path parameters (`c.param_as<T>`) and query values (`c.query_as<T>`).
+pub trait FromParam {
+    fn from_param(raw: str) -> Self fails { HttpError }
+}
+
+/// Parses a string value into `T: FromParam` (failing with `400 HttpError` on invalid syntax or overflow).
+pub fn parse_param<T: FromParam>(raw: str) -> T fails { HttpError } {
+    FromParam.from_param(raw)?
+}
+
+impl FromParam for str {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        raw.clone()
+    }
+}
+
+impl FromParam for u64 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        try {
+            std.num.parse_u64(raw)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail HttpError.bad_request("invalid unsigned integer parameter '$raw'"),
+        }
+    }
+}
+
+impl FromParam for u32 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        let v: u64 = parse_param<u64>(raw)?
+        if v > 4_294_967_295u64 {
+            fail HttpError.bad_request("parameter '$raw' exceeds u32 range")
+        }
+        v.to_u32()
+    }
+}
+
+impl FromParam for u16 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        let v: u64 = parse_param<u64>(raw)?
+        if v > 65_535u64 {
+            fail HttpError.bad_request("parameter '$raw' exceeds u16 range")
+        }
+        v.to_u16()
+    }
+}
+
+impl FromParam for u8 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        let v: u64 = parse_param<u64>(raw)?
+        if v > 255u64 {
+            fail HttpError.bad_request("parameter '$raw' exceeds u8 range")
+        }
+        v.to_u8()
+    }
+}
+
+impl FromParam for i64 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        try {
+            std.num.parse_i64(raw)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail HttpError.bad_request("invalid signed integer parameter '$raw'"),
+        }
+    }
+}
+
+impl FromParam for i32 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        let v: i64 = parse_param<i64>(raw)?
+        if v < -2_147_483_648 || v > 2_147_483_647 {
+            fail HttpError.bad_request("parameter '$raw' exceeds i32 range")
+        }
+        v.to_i32()
+    }
+}
+
+impl FromParam for f64 {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        try {
+            std.num.parse_f64(raw)?
+        } catch {
+            std.Malformed { .. } => fail HttpError.bad_request("invalid floating-point parameter '$raw'"),
+        }
+    }
+}
+
+impl FromParam for bool {
+    fn from_param(raw: str) -> Self fails { HttpError } {
+        if raw.eq_ignore_ascii_case("true") || raw == "1" || raw.eq_ignore_ascii_case("yes") {
+            return true
+        }
+        if raw.eq_ignore_ascii_case("false") || raw == "0" || raw.eq_ignore_ascii_case("no") {
+            return false
+        }
+        fail HttpError.bad_request("invalid boolean parameter '$raw'")
+    }
+}
+
+/// Extracts and parses named path parameter `name` into `T: FromParam` (`400 Bad Request` on missing/invalid).
+pub fn Context.param_as<T: FromParam>(c: Context, name: str) -> T fails { HttpError } {
+    let .Some(raw) = c.param(name) else {
+        fail HttpError.bad_request("missing path parameter '$name'")
+    }
+    FromParam.from_param(raw)?
+}
+
+/// Extracts and parses optional query parameter `name` into `Option<T>` (`400` if present and invalid).
+pub fn Context.query_as<T: FromParam>(c: Context, name: str) -> Option<T> fails { HttpError } {
+    let .Some(raw) = c.query(name) else {
+        return .None
+    }
+    .Some(FromParam.from_param(raw)?)
+}
+
 /// Pluggable validation trait implemented by request DTOs.
 pub trait Validate {
     fn validate(v: Self) fails { ValidationError }

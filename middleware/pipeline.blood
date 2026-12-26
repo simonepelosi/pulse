@@ -35,6 +35,7 @@ pub struct PreFn {
 pub enum PreMiddleware {
     RemoveTrailingSlash(TrailingSlashConfig)
     AddTrailingSlash(TrailingSlashConfig)
+    CleanPath(CleanPathConfig)
     Rewrite(RewriteConfig)
     Custom(PreFn)
 }
@@ -48,6 +49,10 @@ pub fn PreMiddleware.apply(pm: PreMiddleware, move c: Context) -> (Context, PreO
         },
         .AddTrailingSlash(cfg) => {
             let out = apply_add_trailing_slash(cfg, c)
+            (move c, move out)
+        },
+        .CleanPath(cfg) => {
+            let out = apply_clean_path(cfg, c)
             (move c, move out)
         },
         .Rewrite(cfg) => {
@@ -450,6 +455,8 @@ priv fn run_terminal_pure_or_dispatch(
     openapi_cache: Option<OpenApiCache>,
     not_found_allow: u16,
     is_405: bool,
+    not_found_handler: Option<fn(move Context) -> Response>,
+    method_not_allowed_handler: Option<fn(move Context, move str) -> Response>,
 ) -> (TerminalMeta, Result<Response, HttpError>) needs { Dispatch } {
     if slot is .Some(.StaticAsset { kind }) {
         let meta = TerminalMeta {
@@ -536,12 +543,17 @@ priv fn run_terminal_pure_or_dispatch(
                 request_id_header: c.request_id_header_cloned(),
                 req_path: c.path(),
             }
-            let err = if is_405 {
-                HttpError.method_not_allowed(format_allow_header(not_found_allow))
-            } else {
-                HttpError.not_found("not found")
+            if is_405 {
+                let allow = format_allow_header(not_found_allow)
+                if method_not_allowed_handler is .Some(mh) {
+                    return (move meta, .Ok(mh(move c, move allow)))
+                }
+                return (move meta, .Err(HttpError.method_not_allowed(allow)))
             }
-            (move meta, .Err(move err))
+            if not_found_handler is .Some(nfh) {
+                return (move meta, .Ok(nfh(move c)))
+            }
+            (move meta, .Err(HttpError.not_found("not found")))
         },
     }
 }
@@ -644,6 +656,8 @@ priv fn execute_pipeline(
     openapi_cache: Option<OpenApiCache>,
     not_found_allow: u16,
     is_405: bool,
+    not_found_handler: Option<fn(move Context) -> Response>,
+    method_not_allowed_handler: Option<fn(move Context, move str) -> Response>,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
 ) -> Response needs { Dispatch, std.Log } {
@@ -669,6 +683,8 @@ priv fn execute_pipeline(
                 openapi_cache,
                 not_found_allow,
                 is_405,
+                not_found_handler,
+                method_not_allowed_handler,
             )
             let checked: Result<Response, HttpError> = match st.active_timeout {
                 .Some(tcfg) => if timeout_exceeded(tcfg, st.timeout_start_ns) {
@@ -727,6 +743,8 @@ priv fn execute_pipeline_tasks(
     openapi_cache: Option<OpenApiCache>,
     not_found_allow: u16,
     is_405: bool,
+    not_found_handler: Option<fn(move Context) -> Response>,
+    method_not_allowed_handler: Option<fn(move Context, move str) -> Response>,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
 ) -> Response needs { Dispatch, std.Log, std.tasks.Tasks } {
@@ -800,6 +818,8 @@ priv fn execute_pipeline_tasks(
                                 openapi_cache,
                                 not_found_allow,
                                 is_405,
+                                not_found_handler,
+                                method_not_allowed_handler,
                             )
                             let checked: Result<Response, HttpError> = if timeout_exceeded(tcfg, timeout_start_ns) {
                                 Result<Response, HttpError>.Err(HttpError.gateway_timeout(tcfg.message))
@@ -820,6 +840,8 @@ priv fn execute_pipeline_tasks(
                 openapi_cache,
                 not_found_allow,
                 is_405,
+                not_found_handler,
+                method_not_allowed_handler,
             ),
         },
     }

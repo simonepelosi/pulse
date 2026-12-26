@@ -129,6 +129,81 @@ priv fn match_rewrite_rule(rule: RewriteRule, path: str) -> Option<str> {
     }
 }
 
+/// Configuration for `CleanPath` pre-routing middleware normalizing `//`, `.`, and `..` segments.
+@derive(Copy)
+pub struct CleanPathConfig {
+    pub redirect_code: u16 = 0u16
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `CleanPathConfig` (in-place path cleaning, no redirect, no skipper).
+pub fn CleanPathConfig.default() -> CleanPathConfig {
+    CleanPathConfig {}
+}
+
+/// Normalizes a URL path by collapsing duplicate slashes and resolving `.` and `..` segments
+/// safely without escaping root `"/"`. Preserves a single trailing slash on non-root paths.
+pub fn clean_url_path(path: str) -> str {
+    let raw: [u8] = path
+    let n = raw.len()
+    if n == 0u64 {
+        return "/"
+    }
+    let trailing = n > 1u64 && raw[n - 1u64] == '/'
+    let stack: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && raw[pos] == '/' {
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let end = std.bytes.find_byte(raw, pos, n, '/')
+        let seg = std.text.from_utf8_lossy(raw[pos..end])
+        if seg == "." {
+            // Skip self segment
+        } else if seg == ".." {
+            if !stack.is_empty() {
+                let _ = stack.pop() ?? ""
+            }
+        } else {
+            stack.push(move seg)
+        }
+        pos = end
+    }
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 1u64)
+    for s in stack {
+        out.push_byte('/')
+        out.push_str(s)
+    }
+    if trailing {
+        out.push_byte('/')
+    }
+    out.into_str_lossy()
+}
+
+/// Applies `CleanPath` pre-routing normalization to `c`.
+pub fn apply_clean_path(cfg: CleanPathConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) {
+        return PreOutcome.Continue
+    }
+    let orig = c.path()
+    let cleaned = clean_url_path(orig)
+    if cleaned == orig {
+        return PreOutcome.Continue
+    }
+    if cfg.redirect_code >= 300u16 && cfg.redirect_code < 400u16 {
+        let loc = append_query_if_present(move cleaned, c)
+        PreOutcome.Respond { response: Response.redirect(cfg.redirect_code, loc) }
+    } else {
+        PreOutcome.Rewrite { path: move cleaned }
+    }
+}
+
 /// Applies the first matching rule in `RewriteConfig` to `c`.
 pub fn apply_rewrite(cfg: RewriteConfig, c: Context) -> PreOutcome {
     if should_skip(cfg.skipper, c) {
