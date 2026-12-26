@@ -1,0 +1,40 @@
+# Known Blood Pre-Alpha (`v0.0.23`) Limitations & Workarounds
+
+This document tracks genuine compiler or standard library constraints observed while building `pulse` on Blood `v0.0.23`, along with the idiomatic workarounds adopted.
+
+## 1. Stored Function Pointers (`fn(...)`) Cannot Capture, Declare `needs`/`fails`, or Carry `from {}`
+- **Observed compiler diagnostics:**
+  - `syntax_error` when writing `fails { E }`, `needs { S }`, or `from {}` on a stored `fn(...)` type.
+  - `second_class_closure` when storing a capturing closure or a `fails`/`needs`-declaring named function into a `fn(...)` field.
+  - `view_escapes` when calling a stored `fn(mut Ctx) -> Result<Response, HttpError>` read from a struct/`Vec` and returning its result without cloning.
+- **Idiomatic workaround:**
+  - Effectful handlers (`needs { ... }`) use Blood's native `service` + `layer` mechanism (`pulse.Dispatch` with explicit `from {}` and `fails { HttpError }`), achieving zero buffer copies and full effect polymorphism.
+  - Stateless pure handlers and custom pure middleware take owned `move Context` (and `move Next`) and return `Result<Response, HttpError>`, verified at `0` buffer copies.
+  - Built-in middlewares are stored as compact configuration enums pre-indexed per route, avoiding per-request closure allocation entirely.
+
+## 2. Traits Are Strictly Pure (No `needs` in Trait Impls) & No `dyn Trait`
+- **Observed compiler diagnostics:**
+  - `old_syntax: impl method cannot declare 'needs'; traits are strictly pure — use a 'service' and 'layer' for capability-bearing operations`.
+  - `unsupported_type` for `dyn Trait`.
+- **Idiomatic workaround:**
+  - Pure value-level abstractions (`IntoHttpError`, `Validate`, `ToSchema`, `FromParam`) use `trait`.
+  - Capability-bearing dispatch and server hooks (`pulse.Dispatch`, `http.App`, `std.Log`, `std.sys.Clock`, `std.tasks.Tasks`) use Blood `service` + `layer`.
+
+## 3. Open Callback Failure Rows (`fails E`) Cannot Be Caught Generically
+- **Observed compiler diagnostic:**
+  - `unhandled_failure: an open callback failure row (fails E) cannot be caught here: forward it with ?, or have the callback return Result<T, F> to handle the error as a value`.
+- **Idiomatic workaround:**
+  - Handlers declare concrete domain failure rows (`fails { UserError }`). Call sites convert to `Result<Response, E>` with Blood's built-in `try expr` and pass directly to `pulse.map_err<E: IntoHttpError>(try handler(c))?` or `pulse.adapt<E: IntoHttpError>(try handler(c))`.
+
+## 4. No In-Process Trap Recovery
+- **Language design:** Blood runtime traps (`bounds_check`, `integer_overflow`, `utf8_boundary`, etc.) cannot be caught in-process like Go panics.
+- **Idiomatic workaround:**
+  - No fake `Recover` middleware. All routing, percent-decoding, UTF-8 handling, header/query/form/JSON parsing, and middleware logic are written defensively to be total and trap-free against untrusted inputs.
+
+## 5. Stored Function Pointers (`fn(...)`) Are Not Structurally `Portable`
+- **Observed compiler diagnostic:**
+  - `worker_violation` when spawning a worker task (e.g., via `std.tasks.with_timeout`) while a `layer` holding `App` (which stores `fn(...)` pointers for skippers/handlers/custom hooks) is active on the enclosing `provide` stack.
+- **Idiomatic workaround:**
+  - `pulse.Dispatch` is declared `pub shareable service Dispatch` so user repositories and dispatch layers stay `Portable + Shareable`.
+  - Preemptive `Timeout` middleware (`App.handle_request_with_tasks`) executes directly without requiring a non-`Portable` `App`-holding layer on the `provide` stack; `TestApp.send_full` frames HTTP/1.1 directly through `pkg/http`'s wire parser/serializer so preemptive timeout tests run end-to-end under `std.tasks.PoolTasks`.
+  - In production sharded servers (`http.serve_sharded_until`), each shard worker runs its own single-threaded reactor / `http.Handler` or multi-process `SO_REUSEPORT` listener without shipping `fn`-bearing layers across task boundaries.
