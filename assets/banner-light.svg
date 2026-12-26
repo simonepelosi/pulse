@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" width="640" height="180" role="img" aria-label="pulse — Ultra-fast HTTP web framework for Blood">
+  <defs>
+    <linearGradient id="pulse-fill-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#be123c" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="pulse-stroke-light" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="100%" stop-color="#be123c"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Minimal geometric droplet + ECG mark -->
+  <g transform="translate(96, 94) scale(0.62)">
+    <path
+      d="M 0 -106 C 0 -106 76 -18 76 34 C 76 76 42 106 0 106 C -42 106 -76 76 -76 34 C -76 -18 0 -106 0 -106 Z"
+      fill="url(#pulse-fill-light)"
+      stroke="url(#pulse-stroke-light)"
+      stroke-width="7"
+      stroke-linejoin="round"
+    />
+    <polyline
+      points="-102,26 -42,26 -24,-8 -8,56 14,-48 32,42 46,26 102,26"
+      fill="none"
+      stroke="url(#pulse-stroke-light)"
+      stroke-width="9.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="14" cy="-48" r="7" fill="#0f172a" stroke="#be123c" stroke-width="3.5"/>
+  </g>
+
+  <!-- Wordmark + tagline -->
+  <text
+    x="194"
+    y="102"
+    font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif"
+    font-size="74"
+    font-weight="800"
+    letter-spacing="3"
+    fill="#0f172a"
+  >pulse</text>
+
+  <text
+    x="198"
+    y="134"
+    font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+    font-size="14.5"
+    font-weight="600"
+    letter-spacing="2.2"
+    fill="#475569"
+  >ULTRA-FAST HTTP FRAMEWORK FOR BLOOD</text>
+</svg>

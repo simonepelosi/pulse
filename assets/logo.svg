@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="pulse logo">
+  <defs>
+    <linearGradient id="pulse-fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff3b5c" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#dc2626" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="pulse-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff4d6d"/>
+      <stop offset="100%" stop-color="#e11d48"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(128, 134)">
+    <!-- Geometric blood droplet -->
+    <path
+      d="M 0 -106 C 0 -106 76 -18 76 34 C 76 76 42 106 0 106 C -42 106 -76 76 -76 34 C -76 -18 0 -106 0 -106 Z"
+      fill="url(#pulse-fill)"
+      stroke="url(#pulse-stroke)"
+      stroke-width="6.5"
+      stroke-linejoin="round"
+    />
+
+    <!-- Sharp ECG pulse line -->
+    <polyline
+      points="-102,26 -42,26 -24,-8 -8,56 14,-48 32,42 46,26 102,26"
+      fill="none"
+      stroke="url(#pulse-stroke)"
+      stroke-width="9"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Peak highlight node -->
+    <circle cx="14" cy="-48" r="6.5" fill="#ffffff" stroke="#e11d48" stroke-width="3.5"/>
+  </g>
+</svg>

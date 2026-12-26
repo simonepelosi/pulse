@@ -1,9 +1,19 @@
-# pulse
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+    <img alt="pulse — Ultra-fast HTTP framework for Blood" src="assets/banner-light.svg" width="540">
+  </picture>
+</p>
 
-[![Version](https://img.shields.io/badge/release-v0.1.0--alpha.1-blue.svg)](https://github.com/simonepelosi/pulse/releases/tag/v0.1.0-alpha.1)
-[![Blood](https://img.shields.io/badge/Blood-v0.0.23-crimson.svg)](https://github.com/anomalyco/blood)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Safety](https://img.shields.io/badge/std.Unsafe%20%2F%20FFI-zero-brightgreen.svg)](docs/rfc-001.md)
+<p align="center">
+  <a href="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/simonepelosi/pulse/actions/workflows/security.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/security.yml/badge.svg" alt="Security"></a>
+  <a href="https://github.com/simonepelosi/pulse/releases/tag/v0.1.0-alpha.1"><img src="https://img.shields.io/badge/release-v0.1.0--alpha.1-blue.svg" alt="Version"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-v0.0.23-crimson.svg" alt="Blood"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
+  <a href="docs/rfc-001.md"><img src="https://img.shields.io/badge/std.Unsafe%20%2F%20FFI-zero-brightgreen.svg" alt="Zero Unsafe/FFI"></a>
+</p>
 
 A minimal, ultra-low-overhead, high-performance HTTP web framework built natively for the [Blood](https://github.com/anomalyco/blood) programming language.
 
