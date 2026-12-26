@@ -1,0 +1,113 @@
+namespace pulse.bench
+
+// ============================================================================
+// Native HTTP/1.1 Benchmark Server for `pulse` (`benchmarks/pulse_server.blood`)
+//
+// Build with:
+//   blood build pulse.bench.serve_main -o /tmp/pulse_bench_srv --release --opt 3 --lto thin
+//
+// Environment variables:
+//   PULSE_PORT   = TCP port on 127.0.0.1 (default: 18080)
+//   PULSE_MODE   = "single" | "sharded" | "reuseport" (default: "sharded")
+//   PULSE_SHARDS = Number of SO_REUSEPORT reactor shards in sharded mode (default: 8)
+//   PULSE_MW     = "0" (bare) | "1" (RequestID + Secure + CORS) (default: "0")
+// ============================================================================
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => std.num.parse_u64(v) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn env_str(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn run_sharded_loop(
+    borrowed: [std.os.BorrowedFd],
+    with_mw: bool,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let stop = std.sync.Atomic.new<bool>(false)
+    let serve_err: Option<std.sys.IoError> = .None
+    scope {
+        let sig = fork {
+            if (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])) is .Ok(watcher) {
+                while !stop.load(std.sync.Ordering.Acquire) {
+                    match try std.sys.Signals.wait(watcher, .Some(50_000_000u64)) {
+                        .Ok(.Some(_)) => {
+                            stop.store(true, std.sync.Ordering.Release)
+                            break
+                        },
+                        .Ok(.None) => {},
+                        .Err(_) => {
+                            stop.store(true, std.sync.Ordering.Release)
+                            break
+                        },
+                    }
+                }
+                std.sys.SignalWatcher.close(move watcher) ?? ()
+            }
+        }
+        let res = try http.serve_sharded_until<pulse.PulseHandler>(
+            borrowed,
+            stop,
+            25u64,
+            |_sid| { build_bench_app(with_mw, false).into_handler() },
+            |move _h| {},
+        )
+        if res is .Err(e) {
+            serve_err = .Some(e)
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join(move sig)
+    }
+    if serve_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Server loop for real HTTP/1.1 single-core, multi-core sharded, and multi-process benchmarks.
+/// Wire with `provide { std.tasks.PoolTasks } { pulse.bench.run_bench_server()? }` from `main()`.
+pub fn run_bench_server()
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { pulse.AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let port_u64 = env_u64("PULSE_PORT", 18080u64)
+    let port: u16 = if port_u64 > 65535u64 { 18080u16 } else { port_u64.to_u16() }
+    let mode = env_str("PULSE_MODE", "sharded")
+    let shards = env_u64("PULSE_SHARDS", 8u64)
+    let with_mw = env_str("PULSE_MW", "0") == "1"
+
+    let addr = "127.0.0.1:$port"
+
+    if mode == "single" {
+        let app = build_bench_app(with_mw, false)
+        provide { pulse.Dispatch.None } {
+            app.start(addr)?
+        }
+    } else if mode == "reuseport" {
+        let app = build_bench_app(with_mw, false)
+        provide { pulse.Dispatch.None } {
+            app.start_reuseport(addr)?
+        }
+    } else {
+        // Multi-core shared-nothing sharded server: N independent `http.Reactor` threads
+        // bound via SO_REUSEPORT, each owning its own `pulse.PulseHandler` (zero lock contention).
+        let eff_shards = if shards == 0u64 { 1u64 } else { shards }
+        let ls = http.listen_shards(http.LOOPBACK, port, eff_shards)?
+        let borrowed = ls.borrowed()
+        let res = try run_sharded_loop(borrowed.view_of(), with_mw)
+        http.ListenerShards.close(move ls)
+        match res {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
