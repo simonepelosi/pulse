@@ -21,6 +21,8 @@ priv enum HandlerSlot {
     Pure { run: fn(move Context) -> Result<Response, HttpError> }
     Service { id: u32 }
     StaticAsset { kind: u8 }
+    StaticBundle { bundle_idx: u32 }
+    MetricsAsset { reg_idx: u32 }
 }
 
 /// Address parsing error for `App.start` / `App.start_with`.
@@ -197,6 +199,8 @@ pub struct App {
     priv req_id_counters: Vec<std.sync.Atomic<u64>>
     priv rate_tables: Vec<RateLimitTable>
     priv concurrency_counters: Vec<std.sync.Atomic<u64>>
+    priv metrics_registries: Vec<MetricsRegistry>
+    priv static_bundles: Vec<StaticAssetBundle>
     priv global_mw_ids: Vec<u32>
     priv compiled_chains: Vec<Vec<u32>>
     priv error_handler: fn(move HttpError, move Context, bool) -> Response
@@ -225,6 +229,8 @@ pub fn App.new() -> App {
         req_id_counters: [],
         rate_tables: [],
         concurrency_counters: [],
+        metrics_registries: [],
+        static_bundles: [],
         global_mw_ids: [],
         compiled_chains: [],
         error_handler: default_error_handler,
@@ -389,6 +395,11 @@ pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
             app.concurrency_counters.push(std.sync.Atomic.new<u64>(0u64))
             CompiledMiddleware.ConcurrencyLimit(CompiledConcurrencyLimit { cfg: clcfg, counter_idx: cidx })
         },
+        .Metrics(mcfg) => {
+            let ridx = app.metrics_registries.len().to_u32()
+            app.metrics_registries.push(MetricsRegistry.new(mcfg.namespace_prefix))
+            CompiledMiddleware.Metrics(CompiledMetrics { cfg: move mcfg, reg_idx: ridx })
+        },
         .Custom(cm) => CompiledMiddleware.Custom(cm),
         .Hook(hk) => CompiledMiddleware.Hook(hk),
     }
@@ -484,6 +495,54 @@ pub fn App.use_body_dump(mut app: App, cfg: BodyDumpConfig) -> u32 {
 /// Registers global lock-free `ConcurrencyLimit` load-shedding middleware (`503 Service Unavailable`).
 pub fn App.use_concurrency_limit(mut app: App, cfg: ConcurrencyLimitConfig = ConcurrencyLimitConfig.default()) -> u32 {
     app.use_mw(Middleware.ConcurrencyLimit(cfg))
+}
+
+/// Registers global lock-free Prometheus HTTP metrics collection middleware.
+/// Pair with `app.mount_metrics("/metrics")?` to expose the Prometheus text endpoint.
+pub fn App.use_metrics(mut app: App, move cfg: MetricsConfig = MetricsConfig.default()) -> u32 {
+    app.use_mw(Middleware.Metrics(move cfg))
+}
+
+/// Mounts a Prometheus metrics exposition endpoint at `path` (default `"/metrics"`).
+/// Automatically registers a `MetricsRegistry` if `use_metrics` has not yet been called.
+pub fn App.mount_metrics(mut app: App, path: str = "/metrics") fails { RouteError } {
+    let reg_idx: u32 = if app.metrics_registries.is_empty() {
+        app.metrics_registries.push(MetricsRegistry.new("pulse"))
+        0u32
+    } else {
+        (app.metrics_registries.len() - 1u64).to_u32()
+    }
+    let rid = app.router.add(http.Method.Get, path)?
+    app.handlers.push(HandlerSlot.MetricsAsset { reg_idx })
+    app.route_docs.push(.None)
+    app.push_compiled_chain_for(rid)
+}
+
+/// Mounts an in-memory pre-compressed `StaticAssetBundle` at `prefix` (registers `GET` and `HEAD`
+/// for `prefix/*` and `prefix`, with zero runtime filesystem syscalls).
+pub fn App.mount_static_assets(
+    mut app: App,
+    prefix: str,
+    move bundle: StaticAssetBundle,
+) fails { RouteError } {
+    let bidx = app.static_bundles.len().to_u32()
+    app.static_bundles.push(move bundle)
+    let wild_pat = join_route_path(prefix, "/*")
+    let root_pat = join_route_path(prefix, "")
+    let slot = HandlerSlot.StaticBundle { bundle_idx: bidx }
+
+    for m in [http.Method.Get, http.Method.Head] {
+        let rid = app.router.add(m, wild_pat)?
+        app.handlers.push(slot)
+        app.route_docs.push(.None)
+        app.push_compiled_chain_for(rid)
+        if root_pat != "/" && root_pat != wild_pat {
+            let rid_root = app.router.add(m, root_pat)?
+            app.handlers.push(slot)
+            app.route_docs.push(.None)
+            app.push_compiled_chain_for(rid_root)
+        }
+    }
 }
 
 /// Returns a `http.ServeOptions` whose `config.max_body` reflects the strictest global `BodyLimit`
@@ -717,7 +776,7 @@ pub fn App.mount_group(mut app: App, move g: AppGroup) -> Vec<u32> fails { Route
     let ids = Vec.with_capacity<u32>(g.entries.len())
     for entry in move g.entries {
         let hid = match entry.slot {
-            .Pure { .. } | .StaticAsset { .. } => NO_ROUTE,
+            .Pure { .. } | .StaticAsset { .. } | .StaticBundle { .. } | .MetricsAsset { .. } => NO_ROUTE,
             .Service { id } => id,
         }
         let route_id = app.router.add_with_meta(
@@ -1123,6 +1182,33 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
                     },
                 }
             },
+            .Some(.StaticBundle { bundle_idx }) => {
+                let bidx = bundle_idx.to_u64()
+                let res: Result<Response, HttpError> = if bidx < app.static_bundles.len() {
+                    let rel = ctx.param("*") ?? ""
+                    app.static_bundles[bidx].serve(ctx, rel)
+                } else {
+                    .Err(HttpError.not_found("static bundle not found"))
+                }
+                match move res {
+                    .Ok(resp) => resp.into_raw(),
+                    .Err(err) => {
+                        let err_fn = app.error_handler
+                        err_fn(move err, move ctx, app.debug).into_raw()
+                    },
+                }
+            },
+            .Some(.MetricsAsset { reg_idx }) => {
+                let ridx = reg_idx.to_u64()
+                if ridx < app.metrics_registries.len() {
+                    Response.text(200u16, app.metrics_registries[ridx].render_prometheus())
+                        .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+                        .into_raw()
+                } else {
+                    let err_fn = app.error_handler
+                    err_fn(HttpError.not_found("metrics not mounted"), move ctx, app.debug).into_raw()
+                }
+            },
             .None => {
                 if is_405 {
                     let allow = format_allow_header(allow_mask)
@@ -1150,6 +1236,8 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             app.req_id_counters.view_of(),
             app.rate_tables.view_of(),
             app.concurrency_counters.view_of(),
+            app.metrics_registries.view_of(),
+            app.static_bundles.view_of(),
             chain_slice,
             move ctx,
             slot_opt,
@@ -1185,6 +1273,8 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         app.req_id_counters.view_of(),
         app.rate_tables.view_of(),
         app.concurrency_counters.view_of(),
+        app.metrics_registries.view_of(),
+        app.static_bundles.view_of(),
         chain_slice,
         move ctx,
         slot_opt,
