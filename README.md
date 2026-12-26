@@ -48,26 +48,15 @@ A minimal, ultra-low-overhead, high-performance HTTP web framework built nativel
 ```blood
 namespace myapi
 
-/// Payload for creating a task.
-@derive(std.Json, pulse.ToSchema)
+/// Payload for creating a task — validated at compile time with zero runtime reflection!
+@derive(std.Json, pulse.Validate, pulse.ToSchema)
 pub struct CreateTask {
     /// Short task title (3..120 chars)
+    @pulse.Validate(non_empty, min_len: 3, max_len: 120)
     pub title: str
     /// Priority from 1 (low) to 5 (high)
+    @pulse.Validate(min: 1, max: 5)
     pub priority: u8 = 3u8
-}
-
-impl pulse.Validate for CreateTask {
-    fn validate(v: CreateTask) fails { pulse.ValidationError } {
-        let errs = pulse.ValidationError.new("invalid task")
-        if v.title.trim().len() < 3u64 {
-            errs.add("title", "min_length", "title must be at least 3 chars")
-        }
-        if v.priority < 1u8 || v.priority > 5u8 {
-            errs.add("priority", "range", "priority must be 1..5")
-        }
-        errs.finish()?
-    }
 }
 
 @derive(std.Json, pulse.ToSchema)
@@ -151,17 +140,18 @@ For a complete end-to-end example combining **`needs { TaskRepo }` DI**, **`std.
 
 ---
 
-## Feature Suite (v0.1)
+## Feature Suite
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Router** ([`router.blood`](router.blood)) | Per-method compact radix trees (`GET..OPTIONS`, `ANY`, `MATCH`), `Static > :param > *`, automatic `404` vs `405` + `Allow`, `.name(...)`, `app.reverse(...)`, `app.routes()`, 0-alloc `lookup_into`, total panic-free path/percent decoding |
-| **Groups** ([`group.blood`](group.blood), [`lib.blood`](lib.blood)) | Arbitrarily nestable `app.group("/api/v1")`, scoped middleware inheritance, inherited OpenAPI `.tag(...)` & `.security(...)` |
-| **Context & Response** ([`context.blood`](context.blood)) | `method`, `path`, `param`, `query`, `queries`, `header`, `cookie`, `real_ip`, `body_bytes`, lightweight per-request `set`/`get`, fluent `json`/`text`/`html`/`blob`/`no_content`/`redirect`/`stream` + `.with_header`/`.with_cookie`, thin SSE & WebSocket escape hatches over `pkg/http` |
-| **Binder & Validation** ([`binder.blood`](binder.blood)) | `bind_json`, `bind_query`, `bind_form`, `bind_params`, `bind_headers`, Content-Type-aware `bind`, pluggable `Validate` trait + `bind_*_and_validate` (`400` / `415` / `422` via `IntoHttpError`) |
-| **Middleware Suite** ([`middleware/`](middleware/)) | Pre-composed `Pre -> Router -> Global -> Group -> Route -> Handler -> ErrorHandler` pipeline: **1.** `RemoveTrailingSlash` / `AddTrailingSlash` / `Rewrite` (`Pre`), **2.** `RequestID`, **3.** `Logger` (`std.Log`), **4.** `CORS` (exact/wildcard/predicate + `OPTIONS` preflight), **5.** `BodyLimit` (`413` + `ServeOptions.config.max_body`), **6.** `RateLimiter` (lock-free SipHash-1-3 CAS token bucket, `429` + `Retry-After`), **7.** `Timeout` (preemptive `std.tasks.with_timeout` -> `504`), **8.** `Secure`, **9.** `BasicAuth` & `KeyAuth` (`std.crypto.ct_eq` constant-time, `401` + `WWW-Authenticate`) |
-| **OpenAPI 3.1 & Docs** ([`openapi.blood`](openapi.blood)) | Compile-time `@derive(pulse.ToSchema)` (nested structs, `Option`, `Vec`, `Map`, unit & payload enums, `///` doc comments) + manual `Schema` builders, auto `:param` / `*` path parameter extraction, `Bearer`/`ApiKey`/`Basic` security schemes, cached O(1) `/openapi.json`, Swagger UI & Scalar HTML |
-| **Serving & Scaling** ([`lib.blood`](lib.blood)) | `app.start(addr)`, `app.start_with(addr, opts)` with graceful `SIGINT`/`SIGTERM` shutdown, multi-process `app.start_reuseport(addr)`, and multi-core shared-nothing `PulseHandler` over `http.listen_shards` + `http.serve_sharded_until` |
+| **Router & Subdomains** ([`router.blood`](router.blood), [`host_router.blood`](host_router.blood)) | Per-method flat-pool POD radix trees (`GET..OPTIONS`, `ANY`, `MATCH`), `Static > :param > *` plus **suffix params** (`/files/:name.json`), automatic `404` vs `405` + `Allow`, **auto-`HEAD`**, custom `404`/`405` handlers, **subdomain/virtual-host `HostRouter`**, `.name(...)`, `app.reverse(...)`, `app.routes()`, 0-alloc `lookup_into` |
+| **Groups** ([`group.blood`](group.blood), [`lib.blood`](lib.blood)) | Arbitrarily nestable `app.group("/api/v1")`, scoped middleware inheritance (including group-scoped CORS `OPTIONS` preflight), inherited OpenAPI `.tag(...)` & `.security(...)` |
+| **Context, Cookies & Multipart** ([`context.blood`](context.blood), [`cookies.blood`](cookies.blood), [`multipart.blood`](multipart.blood)) | `param_as<T>`, `query_as<T>`, `query_or`, `query_all`, `headers_all`, `host`, `scheme`, `is_tls`, `is_ajax`, RFC 9110 `accepts`, **trusted proxy hop/CIDR-safe `real_ip`** (`TrustedProxyConfig`), **signed (HMAC-SHA256) & encrypted (AES-GCM) cookies**, total RFC 7578 **`multipart/form-data`** parser, `json`/`json_raw`/`json_pretty`/`attachment`/`inline_file`/`render` (`Renderer` service)/`stream`/`file` |
+| **Errors & Validation** ([`error.blood`](error.blood), [`binder.blood`](binder.blood), [`validate_derive.blood`](validate_derive.blood)) | Typed domain `IntoHttpError`, structured `error.fields[]`, opt-in **RFC 9457 `ProblemDetails`**, unified binder (`bind_json`, `bind_query`, `bind_form`, `bind_params`, `bind_headers`, `bind`), **compile-time `@derive(pulse.Validate)`** with `@pulse.Validate(...)` field rules (`non_empty`, `min_len`, `max_len`, `min`, `max`, `email`, `url`, `ascii`, `one_of`, `skip`) + nested dotted paths (`address.city`, `items[0].name`) + combinators |
+| **Middleware Suite (20+ Built-Ins)** ([`middleware/`](middleware/)) | Pre-compiled static header fast paths (`CompiledMiddleware`) across `Pre -> Router -> Global -> Group -> Route -> Handler -> ErrorHandler`: `RemoveTrailingSlash`/`AddTrailingSlash`/`Rewrite`/`CleanPath`/`MethodOverride`, `RequestID` (zero-alloc SSO), `Logger`, `CORS`, `BodyLimit`, `RateLimiter` (lock-free power-of-2 SipHash CAS), `Timeout` (preemptive), `Secure`, `BasicAuth` & `KeyAuth`, **`JWT` (HS256/384/512 + EdDSA/Ed25519)**, **`CSRF`** (`Sec-Fetch-Site` + double-submit), **`Compress` (zstd/gzip/deflate) & `Decompress`** (zip-bomb safe), **`ETag` (BLAKE2s + 304)**, **`HTTPSRedirect`/`WWWRedirect`/`NonWWWRedirect`**, **`BodyDump`**, **`ConcurrencyLimit`** (lock-free 503), **Prometheus `Metrics`** |
+| **Static Files & Reverse Proxy** ([`static.blood`](static.blood), [`proxy.blood`](proxy.blood)) | Filesystem static directory serving (`serve_static_dir`, `c.file`, SPA fallback), **zero-syscall pre-compressed in-memory `StaticAssetBundle`** (`zstd`/`gzip` + BLAKE2s ETag + `304`), and weighted round-robin **`ReverseProxy`** (`http.Call` forwarding + `http.Outcome.Pipe` zero-copy splicing) |
+| **OpenAPI 3.1 & Docs** ([`openapi.blood`](openapi.blood)) | Compile-time `@derive(pulse.ToSchema)` + manual `Schema` builders + **`components.schemas` & `$ref` deduplication**, `multipart/form-data` & `Schema.binary()`, built-in error `ToSchema` impls, opt-in **`auto_error_responses` (`401`/`422`)**, pre-baked `http.PreparedReply` O(1) `/openapi.json` & Swagger UI / Scalar `/docs` |
+| **Production Servers & Streaming** ([`lib.blood`](lib.blood), [`server.blood`](server.blood)) | IPv4/IPv6 serving, **native TLS 1.3** (`start_tls`, `tls_server_from_pem`/`files`), **Unix domain sockets** (`start_unix`), **`ServerLifecycle` hooks**, **`PulseExchange` + `LiveStream`** (`Outcome.Pull` chunked streaming, live `Outcome.Sse`, WebSocket `Outcome.Upgrade`, `Outcome.Pipe`), multi-process `SO_REUSEPORT`, and one-call multi-core **`start_sharded_until`** |
 
 ---
 

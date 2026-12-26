@@ -180,7 +180,28 @@ pub fn Context.query_as<T: FromParam>(c: Context, name: str) -> Option<T> fails 
     .Some(FromParam.from_param(raw)?)
 }
 
-/// Pluggable validation trait implemented by request DTOs.
+/// Pluggable validation trait implemented by request DTOs (handwritten or via `@derive(pulse.Validate)`).
+///
+/// Supports compile-time `@pulse.Validate(...)` field attributes (`non_empty`, `min_len`, `max_len`,
+/// `min`, `max`, `email`, `url`, `ascii`, `one_of`, `skip`) and automatic recursive validation of
+/// nested structs, `Option<T>`, and `Vec<T>` with dotted field paths (`address.city`, `items[0].name`).
+@deriver(
+    derive_validate,
+    attrs: ValidateAttrs,
+    uses: [
+        pulse.ValidationError,
+        pulse.ValidationError.new,
+        pulse.ValidationError.finish,
+        pulse.validate_check_str,
+        pulse.validate_check_opt_str,
+        pulse.validate_check_int,
+        pulse.validate_check_opt_int,
+        pulse.validate_check_vec_len,
+        pulse.validate_check_nested,
+        pulse.validate_check_opt_nested,
+        pulse.validate_check_vec_nested,
+    ],
+)
 pub trait Validate {
     fn validate(v: Self) fails { ValidationError }
 }

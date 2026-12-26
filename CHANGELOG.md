@@ -5,6 +5,42 @@ All notable changes to `pulse` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Performance & Core Fixes
+- **Zero-alloc hot-path optimizations:**
+  - Flat `Router.edge_pool: Vec<StaticEdge>` making `RadixNode` `@derive(Copy)` POD.
+  - Pre-compiled static middleware headers (`CompiledMiddleware` for `Secure`, `CORS`, `RequestID`, `RateLimit`) skipping per-request string joins and CRLF re-validation (`response_with_prevalidated_headers`).
+  - Zero-alloc stack SSO `RequestID` generator (`[u8; 20]` seeded once at registration, 0 clock syscalls/req) and `Context.set("request_id", ...)` fast-path avoiding `Context.meta` heap allocation.
+  - Power-of-2 bitmask indexing (`tag & mask`) in `RateLimitTable`.
+  - Pre-baked `http.PreparedReply` fast path for `/openapi.json` and `/docs` in `PulseHandler`, plus zero-copy `date` forwarding.
+- **Security & correctness fixes:**
+  - Spoofing-resistant `TrustedProxyConfig` right-to-left `X-Forwarded-For` extraction (`with_hops`, `with_trusted_ips`, private-network skipping) + `Context.set_remote_ip`.
+  - Group-scoped CORS `OPTIONS` preflight resolution via `Router.lookup_any_route_id`.
+  - Structured `FieldError` list preserved in `HttpError.fields` / `ErrorBody.fields` (`@std.Json(omit_empty)`) + RFC 9457 `ProblemDetails` & `problem_details_error_handler`.
+  - Native IPv6 & IPv4 bind address parsing (`parse_socket_addr`, `listen_addr`).
+
+### Added
+- **Routing & Context Ergonomics:**
+  - Suffix path parameters (`/files/:name.json`, `/users/:id-profile`) in `Router`, auto-`HEAD` fallback (`app.set_auto_head`), custom `404`/`405` handlers, `CleanPath` pre-middleware, and virtual-host/subdomain `HostRouter`.
+  - `FromParam` trait + `c.param_as<T>` / `c.query_as<T>` / `c.query_or` / `c.query_all` / `c.headers_all`, `c.host`, `c.scheme`, `c.is_tls`, `c.is_ajax`, RFC 9110 `c.accepts`, `json_raw`, `json_pretty`, sanitized `attachment`/`inline_file`, `pub shareable service Renderer` + `c.render`, and total RFC 7578 `multipart/form-data` parsing (`c.multipart_form`, `c.form_file`).
+- **Security, Compression & Middleware Parity:**
+  - `Compress` (`zstd`/`gzip`/`deflate` with q-value negotiation and zero-inflation guard) & `Decompress` (zip-bomb `max_decompressed_bytes` -> `413`).
+  - `JWT` (`HS256`/`HS384`/`HS512`, `EdDSA`/`Ed25519`, `jwt_sign`/`jwt_verify`, `alg: none` & confusion protection).
+  - `CSRF` (`Sec-Fetch-Site` + `trusted_origins` + constant-time double-submit cookie/header).
+  - Signed (HMAC-SHA256) and encrypted (AES-GCM AEAD) cookies (`cookies.blood`).
+  - `ETag` (BLAKE2s-256 + `304`), `HTTPSRedirect`, `WWWRedirect`/`NonWWWRedirect`, `MethodOverride`, `BodyDump`, and lock-free `ConcurrencyLimit` (`503 + Retry-After`).
+- **Static Files, Reverse Proxy & Prometheus Metrics:**
+  - Filesystem static file/directory serving (`StaticConfig`, `c.file`, `serve_static_dir`, SPA fallback) and zero-syscall startup-precompressed `StaticAssetBundle` (`app.mount_static_assets`).
+  - Weighted round-robin `ReverseProxy` (`http.Call` forwarding + `http.Outcome.Pipe` zero-copy splicing).
+  - Lock-free Prometheus `Metrics` middleware and `/metrics` exposition endpoint (`app.use_metrics`, `app.mount_metrics`).
+- **Production Servers, TLS 1.3, Unix Sockets, Sharding & Live Streaming:**
+  - `PulseExchange` / `PulseExchangeView` + effect-polymorphic `LiveStream` service (`Outcome.Pull`, `Outcome.Sse`, `Outcome.Upgrade`, `Outcome.Pipe`) + `App.start_exchange*`.
+  - Native TLS 1.3 serving (`tls_server_from_pem`, `tls_server_from_files`, `App.start_tls*`), Unix domain sockets (`App.start_unix*`), `ServerLifecycle` startup/shutdown hooks (`App.start_with_lifecycle*`), and one-call multi-core `start_sharded_until`.
+- **Compile-Time `@derive(pulse.Validate)` & OpenAPI 3.1 Enhancements:**
+  - Compile-time `@derive(pulse.Validate)` with `@pulse.Validate(...)` field attributes (`non_empty`, `min_len`, `max_len`, `min`, `max`, `email`, `url`, `ascii`, `one_of`, `skip`), compile-time rule/type checking, recursive nested struct / `Option<T>` / `Vec<T>` dotted paths (`address.city`, `tags[0].label`), and `ValidationError` combinators.
+  - OpenAPI 3.1 `components.schemas` + `$ref` deduplication (`Schema.ref_name`, `OpenApiConfig.with_schema`, `RouteDoc.request_body_ref`/`response_ref`), `multipart/form-data` & `Schema.binary()`, `ToSchema` impls for all error/problem types, and opt-in `auto_error_responses` (`401`/`422`).
+
 ## [0.1.0-alpha.1] - 2026-12-26
 
 First public alpha release of `pulse`, built and verified against **Blood `v0.0.23` (`#d1b78d0b`)** and official `pkg/http` (`v0.0.23`, zero `std.Unsafe`, zero FFI).
