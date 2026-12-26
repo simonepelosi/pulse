@@ -1,0 +1,200 @@
+namespace pulse
+
+priv fn h_backend_echo(move c: Context) -> Result<Response, HttpError> {
+    let xff = c.header("X-Forwarded-For") ?? ""
+    let xfp = c.header("X-Forwarded-Proto") ?? ""
+    let body = adapt(try c.body_text())?
+    .Ok(
+        c.text(200u16, "path=${c.path()}|q=${c.raw_query()}|xff=$xff|xfp=$xfp|body=$body")
+            .with_header("X-Upstream", "ok"),
+    )
+}
+
+priv fn h_metrics_ok(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "ok"))
+}
+
+priv fn h_metrics_fail(move _c: Context) -> Result<Response, HttpError> {
+    .Err(HttpError.bad_request("boom"))
+}
+
+priv const H_FS_STATIC: u32 = 801u32
+priv const H_FS_FILE: u32 = 802u32
+
+priv layer FsStaticDispatch(root: str): Dispatch needs { std.sys.Fs } {
+    fn handle(handler_id: u32, mut c: Context) -> Response fails { HttpError } {
+        if handler_id == H_FS_STATIC {
+            let cfg = StaticConfig {
+                spa_fallback: true,
+                cache_control: .Some("public, max-age=60"),
+                ..StaticConfig.dir(root)
+            }
+            serve_static_dir(cfg, c)
+        } else if handler_id == H_FS_FILE {
+            c.file(root, "hello.txt")
+        } else {
+            fail HttpError.not_found("missing")
+        }
+    }
+}
+
+test "static: StaticAssetBundle pre-compressed zstd/gzip, ETag 304, HEAD, SPA fallback, traversal block" {
+    let bundle = StaticAssetBundle.new()
+        .with_cache_control("public, max-age=600")
+        .with_spa_fallback("index.html")
+    let big_js = std.bytes.Bytes.with_capacity(1024u64)
+    for _ in 0u64..40u64 {
+        big_js.push_str("console.log('pulse-static');")
+    }
+    bundle.add_text("index.html", "text/html; charset=utf-8", "<html><body>SPA</body></html>")
+    bundle.add_text("app.js", "application/javascript; charset=utf-8", big_js.into_str_lossy())
+    assert bundle.len() == 2u64
+
+    let app = pulse.new()
+    app.mount_static_assets("/static", move bundle)?
+    let t = test_app(move app)
+
+    // 1. Pre-compressed zstd & gzip served with ETag + nosniff
+    let r_js = t.send(TestRequest.get("/static/app.js").header("Accept-Encoding", "zstd, gzip"))?
+    assert r_js.status() == 200u16
+    assert r_js.header("Content-Encoding") == .Some("zstd")
+    assert r_js.header("X-Content-Type-Options") == .Some("nosniff")
+    assert r_js.header("Cache-Control") == .Some("public, max-age=600")
+    let etag = r_js.header("ETag") ?? ""
+    assert etag.starts_with("\"")
+
+    let r_gz = t.send(TestRequest.get("/static/app.js").header("Accept-Encoding", "gzip"))?
+    assert r_gz.header("Content-Encoding") == .Some("gzip")
+
+    // 2. Conditional If-None-Match -> 304 Not Modified
+    let r_304 = t.send(TestRequest.get("/static/app.js").header("If-None-Match", etag))?
+    assert r_304.status() == 304u16 && r_304.bytes().len() == 0u64
+
+    // 3. HEAD returns headers & Content-Length without body
+    let r_head = t.send(TestRequest.head("/static/index.html"))?
+    assert r_head.status() == 200u16 && r_head.bytes().len() == 0u64
+
+    // 4. SPA fallback serves index.html for extensionless routes, 404 for missing files & traversal
+    let r_spa = t.send(TestRequest.get("/static/dashboard/settings"))?
+    assert r_spa.status() == 200u16 && r_spa.text()? == "<html><body>SPA</body></html>"
+    assert t.send(TestRequest.get("/static/missing.css"))?.status() == 404u16
+    assert t.send(TestRequest.get("/static/../secret.txt"))?.status() == 404u16
+}
+
+test "static: filesystem StaticConfig + serve_static_dir + Context.file + SPA fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pulse-static-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text("$root/index.html", "<h1>Index</h1>")?
+        std.sys.write_text("$root/hello.txt", "hello from disk")?
+
+        let app = pulse.new()
+        let _ = app.get_id("/assets/*", H_FS_STATIC)?
+        let _ = app.get_id("/direct", H_FS_FILE)?
+        let t = test_app(move app)
+
+        provide { FsStaticDispatch(root) } {
+            let r1 = t.send_with_dispatch(TestRequest.get("/assets/hello.txt"))?
+            assert r1.status() == 200u16
+            assert r1.text()? == "hello from disk"
+            assert r1.header("Cache-Control") == .Some("public, max-age=60")
+
+            let r2 = t.send_with_dispatch(TestRequest.get("/direct"))?
+            assert r2.status() == 200u16 && r2.text()? == "hello from disk"
+
+            // SPA fallback on missing extensionless route
+            let r3 = t.send_with_dispatch(TestRequest.get("/assets/app/profile"))?
+            assert r3.status() == 200u16 && r3.text()? == "<h1>Index</h1>"
+
+            // Missing asset with extension returns 404
+            let r4 = t.send_with_dispatch(TestRequest.get("/assets/nope.js"))?
+            assert r4.status() == 404u16
+        }
+    }
+}
+
+test "proxy: ReverseProxy weighted round-robin, strip_prefix, X-Forwarded headers, and Outcome.Pipe" {
+    // Weighted round-robin ring test
+    let rr = ReverseProxy.new(ProxyConfig {
+        targets: [
+            ProxyTarget { base_url: "http://b1.local/", weight: 2u32 },
+            ProxyTarget { base_url: "http://b2.local", weight: 1u32 },
+        ],
+        ..ProxyConfig.default()
+    })
+    assert rr.next_base_url()? == "http://b1.local"
+    assert rr.next_base_url()? == "http://b1.local"
+    assert rr.next_base_url()? == "http://b2.local"
+    assert rr.next_base_url()? == "http://b1.local"
+
+    // Empty proxy fails cleanly with 503
+    let empty_p = ReverseProxy.new(ProxyConfig.default())
+    assert (try empty_p.next_base_url()) is .Err(_)
+
+    // End-to-end Loopback forwarding from gateway App -> backend App
+    let backend = pulse.new()
+    let _ = backend.post("/v1/items", h_backend_echo)?
+
+    let proxy = ReverseProxy.new(ProxyConfig.single("http://backend.local", "/proxy"))
+
+    // Verify Outcome.Pipe builder produces Pipe with rewritten URL
+    let raw_pipe = "POST /proxy/v1/items?k=1 HTTP/1.1\r\nHost: gw.local\r\n\r\n"
+    let rxp = std.bytes.Bytes.with_capacity(raw_pipe.len())
+    rxp.push_str(raw_pipe)
+    let sp: u64 = 0u64
+    let wp = match http.next_request(rxp.view_of(), mut sp, 4096u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let pipe_out = proxy.build_pipe_outcome(Context.new(http.Request.from_wire(wp, move rxp)))?
+    assert pipe_out is http.Outcome.Pipe { .. }
+
+    // Forward full request through ReverseProxy -> http.Call.Loopback -> backend App
+    let raw_gw = "POST /proxy/v1/items?sort=asc HTTP/1.1\r\nHost: gw.local\r\nContent-Length: 5\r\n\r\nhello"
+    let rxg = std.bytes.Bytes.with_capacity(raw_gw.len())
+    rxg.push_str(raw_gw)
+    let sg: u64 = 0u64
+    let wg = match http.next_request(rxg.view_of(), mut sg, 4096u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let ctx_gw = Context.new(http.Request.from_wire(wg, move rxg))
+    let resp = provide { Dispatch.None, PulseHttpView(backend), http.Call.Loopback } {
+        proxy.forward(ctx_gw)?
+    }
+    assert resp.status() == 200u16
+    assert resp.header("X-Upstream") == .Some("ok")
+    let body_txt = match resp.raw.body {
+        .Bytes(bs) => std.text.from_utf8_lossy(bs.view_of()),
+        .Text(s) => s,
+        _ => "",
+    }
+    assert body_txt.contains("path=/v1/items|q=sort=asc|")
+    assert body_txt.contains("xfp=http|body=hello")
+}
+
+test "metrics: lock-free Prometheus counters, status classes, histogram, and /metrics endpoint" {
+    let app = pulse.new()
+    let _ = app.use_metrics(MetricsConfig { namespace_prefix: "api" })
+    let _ = app.get("/ok", h_metrics_ok)?
+    let _ = app.get("/fail", h_metrics_fail)?
+    app.mount_metrics("/metrics")?
+    let t = test_app(move app)
+
+    assert t.send(TestRequest.get("/ok"))?.status() == 200u16
+    assert t.send(TestRequest.get("/ok"))?.status() == 200u16
+    assert t.send(TestRequest.get("/fail"))?.status() == 400u16
+    assert t.send(TestRequest.get("/missing"))?.status() == 404u16
+
+    let m = t.send(TestRequest.get("/metrics"))?
+    assert m.status() == 200u16
+    assert m.header("Content-Type") == .Some("text/plain; version=0.0.4; charset=utf-8")
+    let txt = m.text()?
+    assert txt.contains("api_http_requests_total{status_class=\"2xx\"} 2")
+    assert txt.contains("api_http_requests_total{status_class=\"4xx\"} 2")
+    assert txt.contains("api_http_errors_total 2")
+    assert txt.contains("api_http_requests_in_flight")
+    assert txt.contains("api_http_request_duration_seconds_bucket{le=\"+Inf\"} 4")
+    assert txt.contains("api_http_request_duration_seconds_count 4")
+}

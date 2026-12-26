@@ -130,6 +130,7 @@ pub enum Middleware {
     Etag(EtagConfig)
     BodyDump(BodyDumpConfig)
     ConcurrencyLimit(ConcurrencyLimitConfig)
+    Metrics(MetricsConfig)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
 }
@@ -152,6 +153,7 @@ priv enum CompiledMiddleware {
     Etag(EtagConfig)
     BodyDump(BodyDumpConfig)
     ConcurrencyLimit(CompiledConcurrencyLimit)
+    Metrics(CompiledMetrics)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
 }
@@ -289,6 +291,7 @@ priv fn run_before_phase(
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
+    metrics_registries: [MetricsRegistry],
     chain: [u32],
     move c: Context,
 ) -> PipelineBeforeState {
@@ -540,6 +543,20 @@ priv fn run_before_phase(
                     }
                 }
             },
+            .Metrics(comp) => {
+                if !should_skip(comp.cfg.skipper, c) {
+                    let started = metrics_begin(metrics_registries, comp.reg_idx)
+                    if executed_len < MAX_EXECUTED_STEPS {
+                        executed[executed_len] = ExecutedStep {
+                            mw_id: mid_u32,
+                            start_ns: started,
+                            rate_decision: .None,
+                            compress_enc: ContentEncoding.Identity,
+                        }
+                        executed_len += 1u64
+                    }
+                }
+            },
             .Hook(hk) => {
                 if !should_skip(hk.skipper, c) {
                     let before = hk.before
@@ -608,6 +625,8 @@ priv fn run_terminal_pure_or_dispatch(
     move c: Context,
     slot: Option<HandlerSlot>,
     openapi_cache: Option<OpenApiCache>,
+    static_bundles: [StaticAssetBundle],
+    metrics_registries: [MetricsRegistry],
     not_found_allow: u16,
     is_405: bool,
     not_found_handler: Option<fn(move Context) -> Response>,
@@ -623,11 +642,47 @@ priv fn run_terminal_pure_or_dispatch(
         }
         return (move meta, serve_openapi_asset(openapi_cache, kind))
     }
+    if slot is .Some(.StaticBundle { bundle_idx }) {
+        let meta = TerminalMeta {
+            route_id: c.route_id(),
+            route_pattern: if has_hook_after { c.route_pattern().to_owned() } else { "" },
+            request_id: c.request_id_cloned(),
+            request_id_header: c.request_id_header_cloned(),
+            req_path: c.path(),
+        }
+        let bidx = bundle_idx.to_u64()
+        let res: Result<Response, HttpError> = if bidx < static_bundles.len() {
+            let rel = c.param("*") ?? ""
+            static_bundles[bidx].serve(c, rel)
+        } else {
+            .Err(HttpError.not_found("static bundle not found"))
+        }
+        return (move meta, move res)
+    }
+    if slot is .Some(.MetricsAsset { reg_idx }) {
+        let meta = TerminalMeta {
+            route_id: c.route_id(),
+            route_pattern: if has_hook_after { c.route_pattern().to_owned() } else { "" },
+            request_id: c.request_id_cloned(),
+            request_id_header: c.request_id_header_cloned(),
+            req_path: c.path(),
+        }
+        let ridx = reg_idx.to_u64()
+        let res: Result<Response, HttpError> = if ridx < metrics_registries.len() {
+            .Ok(
+                Response.text(200u16, metrics_registries[ridx].render_prometheus())
+                    .with_content_type("text/plain; version=0.0.4; charset=utf-8"),
+            )
+        } else {
+            .Err(HttpError.not_found("metrics registry not mounted"))
+        }
+        return (move meta, move res)
+    }
 
     if custom_len > 0u64 {
         let term = match slot {
             .Some(.Pure { run }) => PureTerminal.Handler(run),
-            .Some(.Service { .. }) | .Some(.StaticAsset { .. }) => {
+            .Some(.Service { .. }) | .Some(.StaticAsset { .. }) | .Some(.StaticBundle { .. }) | .Some(.MetricsAsset { .. }) => {
                 let meta = TerminalMeta {
                     route_id: c.route_id(),
                     route_pattern: c.route_pattern().to_owned(),
@@ -690,6 +745,16 @@ priv fn run_terminal_pure_or_dispatch(
             }
             (move meta, serve_openapi_asset(openapi_cache, kind))
         },
+        .Some(.StaticBundle { .. }) | .Some(.MetricsAsset { .. }) => {
+            let meta = TerminalMeta {
+                route_id: c.route_id(),
+                route_pattern: "",
+                request_id: c.request_id_cloned(),
+                request_id_header: c.request_id_header_cloned(),
+                req_path: c.path(),
+            }
+            (move meta, .Err(HttpError.not_found("asset not found")))
+        },
         .None => {
             let meta = TerminalMeta {
                 route_id: c.route_id(),
@@ -716,6 +781,7 @@ priv fn run_terminal_pure_or_dispatch(
 priv fn finalize_response_and_unwind(
     registry: [CompiledMiddleware],
     concurrency_counters: [std.sync.Atomic<u64>],
+    metrics_registries: [MetricsRegistry],
     executed: [ExecutedStep],
     move meta: TerminalMeta,
     move result: Result<Response, HttpError>,
@@ -793,6 +859,9 @@ priv fn finalize_response_and_unwind(
             .ConcurrencyLimit(comp) => {
                 concurrency_release(comp, concurrency_counters)
             },
+            .Metrics(comp) => {
+                metrics_record(metrics_registries, comp.reg_idx, step.start_ns, resp.status(), !error_code.is_empty())
+            },
             .Logger(cfg) => {
                 logger_finish(
                     cfg,
@@ -833,6 +902,8 @@ priv fn execute_pipeline(
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
+    metrics_registries: [MetricsRegistry],
+    static_bundles: [StaticAssetBundle],
     chain: [u32],
     move c: Context,
     slot: Option<HandlerSlot>,
@@ -844,7 +915,7 @@ priv fn execute_pipeline(
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
 ) -> Response needs { Dispatch, std.Log } {
-    let st = run_before_phase(registry, req_id_counters, rate_tables, concurrency_counters, chain, move c)
+    let st = run_before_phase(registry, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, move c)
     let (meta, res) = match move st.early_result {
         .Some(early) => {
             let m = TerminalMeta {
@@ -864,6 +935,8 @@ priv fn execute_pipeline(
                 move st.ctx,
                 slot,
                 openapi_cache,
+                static_bundles,
+                metrics_registries,
                 not_found_allow,
                 is_405,
                 not_found_handler,
@@ -883,6 +956,7 @@ priv fn execute_pipeline(
     finalize_response_and_unwind(
         registry,
         concurrency_counters,
+        metrics_registries,
         st.executed[0..st.executed_len],
         move meta,
         move res,
@@ -925,6 +999,8 @@ priv fn execute_pipeline_tasks(
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
+    metrics_registries: [MetricsRegistry],
+    static_bundles: [StaticAssetBundle],
     chain: [u32],
     move c: Context,
     slot: Option<HandlerSlot>,
@@ -953,7 +1029,7 @@ priv fn execute_pipeline_tasks(
         csrf_minted,
         dump_req_body,
         early_result,
-    } = run_before_phase(registry, req_id_counters, rate_tables, concurrency_counters, chain, move c)
+    } = run_before_phase(registry, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, move c)
 
     let (meta, res) = match move early_result {
         .Some(early) => {
@@ -1007,6 +1083,8 @@ priv fn execute_pipeline_tasks(
                                 move base_ctx,
                                 slot,
                                 openapi_cache,
+                                static_bundles,
+                                metrics_registries,
                                 not_found_allow,
                                 is_405,
                                 not_found_handler,
@@ -1029,6 +1107,8 @@ priv fn execute_pipeline_tasks(
                 move base_ctx,
                 slot,
                 openapi_cache,
+                static_bundles,
+                metrics_registries,
                 not_found_allow,
                 is_405,
                 not_found_handler,
@@ -1039,6 +1119,7 @@ priv fn execute_pipeline_tasks(
     finalize_response_and_unwind(
         registry,
         concurrency_counters,
+        metrics_registries,
         executed[0..executed_len],
         move meta,
         move res,

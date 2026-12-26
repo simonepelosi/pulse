@@ -1,0 +1,202 @@
+namespace pulse
+
+/// Single upstream backend target for `ReverseProxy` with optional weighted round-robin weight.
+@derive(Eq, Show)
+pub struct ProxyTarget {
+    pub base_url: str
+    pub weight: u32 = 1u32
+}
+
+/// Configuration for `ReverseProxy` forwarding over `pkg/http`'s `http.Call` (or `http.Outcome.Pipe`).
+pub struct ProxyConfig {
+    pub targets: Vec<ProxyTarget> = []
+    /// Optional path prefix stripped before forwarding (e.g. `"/proxy"` maps `"/proxy/users"` -> `"/users"`).
+    pub strip_prefix: str = ""
+    /// Preserve incoming `Host` header instead of letting `http.Call` derive it from upstream URL.
+    pub preserve_host: bool = false
+    /// Append `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` headers.
+    pub add_forwarded_headers: bool = true
+    pub max_response_bytes: u64 = 16_777_216u64
+}
+
+/// Default empty `ProxyConfig`.
+pub fn ProxyConfig.default() -> ProxyConfig {
+    ProxyConfig {}
+}
+
+/// Builds a single-target `ProxyConfig` forwarding to `base_url` (e.g. `"http://127.0.0.1:9000"`).
+pub fn ProxyConfig.single(base_url: str, strip_prefix: str = "") -> ProxyConfig {
+    ProxyConfig {
+        targets: [ProxyTarget { base_url: base_url.clone(), weight: 1u32 }],
+        strip_prefix: strip_prefix.clone(),
+    }
+}
+
+/// Lock-free weighted round-robin HTTP reverse proxy built over `pkg/http`'s `http.Call` and `http.Outcome.Pipe`.
+pub struct ReverseProxy {
+    priv cfg: ProxyConfig
+    priv ring: Vec<u64>
+    priv cursor: std.sync.Atomic<u64>
+}
+
+/// Creates a `ReverseProxy` from `cfg`, pre-expanding its weighted round-robin target ring.
+pub fn ReverseProxy.new(move cfg: ProxyConfig) -> ReverseProxy {
+    let ring: Vec<u64> = []
+    for i in 0u64..cfg.targets.len() {
+        let w = if cfg.targets[i].weight == 0u32 { 1u32 } else { cfg.targets[i].weight }
+        let capped = if w > 64u32 { 64u32 } else { w }
+        for _ in 0u64..capped.to_u64() {
+            ring.push(i)
+        }
+    }
+    ReverseProxy {
+        cfg: move cfg,
+        ring: move ring,
+        cursor: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+priv fn is_hop_by_hop_header(lower_name: str) -> bool {
+    lower_name == "connection"
+        || lower_name == "keep-alive"
+        || lower_name == "proxy-authenticate"
+        || lower_name == "proxy-authorization"
+        || lower_name == "te"
+        || lower_name == "trailer"
+        || lower_name == "transfer-encoding"
+        || lower_name == "upgrade"
+        || lower_name == "content-length"
+}
+
+priv fn trim_trailing_slash_url(base: str) -> str {
+    let raw: [u8] = base
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// Selects the next upstream target URL via lock-free atomic weighted round-robin.
+pub fn ReverseProxy.next_base_url(p: ReverseProxy) -> str fails { HttpError } {
+    if p.ring.is_empty() || p.cfg.targets.is_empty() {
+        fail HttpError.service_unavailable("no upstream proxy targets configured")
+    }
+    let idx = p.cursor.fetch_add(1u64, std.sync.Ordering.Relaxed) % p.ring.len()
+    let tidx = p.ring[idx]
+    trim_trailing_slash_url(p.cfg.targets[tidx].base_url)
+}
+
+/// Builds the upstream `http.ClientRequest` for incoming request `c`, stripping hop-by-hop headers
+/// (RFC 9110 §7.6.1), rewriting `strip_prefix`, preserving query string, and adding `X-Forwarded-*`.
+pub fn ReverseProxy.build_request(p: ReverseProxy, c: Context) -> http.ClientRequest fails { HttpError } {
+    let base = p.next_base_url()?
+    let req_path = c.path()
+    let fwd_path = if !p.cfg.strip_prefix.is_empty() && req_path.starts_with(p.cfg.strip_prefix) {
+        let rb: [u8] = req_path
+        let pb: [u8] = p.cfg.strip_prefix
+        let rest = std.text.from_utf8_lossy(rb[pb.len()..rb.len()])
+        if rest.is_empty() { "/" } else if rest.starts_with("/") { rest } else { "/$rest" }
+    } else {
+        req_path
+    }
+    let query = c.raw_query()
+    let full_url = if query.is_empty() {
+        "$base$fwd_path"
+    } else {
+        "$base$fwd_path?$query"
+    }
+
+    let creq = http.ClientRequest.new(c.method(), full_url)
+    creq.max_response_bytes = p.cfg.max_response_bytes
+
+    for pair in c.headers_all_pairs() {
+        let hname = pair.0
+        if is_hop_by_hop_header(hname) {
+            continue
+        }
+        if hname == "host" && !p.cfg.preserve_host {
+            continue
+        }
+        if p.cfg.add_forwarded_headers && (hname == "x-forwarded-for" || hname == "x-forwarded-proto" || hname == "x-forwarded-host") {
+            continue
+        }
+        let _ = creq.headers.append(hname, pair.1) ?? ()
+    }
+
+    if p.cfg.add_forwarded_headers {
+        let peer_ip = c.real_ip()
+        let xff = match c.header("X-Forwarded-For") {
+            .Some(prev) if !prev.is_empty() => "$prev, $peer_ip",
+            _ => peer_ip,
+        }
+        let _ = creq.headers.append("X-Forwarded-For", xff) ?? ()
+        let _ = creq.headers.append("X-Forwarded-Proto", c.scheme()) ?? ()
+        let host = c.host()
+        if !host.is_empty() {
+            let _ = creq.headers.append("X-Forwarded-Host", host) ?? ()
+        }
+    }
+
+    let body = c.body_bytes()
+    if body.len() > 0u64 {
+        let bvec = Vec.with_capacity<u8>(body.len())
+        for b in body {
+            bvec.push(b)
+        }
+        creq = creq.with_bytes_body(move bvec)
+    }
+    creq
+}
+
+/// Builds a zero-copy `http.Outcome.Pipe` for reactor-spliced reverse proxying under `http.Exchange`.
+pub fn ReverseProxy.build_pipe_outcome(
+    p: ReverseProxy,
+    c: Context,
+    flight: http.FlightId = http.FlightId.new(0u64),
+) -> http.Outcome fails { HttpError } {
+    let upstream = p.build_request(c)?
+    http.Outcome.Pipe { upstream: move upstream, flight }
+}
+
+/// Forwards request `c` to the next upstream backend using `pkg/http`'s `http.Call` service,
+/// mapping upstream timeout errors to `504 Gateway Timeout` and transport errors to `502 Bad Gateway`.
+pub fn ReverseProxy.forward(p: ReverseProxy, c: Context) -> Response
+    needs { http.Call }
+    fails { HttpError }
+{
+    let creq = p.build_request(c)?
+    let cres = try {
+        http.Call.execute(creq)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => {
+            fail HttpError.gateway_timeout("upstream proxy timed out")
+        },
+        other => {
+            fail HttpError.new(502u16, "BAD_GATEWAY", "upstream proxy error")
+                .with_internal(match other {
+                    .Request { kind, .. } => std.text.show(kind),
+                    .Response { status, .. } => "upstream response error status=$status",
+                })
+        },
+    }
+
+    let ct = cres.header("Content-Type") ?? ""
+    let resp = if cres.body.is_empty() {
+        Response.no_content(cres.status)
+    } else {
+        let b = cres.body.clone()
+        let r = Response.from_raw(http.Response.bytes(cres.status, move b))
+        if !ct.is_empty() { r.with_content_type(ct) } else { r }
+    }
+
+    for hdr in cres.headers.entries() {
+        let lname = ascii_lower_str(hdr.name)
+        if is_hop_by_hop_header(lname) || lname == "content-type" {
+            continue
+        }
+        let val = std.text.from_utf8_lossy(hdr.value.view_of())
+        resp = resp.with_added_header(hdr.name, val)
+    }
+    resp
+}

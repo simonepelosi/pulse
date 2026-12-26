@@ -1,0 +1,178 @@
+namespace pulse
+
+priv const METRIC_BUCKET_COUNT: u64 = 10u64
+
+priv const METRIC_BUCKET_BOUNDS_NS: [u64; 10] = [
+    500_000u64,       // 0.0005s
+    1_000_000u64,     // 0.001s
+    5_000_000u64,     // 0.005s
+    10_000_000u64,    // 0.01s
+    25_000_000u64,    // 0.025s
+    50_000_000u64,    // 0.05s
+    100_000_000u64,   // 0.1s
+    250_000_000u64,   // 0.25s
+    500_000_000u64,   // 0.5s
+    1_000_000_000u64, // 1.0s
+]
+
+priv const METRIC_BUCKET_LABELS: [str; 10] = [
+    "0.0005",
+    "0.001",
+    "0.005",
+    "0.01",
+    "0.025",
+    "0.05",
+    "0.1",
+    "0.25",
+    "0.5",
+    "1.0",
+]
+
+/// Configuration for lock-free Prometheus HTTP metrics middleware (`requests_total`, `in_flight`,
+/// status classes, error counts, and latency histogram buckets).
+pub struct MetricsConfig {
+    /// Metric name prefix (default `"pulse"`, emitting `pulse_http_requests_total`, etc.).
+    pub namespace_prefix: str = "pulse"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `MetricsConfig` (`namespace_prefix = "pulse"`, no skipper).
+pub fn MetricsConfig.default() -> MetricsConfig {
+    MetricsConfig {}
+}
+
+priv struct CompiledMetrics {
+    cfg: MetricsConfig
+    reg_idx: u32
+}
+
+/// Lock-free atomic HTTP metrics registry owned by `App` (zero allocations on request hot path).
+pub struct MetricsRegistry {
+    pub prefix: str
+    priv requests_total: std.sync.Atomic<u64>
+    priv in_flight: std.sync.Atomic<u64>
+    priv status_2xx: std.sync.Atomic<u64>
+    priv status_3xx: std.sync.Atomic<u64>
+    priv status_4xx: std.sync.Atomic<u64>
+    priv status_5xx: std.sync.Atomic<u64>
+    priv errors_total: std.sync.Atomic<u64>
+    priv latency_sum_ns: std.sync.Atomic<u64>
+    priv buckets: Vec<std.sync.Atomic<u64>>
+}
+
+/// Allocates a new zeroed `MetricsRegistry` with metric name prefix `prefix`.
+pub fn MetricsRegistry.new(prefix: str = "pulse") -> MetricsRegistry {
+    let buckets = Vec.with_capacity<std.sync.Atomic<u64>>(METRIC_BUCKET_COUNT)
+    for _ in 0u64..METRIC_BUCKET_COUNT {
+        buckets.push(std.sync.Atomic.new<u64>(0u64))
+    }
+    MetricsRegistry {
+        prefix: if prefix.is_empty() { "pulse" } else { prefix.clone() },
+        requests_total: std.sync.Atomic.new<u64>(0u64),
+        in_flight: std.sync.Atomic.new<u64>(0u64),
+        status_2xx: std.sync.Atomic.new<u64>(0u64),
+        status_3xx: std.sync.Atomic.new<u64>(0u64),
+        status_4xx: std.sync.Atomic.new<u64>(0u64),
+        status_5xx: std.sync.Atomic.new<u64>(0u64),
+        errors_total: std.sync.Atomic.new<u64>(0u64),
+        latency_sum_ns: std.sync.Atomic.new<u64>(0u64),
+        buckets: move buckets,
+    }
+}
+
+priv fn metrics_begin(regs: [MetricsRegistry], reg_idx: u32) -> u64 {
+    let idx = reg_idx.to_u64()
+    if idx < regs.len() {
+        let _ = regs[idx].in_flight.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+    std.perf.now_ns()
+}
+
+priv fn metrics_record(
+    regs: [MetricsRegistry],
+    reg_idx: u32,
+    start_ns: u64,
+    status: u16,
+    has_error: bool,
+) {
+    let idx = reg_idx.to_u64()
+    if idx >= regs.len() {
+        return
+    }
+    let now = std.perf.now_ns()
+    let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+    let _ = regs[idx].in_flight.fetch_sub(1u64, std.sync.Ordering.Relaxed)
+    let _ = regs[idx].requests_total.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let _ = regs[idx].latency_sum_ns.fetch_add(elapsed, std.sync.Ordering.Relaxed)
+    if has_error {
+        let _ = regs[idx].errors_total.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+    if status >= 200u16 && status < 300u16 {
+        let _ = regs[idx].status_2xx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else if status >= 300u16 && status < 400u16 {
+        let _ = regs[idx].status_3xx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else if status >= 400u16 && status < 500u16 {
+        let _ = regs[idx].status_4xx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else if status >= 500u16 {
+        let _ = regs[idx].status_5xx.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    }
+
+    let bview = regs[idx].buckets.view_of()
+    for i in 0u64..METRIC_BUCKET_COUNT {
+        if elapsed <= METRIC_BUCKET_BOUNDS_NS[i] && i < bview.len() {
+            let _ = bview[i].fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
+    }
+}
+
+/// Renders `r` into Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`).
+pub fn MetricsRegistry.render_prometheus(r: MetricsRegistry) -> str {
+    let p = r.prefix
+    let total = r.requests_total.load(std.sync.Ordering.Relaxed)
+    let inflight = r.in_flight.load(std.sync.Ordering.Relaxed)
+    let s2 = r.status_2xx.load(std.sync.Ordering.Relaxed)
+    let s3 = r.status_3xx.load(std.sync.Ordering.Relaxed)
+    let s4 = r.status_4xx.load(std.sync.Ordering.Relaxed)
+    let s5 = r.status_5xx.load(std.sync.Ordering.Relaxed)
+    let errs = r.errors_total.load(std.sync.Ordering.Relaxed)
+    let sum_ns = r.latency_sum_ns.load(std.sync.Ordering.Relaxed)
+    let sum_secs_int = sum_ns / 1_000_000_000u64
+    let sum_secs_frac = (sum_ns % 1_000_000_000u64) / 1000u64
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("# HELP ${p}_http_requests_total Total HTTP requests handled.\n")
+    out.push_str("# TYPE ${p}_http_requests_total counter\n")
+    out.push_str("${p}_http_requests_total{status_class=\"2xx\"} $s2\n")
+    out.push_str("${p}_http_requests_total{status_class=\"3xx\"} $s3\n")
+    out.push_str("${p}_http_requests_total{status_class=\"4xx\"} $s4\n")
+    out.push_str("${p}_http_requests_total{status_class=\"5xx\"} $s5\n")
+
+    out.push_str("# HELP ${p}_http_requests_in_flight Current number of in-flight HTTP requests.\n")
+    out.push_str("# TYPE ${p}_http_requests_in_flight gauge\n")
+    out.push_str("${p}_http_requests_in_flight $inflight\n")
+
+    out.push_str("# HELP ${p}_http_errors_total Total HTTP requests ending in an error response.\n")
+    out.push_str("# TYPE ${p}_http_errors_total counter\n")
+    out.push_str("${p}_http_errors_total $errs\n")
+
+    out.push_str("# HELP ${p}_http_request_duration_seconds HTTP request latency histogram.\n")
+    out.push_str("# TYPE ${p}_http_request_duration_seconds histogram\n")
+    let bview = r.buckets.view_of()
+    for i in 0u64..METRIC_BUCKET_COUNT {
+        let cnt = if i < bview.len() { bview[i].load(std.sync.Ordering.Relaxed) } else { 0u64 }
+        let lbl = METRIC_BUCKET_LABELS[i]
+        out.push_str("${p}_http_request_duration_seconds_bucket{le=\"$lbl\"} $cnt\n")
+    }
+    out.push_str("${p}_http_request_duration_seconds_bucket{le=\"+Inf\"} $total\n")
+    out.push_str("${p}_http_request_duration_seconds_sum $sum_secs_int.")
+    // Zero-pad 6 microsecond digits
+    let div: u64 = 100_000u64
+    let rem = sum_secs_frac
+    while div >= 1u64 {
+        let digit = (rem / div) % 10u64
+        out.push_byte('0' + digit.to_u8())
+        div = div / 10u64
+    }
+    out.push_str("\n${p}_http_request_duration_seconds_count $total\n")
+    out.into_str_lossy()
+}

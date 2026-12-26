@@ -1,0 +1,292 @@
+namespace pulse
+
+/// Configuration for filesystem static directory/file serving over `pkg/http`'s `http.serve_file`.
+pub struct StaticConfig {
+    pub root: str = "."
+    pub index: Option<str> = .Some("index.html")
+    /// When true, missing paths without a file extension fall back to serving `index` (SPA / HTML5 mode).
+    pub spa_fallback: bool = false
+    pub cache_control: Option<str> = .None
+    pub symlinks: http.SymlinkPolicy = http.SymlinkPolicy.Forbid
+    pub redirect_trailing_slash: bool = true
+    pub max_buffered_bytes: u64 = 16_777_216u64
+    pub nosniff: bool = true
+    pub sniff_content_type: bool = true
+}
+
+/// Default `StaticConfig` (`root = "."`, `index = Some("index.html")`, symlinks forbidden, 16 MiB cap).
+pub fn StaticConfig.default() -> StaticConfig {
+    StaticConfig {}
+}
+
+/// Builds a `StaticConfig` rooted at `root`.
+pub fn StaticConfig.dir(root: str) -> StaticConfig {
+    StaticConfig { root: root.clone() }
+}
+
+priv fn StaticConfig.to_http_options(cfg: StaticConfig) -> http.FileOptions {
+    http.FileOptions {
+        index: cfg.index.clone(),
+        cache_control: cfg.cache_control.clone(),
+        symlinks: cfg.symlinks,
+        redirect_trailing_slash: cfg.redirect_trailing_slash,
+        max_buffered_bytes: cfg.max_buffered_bytes,
+        nosniff: cfg.nosniff,
+        sniff_content_type: cfg.sniff_content_type,
+    }
+}
+
+priv fn path_has_extension(rel_path: str) -> bool {
+    let raw: [u8] = rel_path
+    let n = raw.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == '/' {
+            return false
+        }
+        if raw[i] == '.' {
+            return i + 1u64 < n
+        }
+    }
+    false
+}
+
+/// Serves a static file at `rel_path` beneath `cfg.root` using `pkg/http`'s `http.serve_file`
+/// (with ETag, `If-None-Match` -> `304`, `Range` -> `206`, MIME sniffing, symlink policy, and SPA fallback).
+pub fn serve_static_file(
+    cfg: StaticConfig,
+    c: Context,
+    rel_path: str,
+) -> Response needs { std.sys.Fs } {
+    let root_os = std.path.OsPath.from_str(cfg.root)
+    let opts = cfg.to_http_options()
+    let raw_req = c.raw_request()
+    let hresp = http.serve_file(root_os, rel_path, raw_req, opts)
+    if hresp.status == 404u16 && cfg.spa_fallback && !path_has_extension(rel_path) {
+        if cfg.index is .Some(idx_name) {
+            let fb = http.serve_file(std.path.OsPath.from_str(cfg.root), idx_name, raw_req, cfg.to_http_options())
+            return Response.from_raw(move fb)
+        }
+    }
+    Response.from_raw(move hresp)
+}
+
+/// Convenience helper serving a static file from a `Context` (`needs { std.sys.Fs }`).
+pub fn Context.file(
+    c: Context,
+    root: str,
+    rel_path: str,
+    cfg: StaticConfig = StaticConfig.default(),
+) -> Response needs { std.sys.Fs } {
+    let eff = StaticConfig { root: root.clone(), ..cfg.clone() }
+    serve_static_file(eff, c, rel_path)
+}
+
+/// Serves a static directory mounted on a wildcard route (e.g. `"/static/*"` -> `serve_static_dir(cfg, c)`).
+pub fn serve_static_dir(
+    cfg: StaticConfig,
+    c: Context,
+    wildcard_param: str = "*",
+) -> Response needs { std.sys.Fs } {
+    let rel = c.param(wildcard_param) ?? ""
+    serve_static_file(cfg, c, rel)
+}
+
+/// Pre-compressed, zero-syscall in-memory static asset entry stored inside `StaticAssetBundle`.
+priv struct StaticAssetEntry {
+    path: str
+    content_type: str
+    etag: str
+    raw: Vec<u8>
+    gzip: Option<Vec<u8>>
+    zstd: Option<Vec<u8>>
+}
+
+/// Zero-syscall, pre-compressed in-memory static asset bundle mountable directly onto `pulse.App`
+/// via `app.mount_static_assets("/static", move bundle)?` without requiring `std.sys.Fs` at request time.
+pub struct StaticAssetBundle {
+    priv entries: Vec<StaticAssetEntry>
+    priv index_file: str = "index.html"
+    priv spa_fallback: bool = false
+    priv cache_control: str = "public, max-age=3600"
+    priv precompress_min_bytes: u64 = 256u64
+}
+
+/// Creates an empty `StaticAssetBundle`.
+pub fn StaticAssetBundle.new() -> StaticAssetBundle {
+    StaticAssetBundle { entries: [] }
+}
+
+/// Configures the `Cache-Control` header applied to assets in `b`.
+pub fn StaticAssetBundle.with_cache_control(move b: StaticAssetBundle, value: str) -> StaticAssetBundle {
+    StaticAssetBundle { cache_control: value.clone(), ..b }
+}
+
+/// Enables SPA / HTML5 fallback routing missing extensionless paths to `index_file` (e.g. `"index.html"`).
+pub fn StaticAssetBundle.with_spa_fallback(move b: StaticAssetBundle, index_file: str = "index.html") -> StaticAssetBundle {
+    StaticAssetBundle { index_file: index_file.clone(), spa_fallback: true, ..b }
+}
+
+priv fn normalize_asset_key(path: str) -> str {
+    let raw: [u8] = path
+    let start: u64 = 0u64
+    while start < raw.len() && raw[start] == '/' {
+        start += 1u64
+    }
+    std.text.from_utf8_lossy(raw[start..raw.len()])
+}
+
+/// Adds a binary asset at relative `path` with explicit `content_type`, precomputing its strong
+/// BLAKE2s-256 `ETag` and pre-compressed `gzip` / `zstd` variants once at registration time.
+pub fn StaticAssetBundle.add_bytes(
+    mut b: StaticAssetBundle,
+    path: str,
+    content_type: str,
+    move data: Vec<u8>,
+) {
+    let key = normalize_asset_key(path)
+    let digest = std.crypto.blake2s_256(data.view_of())
+    let hex = std.enc.hex_str(digest[0..16])
+    let etag = "\"$hex\""
+
+    let gz_opt: Option<Vec<u8>> = if data.len() >= b.precompress_min_bytes && is_compressible_content_type(content_type) {
+        let gz = std.compress.gzip.compress(data.view_of())
+        if gz.len() < data.len() { .Some(move gz) } else { .None }
+    } else {
+        .None
+    }
+    let zs_opt: Option<Vec<u8>> = if data.len() >= b.precompress_min_bytes && is_compressible_content_type(content_type) {
+        let zs = std.compress.zstd.compress(data.view_of())
+        if zs.len() < data.len() { .Some(move zs) } else { .None }
+    } else {
+        .None
+    }
+
+    b.entries.push(StaticAssetEntry {
+        path: move key,
+        content_type: content_type.clone(),
+        etag: move etag,
+        raw: move data,
+        gzip: move gz_opt,
+        zstd: move zs_opt,
+    })
+}
+
+/// Adds a UTF-8 text/HTML/JS/CSS/JSON asset to `b` with automatic pre-compression and ETag.
+pub fn StaticAssetBundle.add_text(
+    mut b: StaticAssetBundle,
+    path: str,
+    content_type: str,
+    text: str,
+) {
+    let sb: [u8] = text
+    let bytes = Vec.with_capacity<u8>(sb.len())
+    for ch in sb {
+        bytes.push(ch)
+    }
+    b.add_bytes(path, content_type, move bytes)
+}
+
+/// Number of static assets registered in `b`.
+pub fn StaticAssetBundle.len(b: StaticAssetBundle) -> u64 {
+    b.entries.len()
+}
+
+priv fn StaticAssetBundle.find_entry_idx(b: StaticAssetBundle, rel_path: str) -> Option<u64> {
+    let key = normalize_asset_key(rel_path)
+    // Reject traversal attempts cleanly
+    if key.contains("..") {
+        return .None
+    }
+    let target = if key.is_empty() { b.index_file.clone() } else { key.clone() }
+    for i in 0u64..b.entries.len() {
+        if b.entries[i].path == target {
+            return .Some(i)
+        }
+    }
+    if target.ends_with("/") {
+        let with_idx = "$target${b.index_file}"
+        for i in 0u64..b.entries.len() {
+            if b.entries[i].path == with_idx {
+                return .Some(i)
+            }
+        }
+    }
+    if b.spa_fallback && !path_has_extension(target) {
+        for i in 0u64..b.entries.len() {
+            if b.entries[i].path == b.index_file {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Serves one request from `b` for relative path `rel_path`, supporting `If-None-Match` (`304`),
+/// zero-CPU pre-compressed `zstd`/`gzip` selection, `HEAD`, `Cache-Control`, and `X-Content-Type-Options`.
+pub fn StaticAssetBundle.serve(b: StaticAssetBundle, c: Context, rel_path: str) -> Result<Response, HttpError> {
+    if !(c.method() is http.Method.Get | http.Method.Head) {
+        return .Err(HttpError.method_not_allowed("GET, HEAD"))
+    }
+    let .Some(idx) = b.find_entry_idx(rel_path) else {
+        return .Err(HttpError.not_found("static asset not found"))
+    }
+    let entry = b.entries[idx]
+
+    if c.header("If-None-Match") is .Some(inm) {
+        if if_none_match_matches(inm, entry.etag) {
+            let r304 = Response.no_content(304u16)
+                .with_header("ETag", entry.etag)
+                .with_header("Vary", "Accept-Encoding")
+            if !b.cache_control.is_empty() {
+                r304 = r304.with_header("Cache-Control", b.cache_control)
+            }
+            return .Ok(move r304)
+        }
+    }
+
+    let enc = match c.header("Accept-Encoding") {
+        .Some(ae) => negotiate_encoding(CompressConfig.default(), ae),
+        .None => ContentEncoding.Identity,
+    }
+    let (body_bytes, used_enc): (Vec<u8>, str) = match enc {
+        .Zstd => match entry.zstd {
+            .Some(zs) => (zs.clone(), "zstd"),
+            .None => match entry.gzip {
+                .Some(gz) => (gz.clone(), "gzip"),
+                .None => (entry.raw.clone(), ""),
+            },
+        },
+        .Gzip => match entry.gzip {
+            .Some(gz) => (gz.clone(), "gzip"),
+            .None => (entry.raw.clone(), ""),
+        },
+        _ => (entry.raw.clone(), ""),
+    }
+
+    let is_head = c.method() is http.Method.Head
+    let body_len = body_bytes.len()
+    let resp = if is_head {
+        Response.from_raw(http.Response {
+            status: 200u16,
+            content_type: entry.content_type.clone(),
+            headers: "",
+            body: if body_len > 0u64 { http.Body.SizedEmpty(body_len) } else { http.Body.Empty },
+        })
+    } else {
+        Response.blob(200u16, entry.content_type, move body_bytes)
+    }
+
+    resp = resp
+        .with_header("ETag", entry.etag)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Vary", "Accept-Encoding")
+    if !b.cache_control.is_empty() {
+        resp = resp.with_header("Cache-Control", b.cache_control)
+    }
+    if !used_enc.is_empty() {
+        resp = resp.with_header("Content-Encoding", used_enc)
+    }
+    .Ok(move resp)
+}
