@@ -1,0 +1,489 @@
+namespace pulse
+
+test "router: static routes and radix prefix splitting in both orders" {
+    let r = Router.new()
+    let id_root = r.add(http.Method.Get, "/")?
+    let id_users = r.add(http.Method.Get, "/users")?
+    let id_user = r.add(http.Method.Get, "/user")?
+    let id_users_slash = r.add(http.Method.Get, "/users/")?
+    let id_profile = r.add(http.Method.Get, "/users/profile")?
+    let id_settings = r.add(http.Method.Get, "/users/settings")?
+    let id_prof = r.add(http.Method.Get, "/users/prof")?
+
+    assert r.len() == 7u64
+
+    assert match r.lookup(http.Method.Get, "/") {
+        .Found { route_id, .. } => route_id == id_root,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/user") {
+        .Found { route_id, .. } => route_id == id_user,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users") {
+        .Found { route_id, .. } => route_id == id_users,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users/") {
+        .Found { route_id, .. } => route_id == id_users_slash,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users/profile") {
+        .Found { route_id, .. } => route_id == id_profile,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users/prof") {
+        .Found { route_id, .. } => route_id == id_prof,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users/settings") {
+        .Found { route_id, .. } => route_id == id_settings,
+        _ => false,
+    }
+    assert r.lookup(http.Method.Get, "/users/pro") is .NotFound
+    assert r.lookup(http.Method.Get, "/use") is .NotFound
+}
+
+test "router: deterministic precedence Static > Param > Wildcard" {
+    let r = Router.new()
+    // Register in reverse priority order (wildcard first, then param, then static)
+    let id_wild = r.add(http.Method.Get, "/users/*")?
+    let id_param = r.add(http.Method.Get, "/users/:id")?
+    let id_static = r.add(http.Method.Get, "/users/new")?
+
+    let m1 = r.lookup(http.Method.Get, "/users/new")
+    assert match m1 {
+        .Found { route_id, params, .. } => route_id == id_static && params.count == 0u8,
+        _ => false,
+    }
+
+    let p2 = "/users/42"
+    let m2 = r.lookup(http.Method.Get, p2)
+    assert match m2 {
+        .Found { route_id, params, .. } => route_id == id_param
+            && r.param_str(route_id, params, p2, "id") == .Some("42"),
+        _ => false,
+    }
+
+    let p3 = "/users/42/extra/path"
+    let m3 = r.lookup(http.Method.Get, p3)
+    assert match m3 {
+        .Found { route_id, params, .. } => route_id == id_wild
+            && r.param_str(route_id, params, p3, "*") == .Some("42/extra/path"),
+        _ => false,
+    }
+
+    // Trailing slash on wildcard captures empty tail
+    let p4 = "/users/"
+    let m4 = r.lookup(http.Method.Get, p4)
+    assert match m4 {
+        .Found { route_id, params, .. } => route_id == id_wild
+            && r.param_str(route_id, params, p4, "*") == .Some(""),
+        _ => false,
+    }
+}
+
+test "router: deep backtracking across overlapping static, param, and wildcard routes" {
+    let r = Router.new()
+    let id_admin_dash = r.add(http.Method.Get, "/users/admin/dashboard")?
+    let id_admin_prof = r.add(http.Method.Get, "/users/admin/profile")?
+    let id_user_posts = r.add(http.Method.Get, "/users/:id/posts")?
+    let id_user_post = r.add(http.Method.Get, "/users/:id/posts/:post_id")?
+    let id_user_wild = r.add(http.Method.Get, "/users/*filepath")?
+
+    // Static exact match
+    assert match r.lookup(http.Method.Get, "/users/admin/dashboard") {
+        .Found { route_id, .. } => route_id == id_admin_dash,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users/admin/profile") {
+        .Found { route_id, .. } => route_id == id_admin_prof,
+        _ => false,
+    }
+
+    // Backtrack from static "admin" subtree to :id="admin" -> /posts
+    let p_bt1 = "/users/admin/posts"
+    assert match r.lookup(http.Method.Get, p_bt1) {
+        .Found { route_id, params, .. } => route_id == id_user_posts
+            && r.param_str(route_id, params, p_bt1, "id") == .Some("admin"),
+        _ => false,
+    }
+
+    // Backtrack from static "admin" -> :id="admin" -> /posts/:post_id="99"
+    let p_bt2 = "/users/admin/posts/99"
+    assert match r.lookup(http.Method.Get, p_bt2) {
+        .Found { route_id, params, .. } => route_id == id_user_post
+            && r.param_str(route_id, params, p_bt2, "id") == .Some("admin")
+            && r.param_str(route_id, params, p_bt2, "post_id") == .Some("99"),
+        _ => false,
+    }
+
+    // Partial static prefix ("ad") fails -> backtracks to :id="ad" -> /posts
+    let p_bt3 = "/users/ad/posts"
+    assert match r.lookup(http.Method.Get, p_bt3) {
+        .Found { route_id, params, .. } => route_id == id_user_posts
+            && r.param_str(route_id, params, p_bt3, "id") == .Some("ad"),
+        _ => false,
+    }
+
+    // Backtrack past BOTH static "admin" and :id to named wildcard *filepath
+    let p_bt4 = "/users/admin/unknown/deep/leaf"
+    assert match r.lookup(http.Method.Get, p_bt4) {
+        .Found { route_id, params, .. } => route_id == id_user_wild
+            && r.param_str(route_id, params, p_bt4, "filepath") == .Some("admin/unknown/deep/leaf"),
+        _ => false,
+    }
+}
+
+test "router: distinct param names at same position and prefix+param segments" {
+    let r = Router.new()
+    let id_issues = r.add(http.Method.Get, "/repos/:owner/:repo/issues/:number")?
+    let id_pulls = r.add(http.Method.Get, "/repos/:org/:project/pulls/:pr_id")?
+    let id_prefixed_static = r.add(http.Method.Get, "/v1/u-admin")?
+    let id_prefixed_param = r.add(http.Method.Get, "/v1/u-:uid")?
+
+    let p1 = "/repos/anomalyco/blood/issues/123"
+    assert match r.lookup(http.Method.Get, p1) {
+        .Found { route_id, params, .. } => route_id == id_issues
+            && r.param_str(route_id, params, p1, "owner") == .Some("anomalyco")
+            && r.param_str(route_id, params, p1, "repo") == .Some("blood")
+            && r.param_str(route_id, params, p1, "number") == .Some("123"),
+        _ => false,
+    }
+
+    let p2 = "/repos/acme/pulse/pulls/7"
+    assert match r.lookup(http.Method.Get, p2) {
+        .Found { route_id, params, .. } => route_id == id_pulls
+            && r.param_str(route_id, params, p2, "org") == .Some("acme")
+            && r.param_str(route_id, params, p2, "project") == .Some("pulse")
+            && r.param_str(route_id, params, p2, "pr_id") == .Some("7"),
+        _ => false,
+    }
+
+    assert match r.lookup(http.Method.Get, "/v1/u-admin") {
+        .Found { route_id, .. } => route_id == id_prefixed_static,
+        _ => false,
+    }
+    let p3 = "/v1/u-9001"
+    assert match r.lookup(http.Method.Get, p3) {
+        .Found { route_id, params, .. } => route_id == id_prefixed_param
+            && r.param_str(route_id, params, p3, "uid") == .Some("9001"),
+        _ => false,
+    }
+    assert r.lookup(http.Method.Get, "/v1/u-") is .NotFound
+}
+
+test "router: 404 Not Found vs 405 Method Not Allowed with canonical Allow header" {
+    let r = Router.new()
+    let _ = r.add(http.Method.Delete, "/items/:id")?
+    let _ = r.add(http.Method.Get, "/items/:id")?
+    let _ = r.add(http.Method.Put, "/items/:id")?
+    let _ = r.add_any("/health", 77u32)?
+    let _ = r.add_match([http.Method.Post, http.Method.Patch], "/jobs/:id", 88u32)?
+
+    // 405 on POST /items/10 -> Allow in canonical order
+    assert match r.lookup(http.Method.Post, "/items/10") {
+        .MethodNotAllowed { allow, .. } => allow == "GET, PUT, DELETE",
+        _ => false,
+    }
+
+    // 404 on completely unknown path
+    assert r.lookup(http.Method.Post, "/unknown/path") is .NotFound
+
+    // ANY matches all standard methods with shared handler_id = 77
+    assert match r.lookup(http.Method.Get, "/health") {
+        .Found { handler_id, .. } => handler_id == 77u32,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Options, "/health") {
+        .Found { handler_id, .. } => handler_id == 77u32,
+        _ => false,
+    }
+    // Non-standard TRACE on ANY route gets 405 with all 7 standard methods
+    assert match r.lookup(http.Method.Trace, "/health") {
+        .MethodNotAllowed { allow, .. } => allow == "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+        _ => false,
+    }
+
+    // MATCH only allows POST and PATCH
+    assert match r.lookup(http.Method.Patch, "/jobs/1") {
+        .Found { handler_id, .. } => handler_id == 88u32,
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/jobs/1") {
+        .MethodNotAllowed { allow, .. } => allow == "POST, PATCH",
+        _ => false,
+    }
+
+    // Cross-method overlapping static/param/wildcard: DELETE /x/new must report union Allow: GET, POST, PUT
+    let r2 = Router.new()
+    let _ = r2.add(http.Method.Get, "/x/:id")?
+    let _ = r2.add(http.Method.Post, "/x/new")?
+    let _ = r2.add(http.Method.Put, "/x/*")?
+    assert match r2.lookup(http.Method.Delete, "/x/new") {
+        .MethodNotAllowed { allow, .. } => allow == "GET, POST, PUT",
+        _ => false,
+    }
+}
+
+test "router: route naming, reverse URL generation, and introspection" {
+    let r = Router.new()
+    let id_show = r.add(http.Method.Get, "/users/:id/posts/:slug")?
+    let id_files = r.add(http.Method.Get, "/files/*path")?
+    r.name_route(id_show, "users.post")?
+    r.name_route(id_files, "files.serve")?
+
+    let url1 = r.reverse("users.post", [("id", "42"), ("slug", "hello world/a?b#c")])?
+    assert url1 == "/users/42/posts/hello%20world%2Fa%3Fb%23c"
+
+    let url2 = r.reverse("files.serve", [("path", "docs/v1/my guide.md")])?
+    assert url2 == "/files/docs/v1/my%20guide.md"
+
+    // Wildcard can also be keyed by "*"
+    let url3 = r.reverse("files.serve", [("*", "a/b.txt")])?
+    assert url3 == "/files/a/b.txt"
+
+    // Missing route / missing param errors
+    let missing_route = try r.reverse("nope", [])
+    assert missing_route == .Err(ReverseError.RouteNotFound { name: "nope" })
+
+    let missing_param = try r.reverse("users.post", [("id", "42")])
+    assert missing_param == .Err(ReverseError.MissingParam { route: "users.post", param: "slug" })
+
+    // Duplicate route name rejected
+    let dup = try r.name_route(id_files, "users.post")
+    assert dup is .Err(.DuplicateName { .. })
+
+    // Introspection
+    let all = r.routes()
+    assert all.len() == 2u64
+    assert all[0].name == "users.post"
+    assert all[0].param_names.len() == 2u64
+    assert all[0].param_names[0] == "id"
+    assert all[0].param_names[1] == "slug"
+    assert all[1].name == "files.serve"
+}
+
+test "group: arbitrary nesting, scoped middleware, OpenAPI metadata, and standalone mount" {
+    assert join_route_path("/api/v1", "/users/:id") == "/api/v1/users/:id"
+    assert join_route_path("/api/v1/", "/users") == "/api/v1/users"
+    assert join_route_path("/api/v1", "") == "/api/v1"
+    assert join_route_path("/api/v1", "/") == "/api/v1/"
+    assert join_route_path("/", "/users") == "/users"
+    assert join_route_path("/", "/") == "/"
+    assert join_route_path("api", "users") == "/api/users"
+
+    let r = Router.new()
+    let ids = r.group("/api") { mut api =>
+        api.use_mw(1u32)
+        api.tag("API")
+        api.group("/v1") { mut v1 =>
+            v1.use_mw(2u32)
+            v1.security("BearerAuth")
+            let idx_list = v1.get("/users", 100u32)
+            v1.name_entry(idx_list, "v1.users.list")
+            v1.tag_entry(idx_list, "Users")
+
+            v1.group("/admin") { mut admin =>
+                admin.use_mw(3u32)
+                admin.tag("Admin")
+                admin.security("AdminKey")
+                let idx_stats = admin.get("/stats/:metric", 200u32)
+                admin.name_entry(idx_stats, "v1.admin.stats")
+                admin.use_entry_mw(idx_stats, 4u32)
+            }
+        }
+    }?
+
+    assert ids.len() == 2u64
+
+    // Standalone modular group mounted via mount_group + mount
+    let billing = RouteGroup.new("/billing")
+    billing.use_mw(10u32)
+    billing.tag("Billing")
+    let _ = billing.post("/invoices", 300u32)
+    billing.name_last("billing.create")
+
+    let v2 = RouteGroup.new("/api/v2")
+    v2.use_mw(9u32)
+    v2.security("ApiKeyAuth")
+    v2.mount_group(move billing)
+    let v2_ids = r.mount(move v2)?
+    assert v2_ids.len() == 1u64
+
+    // Verify routing and inherited metadata
+    let m_stats = r.lookup(http.Method.Get, "/api/v1/admin/stats/cpu")
+    let stats_rid = match m_stats {
+        .Found { route_id, handler_id, params } => {
+            assert handler_id == 200u32
+            assert r.param_str(route_id, params, "/api/v1/admin/stats/cpu", "metric") == .Some("cpu")
+            route_id
+        },
+        _ => {
+            assert false
+            0u32
+        },
+    }
+    let .Some(info) = r.route_info(stats_rid) else {
+        assert false
+        return
+    }
+    assert info.pattern == "/api/v1/admin/stats/:metric"
+    assert info.name == "v1.admin.stats"
+    assert info.middleware_ids.len() == 4u64
+    assert info.middleware_ids[0] == 1u32
+    assert info.middleware_ids[1] == 2u32
+    assert info.middleware_ids[2] == 3u32
+    assert info.middleware_ids[3] == 4u32
+    assert info.tags.len() == 2u64
+    assert info.tags[0] == "API"
+    assert info.tags[1] == "Admin"
+    assert info.security.len() == 2u64
+    assert info.security[0] == "BearerAuth"
+    assert info.security[1] == "AdminKey"
+
+    // Verify standalone mounted group inherited parent middleware & security ahead of its own
+    let .Some(bill_info) = r.route_info(v2_ids[0]) else {
+        assert false
+        return
+    }
+    assert bill_info.pattern == "/api/v2/billing/invoices"
+    assert bill_info.middleware_ids.len() == 2u64
+    assert bill_info.middleware_ids[0] == 9u32
+    assert bill_info.middleware_ids[1] == 10u32
+    assert bill_info.security.len() == 1u64 && bill_info.security[0] == "ApiKeyAuth"
+    assert bill_info.tags.len() == 1u64 && bill_info.tags[0] == "Billing"
+
+    assert r.reverse("v1.admin.stats", [("metric", "latency")])? == "/api/v1/admin/stats/latency"
+}
+
+test "router: hostile inputs, malformed percent-encoding, deep paths, and invalid registrations never trap" {
+    let r = Router.new()
+    let id_user = r.add(http.Method.Get, "/users/:id/profile")?
+    let id_wild = r.add(http.Method.Get, "/files/*")?
+
+    // Empty path
+    assert r.lookup(http.Method.Get, "") is .NotFound
+
+    // Duplicate slashes: :id must NOT match empty segment
+    assert r.lookup(http.Method.Get, "//") is .NotFound
+    assert r.lookup(http.Method.Get, "/users//profile") is .NotFound
+    assert r.lookup(http.Method.Get, "///users///42///profile") is .NotFound
+
+    // Register root wildcard on POST: now GET // accurately reports 405 Allow: POST
+    let id_root_wild = r.add(http.Method.Post, "/*")?
+    assert match r.lookup(http.Method.Get, "//") {
+        .MethodNotAllowed { allow, .. } => allow == "POST",
+        _ => false,
+    }
+    assert match r.lookup(http.Method.Get, "/users//profile") {
+        .MethodNotAllowed { allow, .. } => allow == "POST",
+        _ => false,
+    }
+
+    // Trailing wildcard on root "/"
+    let root_m = r.lookup(http.Method.Post, "/")
+    assert match root_m {
+        .Found { route_id, params, .. } => route_id == id_root_wild
+            && r.param_str(route_id, params, "/", "*") == .Some(""),
+        _ => false,
+    }
+
+    // Malformed percent-encoding and non-UTF-8 sequences never trap
+    let p_pct1 = "/users/%/profile"
+    assert match r.lookup(http.Method.Get, p_pct1) {
+        .Found { route_id, params, .. } => route_id == id_user
+            && r.param_str(route_id, params, p_pct1, "id") == .Some("%"),
+        _ => false,
+    }
+    let p_pct2 = "/users/%2/profile"
+    assert match r.lookup(http.Method.Get, p_pct2) {
+        .Found { route_id, params, .. } => route_id == id_user
+            && r.param_str(route_id, params, p_pct2, "id") == .Some("%2"),
+        _ => false,
+    }
+    let p_pct3 = "/users/john%20doe%ZZ%FF/profile"
+    assert match r.lookup(http.Method.Get, p_pct3) {
+        .Found { route_id, params, .. } => {
+            let decoded = r.param_str(route_id, params, p_pct3, "id") ?? ""
+            route_id == id_user && decoded.starts_with("john doe%ZZ")
+        },
+        _ => false,
+    }
+
+    // Deeply nested hostile path (4096 segments): iterative lookup never overflows stack
+    let deep = std.bytes.Bytes.with_capacity(8192u64)
+    for _ in 0u64..4096u64 {
+        deep.push_str("/a")
+    }
+    assert match r.lookup_bytes(http.Method.Get, deep.view_of()) {
+        .MethodNotAllowed { allow, .. } => allow == "POST",
+        _ => false,
+    }
+    let r_no_wild = Router.new()
+    let _ = r_no_wild.add(http.Method.Get, "/a/:x/b")?
+    assert r_no_wild.lookup_bytes(http.Method.Get, deep.view_of()) is .NotFound
+
+    // Deeply nested path matching wildcard
+    let deep_files = std.bytes.Bytes.with_capacity(8200u64)
+    deep_files.push_str("/files/")
+    for _ in 0u64..2048u64 {
+        deep_files.push_str("d/")
+    }
+    assert match r.lookup_bytes(http.Method.Get, deep_files.view_of()) {
+        .Found { route_id, .. } => route_id == id_wild,
+        _ => false,
+    }
+
+    // Registration validation errors (never trap)
+    assert (try r.add(http.Method.Get, "")) == .Err(RouteError.EmptyPattern)
+    assert (try r.add(http.Method.Get, "no-slash")) is .Err(.MissingLeadingSlash { .. })
+    assert (try r.add(http.Method.Get, "/users/:")) is .Err(.InvalidParam { .. })
+    assert (try r.add(http.Method.Get, "/users/:a:b")) is .Err(.InvalidParam { .. })
+    assert (try r.add(http.Method.Get, "/files/*/more")) is .Err(.InvalidWildcard { .. })
+    assert (try r.add(http.Method.Get, "/users/:id/profile")) is .Err(.DuplicateRoute { .. })
+
+    let too_many = "/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10/:p11/:p12/:p13/:p14/:p15/:p16/:p17"
+    assert (try r.add(http.Method.Get, too_many)) is .Err(.TooManyParams { .. })
+}
+
+test "router: hot-path lookup_into performs zero heap allocations and zero buffer copies" {
+    let r = Router.new()
+    let _ = r.add(http.Method.Get, "/api/v1/health")?
+    let _ = r.add(http.Method.Get, "/api/v1/users/:id/posts/:post_id")?
+    let _ = r.add(http.Method.Get, "/api/v1/users/admin/dashboard")?
+    let _ = r.add(http.Method.Get, "/static/*filepath")?
+    let _ = r.add(http.Method.Post, "/api/v1/users")?
+
+    let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let p_static: [u8] = b"/api/v1/health"
+    let p_param: [u8] = b"/api/v1/users/42/posts/99"
+    let p_bt: [u8] = b"/api/v1/users/admin/posts/7"
+    let p_wild: [u8] = b"/static/assets/js/app.js"
+    let p_404: [u8] = b"/api/v1/does/not/exist"
+    let p_405: [u8] = b"/api/v1/users"
+
+    // Warm up
+    let _ = r.lookup_into(http.Method.Get, p_static, mut spans)
+    let _ = r.lookup_into(http.Method.Get, p_param, mut spans)
+
+    let allocs_before = std.perf.heap_allocs()
+    let copies_before = std.perf.buffer_copies()
+    let hits: u64 = 0u64
+
+    for _ in 0u64..500u64 {
+        if r.lookup_into(http.Method.Get, p_static, mut spans) is .Found { .. } { hits += 1u64 }
+        if r.lookup_into(http.Method.Get, p_param, mut spans) is .Found { .. } { hits += 1u64 }
+        if r.lookup_into(http.Method.Get, p_bt, mut spans) is .Found { .. } { hits += 1u64 }
+        if r.lookup_into(http.Method.Get, p_wild, mut spans) is .Found { .. } { hits += 1u64 }
+        if r.lookup_into(http.Method.Get, p_404, mut spans) is .NotFound { hits += 1u64 }
+        if r.lookup_into(http.Method.Delete, p_405, mut spans) is .MethodNotAllowed { .. } { hits += 1u64 }
+    }
+
+    let allocs_after = std.perf.heap_allocs()
+    let copies_after = std.perf.buffer_copies()
+
+    assert hits == 3000u64
+    assert allocs_after == allocs_before
+    assert copies_after == copies_before
+}

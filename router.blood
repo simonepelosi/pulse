@@ -1,0 +1,1335 @@
+namespace pulse
+
+/// Maximum number of dynamic path parameters (`:param` + `*`) supported per route.
+pub const MAX_PARAMS: u64 = 16u64
+
+/// Total number of `http.Method` variants indexed by the per-method radix forest.
+pub const METHOD_COUNT: u64 = 10u64
+
+/// Sentinel indicating no route matched or no route is attached to a radix node.
+pub const NO_ROUTE: u32 = 0xFFFF_FFFFu32
+
+priv const NO_NODE: u32 = 0xFFFF_FFFFu32
+priv const MAX_BACKTRACK: u64 = 24u64
+priv const BT_PARAM: u8 = 1u8
+priv const BT_WILD: u8 = 2u8
+
+/// Dense index `0..10` for every `http.Method` variant.
+@inline
+pub fn method_index(m: http.Method) -> u64 {
+    match m {
+        http.Method.Get => 0u64,
+        http.Method.Head => 1u64,
+        http.Method.Post => 2u64,
+        http.Method.Put => 3u64,
+        http.Method.Patch => 4u64,
+        http.Method.Delete => 5u64,
+        http.Method.Options => 6u64,
+        http.Method.Connect => 7u64,
+        http.Method.Trace => 8u64,
+        http.Method.Query => 9u64,
+    }
+}
+
+/// Bitmask bit for `m` used for fast `405 Method Not Allowed` probing and `Allow` formatting.
+@inline
+pub fn method_bit(m: http.Method) -> u16 {
+    1u16 << method_index(m).to_u16()
+}
+
+/// Canonical HTTP method name string.
+pub fn method_name(m: http.Method) -> str {
+    match m {
+        http.Method.Get => "GET",
+        http.Method.Head => "HEAD",
+        http.Method.Post => "POST",
+        http.Method.Put => "PUT",
+        http.Method.Patch => "PATCH",
+        http.Method.Delete => "DELETE",
+        http.Method.Options => "OPTIONS",
+        http.Method.Connect => "CONNECT",
+        http.Method.Trace => "TRACE",
+        http.Method.Query => "QUERY",
+    }
+}
+
+/// Standard HTTP methods registered by `ANY`.
+pub fn standard_methods() -> Vec<http.Method> {
+    [
+        http.Method.Get,
+        http.Method.Head,
+        http.Method.Post,
+        http.Method.Put,
+        http.Method.Patch,
+        http.Method.Delete,
+        http.Method.Options,
+    ]
+}
+
+priv fn method_from_index(idx: u64) -> http.Method {
+    if idx == 0u64 { return http.Method.Get }
+    if idx == 1u64 { return http.Method.Head }
+    if idx == 2u64 { return http.Method.Post }
+    if idx == 3u64 { return http.Method.Put }
+    if idx == 4u64 { return http.Method.Patch }
+    if idx == 5u64 { return http.Method.Delete }
+    if idx == 6u64 { return http.Method.Options }
+    if idx == 7u64 { return http.Method.Connect }
+    if idx == 8u64 { return http.Method.Trace }
+    http.Method.Query
+}
+
+/// Formats a method bitmask into a canonical RFC 9110 `Allow` header value (e.g. `"GET, POST"`).
+pub fn format_allow_header(mask: u16) -> str {
+    let out: str = ""
+    let first: bool = true
+    for i in 0u64..METHOD_COUNT {
+        let bit: u16 = 1u16 << i.to_u16()
+        if (mask & bit) != 0u16 {
+            if !first {
+                out.push(", ")
+            }
+            out.push(method_name(method_from_index(i)))
+            first = false
+        }
+    }
+    out
+}
+
+/// Route registration or naming error.
+@derive(Eq, Show)
+pub enum RouteError {
+    EmptyPattern
+    MissingLeadingSlash { pattern: str }
+    InvalidParam { pattern: str, detail: str }
+    InvalidWildcard { pattern: str, detail: str }
+    TooManyParams { pattern: str, count: u64, max: u64 }
+    DuplicateRoute { method: http.Method, pattern: str }
+    DuplicateName { name: str }
+    RouteNotFound { id: u32 }
+}
+
+/// Reverse URL generation error.
+@derive(Eq, Show)
+pub enum ReverseError {
+    RouteNotFound { name: str }
+    MissingParam { route: str, param: str }
+}
+
+/// Byte offset and length of an extracted path parameter inside the input request path slice.
+@derive(Copy, Eq, Show)
+pub struct ParamSpan {
+    pub off: u32
+    pub len: u32
+}
+
+/// Fixed-capacity stack-allocated parameter span list written during lookup with zero heap allocations.
+@derive(Eq, Show)
+pub struct MatchedParams {
+    pub spans: [ParamSpan; 16]
+    pub count: u8
+}
+
+pub fn MatchedParams.empty() -> MatchedParams {
+    MatchedParams {
+        spans: [ParamSpan { off: 0u32, len: 0u32 }; 16],
+        count: 0u8,
+    }
+}
+
+/// Zero-copy view of parameter `idx` inside `path`, or empty slice if `idx` or span is out of bounds.
+@inline
+pub fn MatchedParams.raw_bytes(p: MatchedParams, path: [u8], idx: u64) -> [u8] from { path } {
+    if idx >= p.count.to_u64() || idx >= MAX_PARAMS {
+        return b""
+    }
+    let sp = p.spans[idx]
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    if off > path.len() || len > path.len() - off {
+        return b""
+    }
+    path[off..(off + len)]
+}
+
+/// Total, panic-free percent-decoded UTF-8 value for parameter `idx`.
+/// Invalid `%` sequences are preserved verbatim and invalid UTF-8 bytes are decoded lossily.
+pub fn MatchedParams.decoded_str(p: MatchedParams, path: [u8], idx: u64) -> str {
+    percent_decode_path_bytes(p.raw_bytes(path, idx))
+}
+
+/// Total, panic-free lookup outcome for allocation-free `lookup_into`.
+@derive(Copy, Eq, Show)
+pub enum LookupOutcome {
+    Found {
+        route_id: u32
+        handler_id: u32
+        param_count: u8
+    }
+    MethodNotAllowed {
+        allow_mask: u16
+    }
+    NotFound
+}
+
+/// High-level lookup result including inline parameter spans and formatted `Allow` header on `405`.
+@derive(Eq, Show)
+pub enum RouteMatch {
+    Found {
+        route_id: u32
+        handler_id: u32
+        params: MatchedParams
+    }
+    MethodNotAllowed {
+        allow_mask: u16
+        allow: str
+    }
+    NotFound
+}
+
+/// Metadata stored per registered route (kept outside radix dispatch nodes for cache density).
+@derive(Eq, Show)
+pub struct RouteInfo {
+    pub id: u32
+    pub handler_id: u32
+    pub method: http.Method
+    pub pattern: str
+    pub name: str
+    pub param_names: Vec<str>
+    pub middleware_ids: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv struct StaticEdge {
+    first_byte: u8
+    node: u32
+}
+
+/// Compact radix tree node.
+/// Stores its first static edge inline (`edge0_byte`/`edge0_node`) to avoid pointer chasing on
+/// single-child chains (>75% of radix nodes), spilling additional static edges to `static_children`.
+priv struct RadixNode {
+    prefix_off: u32
+    prefix_len: u32
+    edge0_node: u32
+    param_child: u32
+    wild_child: u32
+    route_id: u32
+    handler_id: u32
+    allow_mask: u16
+    edge0_byte: u8
+    static_children: Vec<StaticEdge>
+}
+
+priv fn RadixNode.new(prefix_off: u32, prefix_len: u32) -> RadixNode {
+    RadixNode {
+        prefix_off,
+        prefix_len,
+        edge0_node: NO_NODE,
+        param_child: NO_NODE,
+        wild_child: NO_NODE,
+        route_id: NO_ROUTE,
+        handler_id: NO_ROUTE,
+        allow_mask: 0u16,
+        edge0_byte: 0u8,
+        static_children: [],
+    }
+}
+
+@derive(Copy)
+priv struct BacktrackFrame {
+    kind: u8
+    param_count: u8
+    node: u32
+    pos: u32
+}
+
+priv enum PatternSeg {
+    Static { off: u64, len: u64 }
+    Param { name: str }
+    Wildcard { name: str }
+}
+
+/// Compact per-method radix tree router with deterministic precedence (`Static > :param > *`).
+/// Maintains separate per-method radix trees for fastest `Found` dispatch plus a unified shadow
+/// allow-mask index (`any_root`) for single-walk `404` vs `405` + `Allow` resolution.
+pub struct Router {
+    priv roots: [u32; 10]
+    priv any_root: u32
+    priv registered_mask: u16
+    priv nodes: Vec<RadixNode>
+    priv prefix_pool: Vec<u8>
+    priv routes: Vec<RouteInfo>
+    priv name_index: Map<str, u32>
+}
+
+/// Creates an empty `Router`.
+pub fn Router.new() -> Router {
+    Router {
+        roots: [NO_NODE; 10],
+        any_root: NO_NODE,
+        registered_mask: 0u16,
+        nodes: [],
+        prefix_pool: [],
+        routes: [],
+        name_index: Map.new(),
+    }
+}
+
+/// Number of registered `(method, pattern)` routes.
+pub fn Router.len(r: Router) -> u64 {
+    r.routes.len()
+}
+
+/// Returns true when no routes are registered.
+pub fn Router.is_empty(r: Router) -> bool {
+    r.routes.is_empty()
+}
+
+/// Bitmask of all HTTP methods that have at least one registered route.
+pub fn Router.registered_methods_mask(r: Router) -> u16 {
+    r.registered_mask
+}
+
+/// Read-only view of all registered routes for introspection.
+pub fn Router.routes(r: Router) -> [RouteInfo] from { r } {
+    r.routes.view_of()
+}
+
+/// Borrows `RouteInfo` for `route_id`, if valid.
+pub fn Router.route_info(r: Router, route_id: u32) -> Option<view RouteInfo> from { r } {
+    r.routes.get_view(route_id.to_u64())
+}
+
+/// Looks up the parameter name at slot `idx` for `route_id`.
+pub fn Router.param_name(r: Router, route_id: u32, idx: u64) -> Option<view str> from { r } {
+    let .Some(info) = r.routes.get_view(route_id.to_u64()) else { return .None }
+    info.param_names.get_view(idx)
+}
+
+/// Looks up a named parameter's raw bytes from a matched `RouteInfo` and `MatchedParams`.
+pub fn Router.param_bytes(
+    r: Router,
+    route_id: u32,
+    params: MatchedParams,
+    path: [u8],
+    name: str,
+) -> Option<[u8]> from { path } {
+    let .Some(info) = r.routes.get_view(route_id.to_u64()) else { return .None }
+    let limit = params.count.to_u64()
+    let names_len = info.param_names.len()
+    let n = if limit < names_len { limit } else { names_len }
+    for i in 0u64..n {
+        if info.param_names[i] == name {
+            return .Some(params.raw_bytes(path, i))
+        }
+    }
+    .None
+}
+
+/// Looks up a named parameter's percent-decoded UTF-8 value (total, never traps).
+pub fn Router.param_str(
+    r: Router,
+    route_id: u32,
+    params: MatchedParams,
+    path: [u8],
+    name: str,
+) -> Option<str> {
+    let .Some(raw) = r.param_bytes(route_id, params, path, name) else { return .None }
+    .Some(percent_decode_path_bytes(raw))
+}
+
+/// Assigns a unique name (e.g. `"users.show"`) to an existing route for reverse URL generation.
+pub fn Router.name_route(mut r: Router, route_id: u32, name: str) fails { RouteError } {
+    let idx = route_id.to_u64()
+    if idx >= r.routes.len() {
+        fail RouteError.RouteNotFound { id: route_id }
+    }
+    if r.name_index.contains_str(name) {
+        fail RouteError.DuplicateName { name: name.clone() }
+    }
+    let prev = r.routes[idx].name.clone()
+    if !prev.is_empty() {
+        let _ = r.name_index.remove(prev)
+    }
+    r.routes[idx].name = name.clone()
+    r.name_index.insert(name.clone(), route_id)
+}
+
+/// Attaches middleware IDs to an existing route (appended in registration order).
+pub fn Router.append_route_middleware(mut r: Router, route_id: u32, move mw_ids: Vec<u32>) fails { RouteError } {
+    let idx = route_id.to_u64()
+    if idx >= r.routes.len() {
+        fail RouteError.RouteNotFound { id: route_id }
+    }
+    Vec.append_move(mut r.routes[idx].middleware_ids, move mw_ids)
+}
+
+/// Registers a single `(method, pattern)` route and returns its `route_id`.
+/// `handler_id` defaults to the assigned `route_id` when `NO_ROUTE` is passed.
+pub fn Router.add(
+    mut r: Router,
+    method: http.Method,
+    pattern: str,
+    handler_id: u32 = NO_ROUTE,
+) -> u32 fails { RouteError } {
+    r.add_with_meta(method, pattern, handler_id, "", [], [], [])?
+}
+
+/// Registers a route with full metadata (used by `RouteGroup` mounting and `App`).
+pub fn Router.add_with_meta(
+    mut r: Router,
+    method: http.Method,
+    pattern: str,
+    handler_id: u32,
+    name: str,
+    move middleware_ids: Vec<u32>,
+    move tags: Vec<str>,
+    move security: Vec<str>,
+) -> u32 fails { RouteError } {
+    let (segs, param_names) = parse_pattern(pattern)?
+    if !name.is_empty() && r.name_index.contains_str(name) {
+        fail RouteError.DuplicateName { name: name.clone() }
+    }
+
+    let route_id = r.routes.len().to_u32()
+    let eff_handler = if handler_id == NO_ROUTE { route_id } else { handler_id }
+
+    let midx = method_index(method)
+    if r.roots[midx] == NO_NODE {
+        let root_id = alloc_node(mut r, 0u32, 0u32)
+        r.roots[midx] = root_id
+    }
+    let root_id = r.roots[midx]
+
+    insert_segments(mut r, root_id, method, pattern, segs.view_of(), route_id, eff_handler)?
+
+    // Mirror pattern into unified allow-mask shadow tree for O(1)-tree 404/405 resolution.
+    if r.any_root == NO_NODE {
+        r.any_root = alloc_node(mut r, 0u32, 0u32)
+    }
+    let mbit = method_bit(method)
+    insert_allow_segments(mut r, r.any_root, pattern, segs.view_of(), mbit)
+
+    r.registered_mask = r.registered_mask | mbit
+    if !name.is_empty() {
+        r.name_index.insert(name.clone(), route_id)
+    }
+    r.routes.push(RouteInfo {
+        id: route_id,
+        handler_id: eff_handler,
+        method,
+        pattern: pattern.clone(),
+        name: name.clone(),
+        param_names: move param_names,
+        middleware_ids: move middleware_ids,
+        tags: move tags,
+        security: move security,
+    })
+    route_id
+}
+
+/// Registers `pattern` across all standard HTTP methods (`GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS`).
+pub fn Router.add_any(mut r: Router, pattern: str, handler_id: u32 = NO_ROUTE) -> Vec<u32> fails { RouteError } {
+    r.add_match(standard_methods(), pattern, handler_id)?
+}
+
+/// Registers `pattern` across every method in `methods`.
+pub fn Router.add_match(
+    mut r: Router,
+    methods: Vec<http.Method>,
+    pattern: str,
+    handler_id: u32 = NO_ROUTE,
+) -> Vec<u32> fails { RouteError } {
+    let ids = Vec.with_capacity<u32>(methods.len())
+    for m in methods {
+        let id = r.add(m, pattern, handler_id)?
+        ids.push(id)
+    }
+    ids
+}
+
+/// Hot-path zero-allocation route lookup writing extracted parameter spans into caller-owned `spans`.
+pub fn Router.lookup_into(
+    r: Router,
+    method: http.Method,
+    path: [u8],
+    mut spans: [ParamSpan; 16],
+) -> LookupOutcome {
+    if path.len() == 0u64 {
+        return LookupOutcome.NotFound
+    }
+    let nodes = r.nodes.view_of()
+    let pool = r.prefix_pool.view_of()
+    let midx = method_index(method)
+    let root = r.roots[midx]
+    if root != NO_NODE {
+        let hit = match_tree(nodes, pool, root, path, mut spans)
+        if hit is .Found { .. } {
+            return hit
+        }
+    }
+
+    // Single-walk exact 404 vs 405 resolution via the unified allow-mask shadow tree.
+    let mbit = method_bit(method)
+    let other_mask: u16 = r.registered_mask & (~mbit)
+    if other_mask == 0u16 || r.any_root == NO_NODE {
+        return LookupOutcome.NotFound
+    }
+    let found_mask: u16 = match_allow_mask(nodes, pool, r.any_root, path) & (~mbit)
+    if found_mask != 0u16 {
+        LookupOutcome.MethodNotAllowed { allow_mask: found_mask }
+    } else {
+        LookupOutcome.NotFound
+    }
+}
+
+/// Looks up `(method, path)` directly against raw path bytes with zero heap allocation on `Found` / `NotFound`.
+pub fn Router.lookup_bytes(r: Router, method: http.Method, path: [u8]) -> RouteMatch {
+    let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    match r.lookup_into(method, path, mut spans) {
+        .Found { route_id, handler_id, param_count } => RouteMatch.Found {
+            route_id,
+            handler_id,
+            params: MatchedParams { spans, count: param_count },
+        },
+        .MethodNotAllowed { allow_mask } => RouteMatch.MethodNotAllowed {
+            allow_mask,
+            allow: format_allow_header(allow_mask),
+        },
+        .NotFound => RouteMatch.NotFound,
+    }
+}
+
+/// Looks up `(method, path)` from a `str` path.
+pub fn Router.lookup(r: Router, method: http.Method, path: str) -> RouteMatch {
+    r.lookup_bytes(method, path)
+}
+
+/// Reverse URL generator: builds the concrete URL path for named route `name` with `params`.
+pub fn Router.reverse(r: Router, name: str, params: [(str, str)]) -> str fails { ReverseError } {
+    let .Some(rid) = r.name_index.lookup_str(name) else {
+        fail ReverseError.RouteNotFound { name: name.clone() }
+    }
+    let route_id = rid.to_u64()
+    if route_id >= r.routes.len() {
+        fail ReverseError.RouteNotFound { name: name.clone() }
+    }
+    let pattern = r.routes[route_id].pattern.clone()
+    let raw: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == ':' {
+            let start = i + 1u64
+            let j = start
+            while j < n && raw[j] != '/' {
+                j += 1u64
+            }
+            let pname = std.text.from_utf8_slice(raw[start..j]) ?? ""
+            let val = find_param_value(params, pname, name)?
+            percent_encode_segment(mut out, val)
+            i = j
+        } else if b == '*' {
+            let start = i + 1u64
+            let wname = if start < n {
+                std.text.from_utf8_slice(raw[start..n]) ?? "*"
+            } else {
+                "*"
+            }
+            let val = find_wildcard_value(params, wname, name)?
+            percent_encode_wildcard(mut out, val)
+            i = n
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+// --- Pattern Parsing & Insertion ---
+
+priv fn parse_pattern(pattern: str) -> (Vec<PatternSeg>, Vec<str>) fails { RouteError } {
+    let raw: [u8] = pattern
+    let n = raw.len()
+    if n == 0u64 {
+        fail RouteError.EmptyPattern
+    }
+    if raw[0] != '/' {
+        fail RouteError.MissingLeadingSlash { pattern: pattern.clone() }
+    }
+
+    let segs: Vec<PatternSeg> = []
+    let param_names: Vec<str> = []
+    let static_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if b == ':' {
+            if i > static_start {
+                segs.push(PatternSeg.Static { off: static_start, len: i - static_start })
+            }
+            let start = i + 1u64
+            let j = start
+            while j < n && raw[j] != '/' {
+                if raw[j] == ':' || raw[j] == '*' {
+                    fail RouteError.InvalidParam {
+                        pattern: pattern.clone(),
+                        detail: "unexpected ':' or '*' inside parameter segment",
+                    }
+                }
+                j += 1u64
+            }
+            if j == start {
+                fail RouteError.InvalidParam {
+                    pattern: pattern.clone(),
+                    detail: "empty parameter name after ':'",
+                }
+            }
+            let pname = std.text.from_utf8_slice(raw[start..j]) ?? ""
+            param_names.push(pname.clone())
+            if param_names.len() > MAX_PARAMS {
+                fail RouteError.TooManyParams {
+                    pattern: pattern.clone(),
+                    count: param_names.len(),
+                    max: MAX_PARAMS,
+                }
+            }
+            segs.push(PatternSeg.Param { name: pname })
+            i = j
+            static_start = j
+        } else if b == '*' {
+            if i > static_start {
+                segs.push(PatternSeg.Static { off: static_start, len: i - static_start })
+            }
+            let start = i + 1u64
+            let j = start
+            while j < n {
+                if raw[j] == '/' {
+                    fail RouteError.InvalidWildcard {
+                        pattern: pattern.clone(),
+                        detail: "wildcard '*' must be the final segment",
+                    }
+                }
+                if raw[j] == ':' || raw[j] == '*' {
+                    fail RouteError.InvalidWildcard {
+                        pattern: pattern.clone(),
+                        detail: "invalid wildcard name",
+                    }
+                }
+                j += 1u64
+            }
+            let wname = if start < n {
+                std.text.from_utf8_slice(raw[start..n]) ?? "*"
+            } else {
+                "*"
+            }
+            param_names.push(wname.clone())
+            if param_names.len() > MAX_PARAMS {
+                fail RouteError.TooManyParams {
+                    pattern: pattern.clone(),
+                    count: param_names.len(),
+                    max: MAX_PARAMS,
+                }
+            }
+            segs.push(PatternSeg.Wildcard { name: wname })
+            i = n
+            static_start = n
+        } else {
+            i += 1u64
+        }
+    }
+
+    if n > static_start {
+        segs.push(PatternSeg.Static { off: static_start, len: n - static_start })
+    }
+    (segs, param_names)
+}
+
+priv fn alloc_node(mut r: Router, prefix_off: u32, prefix_len: u32) -> u32 {
+    let id = r.nodes.len().to_u32()
+    r.nodes.push(RadixNode.new(prefix_off, prefix_len))
+    id
+}
+
+priv fn push_prefix_bytes(mut r: Router, bytes: [u8]) -> (u32, u32) {
+    let off = r.prefix_pool.len().to_u32()
+    for b in bytes {
+        r.prefix_pool.push(b)
+    }
+    (off, bytes.len().to_u32())
+}
+
+@inline
+priv fn find_static_child(node: RadixNode, first_byte: u8) -> u32 {
+    if node.edge0_node == NO_NODE {
+        return NO_NODE
+    }
+    if node.edge0_byte == first_byte {
+        return node.edge0_node
+    }
+    let edges = node.static_children.view_of()
+    let elen = edges.len()
+    let i: u64 = 0u64
+    while i < elen {
+        if edges[i].first_byte == first_byte {
+            return edges[i].node
+        }
+        i += 1u64
+    }
+    NO_NODE
+}
+
+priv fn add_static_child(mut r: Router, parent: u32, first_byte: u8, child_id: u32) {
+    let pidx = parent.to_u64()
+    if r.nodes[pidx].edge0_node == NO_NODE {
+        r.nodes[pidx].edge0_byte = first_byte
+        r.nodes[pidx].edge0_node = child_id
+    } else {
+        r.nodes[pidx].static_children.push(StaticEdge {
+            first_byte,
+            node: child_id,
+        })
+    }
+}
+
+priv fn insert_static(mut r: Router, start_node: u32, bytes: [u8]) -> u32 {
+    let cur = start_node
+    let pos: u64 = 0u64
+    let total = bytes.len()
+
+    while pos < total {
+        let fb = bytes[pos]
+        let child_id = find_static_child(r.nodes[cur.to_u64()], fb)
+        if child_id == NO_NODE {
+            let (poff, plen) = push_prefix_bytes(mut r, bytes[pos..total])
+            let new_child = alloc_node(mut r, poff, plen)
+            add_static_child(mut r, cur, fb, new_child)
+            return new_child
+        }
+
+        let cidx = child_id.to_u64()
+        let c_off = r.nodes[cidx].prefix_off.to_u64()
+        let c_len = r.nodes[cidx].prefix_len.to_u64()
+        let rem = total - pos
+        let max_cmp = if c_len < rem { c_len } else { rem }
+        let lcp: u64 = 0u64
+        while lcp < max_cmp && r.prefix_pool[c_off + lcp] == bytes[pos + lcp] {
+            lcp += 1u64
+        }
+
+        if lcp == c_len {
+            cur = child_id
+            pos += lcp
+        } else {
+            // Split `child_id` at `lcp`.
+            let tail_off = (c_off + lcp).to_u32()
+            let tail_len = (c_len - lcp).to_u32()
+            let tail_first = r.prefix_pool[c_off + lcp]
+
+            let moved_edge0_byte = r.nodes[cidx].edge0_byte
+            let moved_edge0_node = r.nodes[cidx].edge0_node
+            let moved_children = std.mem.replace(mut r.nodes[cidx].static_children, [])
+            let moved_param = r.nodes[cidx].param_child
+            let moved_wild = r.nodes[cidx].wild_child
+            let moved_route = r.nodes[cidx].route_id
+            let moved_handler = r.nodes[cidx].handler_id
+            let moved_allow = r.nodes[cidx].allow_mask
+
+            let split_id = r.nodes.len().to_u32()
+            r.nodes.push(RadixNode {
+                prefix_off: tail_off,
+                prefix_len: tail_len,
+                edge0_node: moved_edge0_node,
+                param_child: moved_param,
+                wild_child: moved_wild,
+                route_id: moved_route,
+                handler_id: moved_handler,
+                allow_mask: moved_allow,
+                edge0_byte: moved_edge0_byte,
+                static_children: move moved_children,
+            })
+
+            r.nodes[cidx].prefix_len = lcp.to_u32()
+            r.nodes[cidx].edge0_byte = tail_first
+            r.nodes[cidx].edge0_node = split_id
+            r.nodes[cidx].param_child = NO_NODE
+            r.nodes[cidx].wild_child = NO_NODE
+            r.nodes[cidx].route_id = NO_ROUTE
+            r.nodes[cidx].handler_id = NO_ROUTE
+            r.nodes[cidx].allow_mask = 0u16
+
+            cur = child_id
+            pos += lcp
+        }
+    }
+    cur
+}
+
+priv fn insert_segments(
+    mut r: Router,
+    root_id: u32,
+    method: http.Method,
+    pattern: str,
+    segs: [PatternSeg],
+    route_id: u32,
+    handler_id: u32,
+) fails { RouteError } {
+    let raw: [u8] = pattern
+    let cur = root_id
+
+    for seg in segs {
+        match seg {
+            .Static { off, len } => {
+                cur = insert_static(mut r, cur, raw[off..(off + len)])
+            },
+            .Param { .. } => {
+                let existing = r.nodes[cur.to_u64()].param_child
+                if existing == NO_NODE {
+                    let nid = alloc_node(mut r, 0u32, 0u32)
+                    r.nodes[cur.to_u64()].param_child = nid
+                    cur = nid
+                } else {
+                    cur = existing
+                }
+            },
+            .Wildcard { .. } => {
+                let existing = r.nodes[cur.to_u64()].wild_child
+                if existing == NO_NODE {
+                    let nid = alloc_node(mut r, 0u32, 0u32)
+                    r.nodes[cur.to_u64()].wild_child = nid
+                    cur = nid
+                } else {
+                    cur = existing
+                }
+            },
+        }
+    }
+
+    if r.nodes[cur.to_u64()].route_id != NO_ROUTE {
+        fail RouteError.DuplicateRoute { method, pattern: pattern.clone() }
+    }
+    r.nodes[cur.to_u64()].route_id = route_id
+    r.nodes[cur.to_u64()].handler_id = handler_id
+}
+
+priv fn insert_allow_segments(
+    mut r: Router,
+    root_id: u32,
+    pattern: str,
+    segs: [PatternSeg],
+    mbit: u16,
+) {
+    let raw: [u8] = pattern
+    let cur = root_id
+
+    for seg in segs {
+        match seg {
+            .Static { off, len } => {
+                cur = insert_static(mut r, cur, raw[off..(off + len)])
+            },
+            .Param { .. } => {
+                let existing = r.nodes[cur.to_u64()].param_child
+                if existing == NO_NODE {
+                    let nid = alloc_node(mut r, 0u32, 0u32)
+                    r.nodes[cur.to_u64()].param_child = nid
+                    cur = nid
+                } else {
+                    cur = existing
+                }
+            },
+            .Wildcard { .. } => {
+                let existing = r.nodes[cur.to_u64()].wild_child
+                if existing == NO_NODE {
+                    let nid = alloc_node(mut r, 0u32, 0u32)
+                    r.nodes[cur.to_u64()].wild_child = nid
+                    cur = nid
+                } else {
+                    cur = existing
+                }
+            },
+        }
+    }
+
+    r.nodes[cur.to_u64()].allow_mask = r.nodes[cur.to_u64()].allow_mask | mbit
+}
+
+// --- Iterative Zero-Allocation Radix Tree Lookup ---
+
+@inline
+priv fn prefix_matches(pool: [u8], off: u64, plen: u64, path: [u8], pos: u64) -> bool {
+    if plen > path.len() - pos {
+        return false
+    }
+    if plen <= 1u64 {
+        return true
+    }
+    pool[(off + 1u64)..(off + plen)].eq(path[(pos + 1u64)..(pos + plen)])
+}
+
+/// Fast-path deterministic radix lookup with ZERO backtrack-stack allocation.
+/// Only delegates to `match_tree_bt` if a visited node offers multiple competing branch kinds
+/// (e.g. both static and `:param` children, or a `*` wildcard alongside other branches).
+priv fn match_tree(
+    nodes: [RadixNode],
+    pool: [u8],
+    root: u32,
+    path: [u8],
+    mut spans: [ParamSpan; 16],
+) -> LookupOutcome {
+    let plen = path.len()
+    let cur: u32 = root
+    let pos: u64 = 0u64
+    let pcount: u8 = 0u8
+
+    loop {
+        let nidx = cur.to_u64()
+        let rid = nodes[nidx].route_id
+        if pos == plen {
+            if rid != NO_ROUTE {
+                return LookupOutcome.Found {
+                    route_id: rid,
+                    handler_id: nodes[nidx].handler_id,
+                    param_count: pcount,
+                }
+            }
+            let wild = nodes[nidx].wild_child
+            if wild != NO_NODE {
+                let widx = wild.to_u64()
+                let wrid = nodes[widx].route_id
+                if wrid != NO_ROUTE && pcount.to_u64() < MAX_PARAMS {
+                    spans[pcount.to_u64()] = ParamSpan { off: pos.to_u32(), len: 0u32 }
+                    return LookupOutcome.Found {
+                        route_id: wrid,
+                        handler_id: nodes[widx].handler_id,
+                        param_count: pcount + 1u8,
+                    }
+                }
+            }
+            return LookupOutcome.NotFound
+        }
+
+        let has_static = nodes[nidx].edge0_node != NO_NODE
+        let param = nodes[nidx].param_child
+        let wild = nodes[nidx].wild_child
+
+        // Branching ambiguity? Hand off to backtracking matcher at current cursor.
+        if (has_static && (param != NO_NODE || wild != NO_NODE)) || (param != NO_NODE && wild != NO_NODE) {
+            return match_tree_bt(nodes, pool, cur, pos, pcount, path, mut spans)
+        }
+
+        if has_static {
+            let child = find_static_child(nodes[nidx], path[pos])
+            if child == NO_NODE {
+                return LookupOutcome.NotFound
+            }
+            let cidx = child.to_u64()
+            let c_off = nodes[cidx].prefix_off.to_u64()
+            let c_len = nodes[cidx].prefix_len.to_u64()
+            if !prefix_matches(pool, c_off, c_len, path, pos) {
+                return LookupOutcome.NotFound
+            }
+            cur = child
+            pos += c_len
+            continue
+        }
+
+        if param != NO_NODE {
+            let end = std.bytes.find_byte(path, pos, plen, '/')
+            if end > pos && pcount.to_u64() < MAX_PARAMS {
+                spans[pcount.to_u64()] = ParamSpan {
+                    off: pos.to_u32(),
+                    len: (end - pos).to_u32(),
+                }
+                pcount += 1u8
+                pos = end
+                cur = param
+                continue
+            }
+            return LookupOutcome.NotFound
+        }
+
+        if wild != NO_NODE {
+            let widx = wild.to_u64()
+            let wrid = nodes[widx].route_id
+            if wrid != NO_ROUTE && pcount.to_u64() < MAX_PARAMS {
+                spans[pcount.to_u64()] = ParamSpan {
+                    off: pos.to_u32(),
+                    len: (plen - pos).to_u32(),
+                }
+                return LookupOutcome.Found {
+                    route_id: wrid,
+                    handler_id: nodes[widx].handler_id,
+                    param_count: pcount + 1u8,
+                }
+            }
+        }
+
+        return LookupOutcome.NotFound
+    }
+}
+
+priv fn match_tree_bt(
+    nodes: [RadixNode],
+    pool: [u8],
+    start_node: u32,
+    start_pos: u64,
+    start_pcount: u8,
+    path: [u8],
+    mut spans: [ParamSpan; 16],
+) -> LookupOutcome {
+    let plen = path.len()
+    let cur: u32 = start_node
+    let pos: u64 = start_pos
+    let pcount: u8 = start_pcount
+
+    let bt: [BacktrackFrame; 24] = [
+        BacktrackFrame { kind: 0u8, param_count: 0u8, node: NO_NODE, pos: 0u32 };
+        24
+    ]
+    let bt_len: u64 = 0u64
+
+    loop {
+        let nidx = cur.to_u64()
+        let rid = nodes[nidx].route_id
+        if pos == plen && rid != NO_ROUTE {
+            return LookupOutcome.Found {
+                route_id: rid,
+                handler_id: nodes[nidx].handler_id,
+                param_count: pcount,
+            }
+        }
+
+        let wild = nodes[nidx].wild_child
+        if wild != NO_NODE && bt_len < MAX_BACKTRACK {
+            bt[bt_len] = BacktrackFrame {
+                kind: BT_WILD,
+                param_count: pcount,
+                node: wild,
+                pos: pos.to_u32(),
+            }
+            bt_len += 1u64
+        }
+
+        let param = nodes[nidx].param_child
+        if pos < plen && param != NO_NODE && bt_len < MAX_BACKTRACK {
+            bt[bt_len] = BacktrackFrame {
+                kind: BT_PARAM,
+                param_count: pcount,
+                node: param,
+                pos: pos.to_u32(),
+            }
+            bt_len += 1u64
+        }
+
+        let advanced: bool = false
+        if pos < plen {
+            let child = find_static_child(nodes[nidx], path[pos])
+            if child != NO_NODE {
+                let cidx = child.to_u64()
+                let c_off = nodes[cidx].prefix_off.to_u64()
+                let c_len = nodes[cidx].prefix_len.to_u64()
+                if prefix_matches(pool, c_off, c_len, path, pos) {
+                    cur = child
+                    pos += c_len
+                    advanced = true
+                }
+            }
+        }
+
+        if advanced {
+            continue
+        }
+
+        let resumed: bool = false
+        while bt_len > 0u64 {
+            bt_len -= 1u64
+            let frame = bt[bt_len]
+            let fpos = frame.pos.to_u64()
+            let fpcount = frame.param_count
+            if frame.kind == BT_PARAM {
+                let end = std.bytes.find_byte(path, fpos, plen, '/')
+                if end > fpos && fpcount.to_u64() < MAX_PARAMS {
+                    spans[fpcount.to_u64()] = ParamSpan {
+                        off: fpos.to_u32(),
+                        len: (end - fpos).to_u32(),
+                    }
+                    pcount = fpcount + 1u8
+                    pos = end
+                    cur = frame.node
+                    resumed = true
+                    break
+                }
+            } else {
+                let widx = frame.node.to_u64()
+                let wrid = nodes[widx].route_id
+                if wrid != NO_ROUTE && fpcount.to_u64() < MAX_PARAMS {
+                    spans[fpcount.to_u64()] = ParamSpan {
+                        off: fpos.to_u32(),
+                        len: (plen - fpos).to_u32(),
+                    }
+                    return LookupOutcome.Found {
+                        route_id: wrid,
+                        handler_id: nodes[widx].handler_id,
+                        param_count: fpcount + 1u8,
+                    }
+                }
+            }
+        }
+
+        if !resumed {
+            break LookupOutcome.NotFound
+        }
+    }
+}
+
+/// Exhaustive single-walk matcher over `any_root` collecting the exact union of HTTP methods
+/// matching `path` (even across overlapping static/param/wildcard patterns registered under different methods).
+priv fn match_allow_mask(
+    nodes: [RadixNode],
+    pool: [u8],
+    root: u32,
+    path: [u8],
+) -> u16 {
+    let plen = path.len()
+    let cur: u32 = root
+    let pos: u64 = 0u64
+    let found_mask: u16 = 0u16
+
+    // Fast deterministic path until we see any node with multiple branches.
+    loop {
+        let nidx = cur.to_u64()
+        if pos == plen {
+            found_mask = found_mask | nodes[nidx].allow_mask
+            let wild = nodes[nidx].wild_child
+            if wild != NO_NODE {
+                found_mask = found_mask | nodes[wild.to_u64()].allow_mask
+            }
+            return found_mask
+        }
+
+        let has_static = nodes[nidx].edge0_node != NO_NODE
+        let param = nodes[nidx].param_child
+        let wild = nodes[nidx].wild_child
+
+        if (has_static && (param != NO_NODE || wild != NO_NODE)) || (param != NO_NODE && wild != NO_NODE) {
+            return found_mask | match_allow_mask_bt(nodes, pool, cur, pos, path)
+        }
+
+        if has_static {
+            let child = find_static_child(nodes[nidx], path[pos])
+            if child == NO_NODE {
+                return found_mask
+            }
+            let cidx = child.to_u64()
+            let c_off = nodes[cidx].prefix_off.to_u64()
+            let c_len = nodes[cidx].prefix_len.to_u64()
+            if !prefix_matches(pool, c_off, c_len, path, pos) {
+                return found_mask
+            }
+            cur = child
+            pos += c_len
+            continue
+        }
+
+        if param != NO_NODE {
+            let end = std.bytes.find_byte(path, pos, plen, '/')
+            if end > pos {
+                pos = end
+                cur = param
+                continue
+            }
+            return found_mask
+        }
+
+        if wild != NO_NODE {
+            found_mask = found_mask | nodes[wild.to_u64()].allow_mask
+        }
+        return found_mask
+    }
+}
+
+priv fn match_allow_mask_bt(
+    nodes: [RadixNode],
+    pool: [u8],
+    start_node: u32,
+    start_pos: u64,
+    path: [u8],
+) -> u16 {
+    let plen = path.len()
+    let cur: u32 = start_node
+    let pos: u64 = start_pos
+    let found_mask: u16 = 0u16
+
+    let bt: [BacktrackFrame; 24] = [
+        BacktrackFrame { kind: 0u8, param_count: 0u8, node: NO_NODE, pos: 0u32 };
+        24
+    ]
+    let bt_len: u64 = 0u64
+
+    loop {
+        let nidx = cur.to_u64()
+        if pos == plen {
+            found_mask = found_mask | nodes[nidx].allow_mask
+        }
+
+        let wild = nodes[nidx].wild_child
+        if wild != NO_NODE {
+            found_mask = found_mask | nodes[wild.to_u64()].allow_mask
+        }
+
+        let param = nodes[nidx].param_child
+        if pos < plen && param != NO_NODE && bt_len < MAX_BACKTRACK {
+            bt[bt_len] = BacktrackFrame {
+                kind: BT_PARAM,
+                param_count: 0u8,
+                node: param,
+                pos: pos.to_u32(),
+            }
+            bt_len += 1u64
+        }
+
+        let advanced: bool = false
+        if pos < plen {
+            let child = find_static_child(nodes[nidx], path[pos])
+            if child != NO_NODE {
+                let cidx = child.to_u64()
+                let c_off = nodes[cidx].prefix_off.to_u64()
+                let c_len = nodes[cidx].prefix_len.to_u64()
+                if prefix_matches(pool, c_off, c_len, path, pos) {
+                    cur = child
+                    pos += c_len
+                    advanced = true
+                }
+            }
+        }
+
+        if advanced {
+            continue
+        }
+
+        let resumed: bool = false
+        while bt_len > 0u64 {
+            bt_len -= 1u64
+            let frame = bt[bt_len]
+            let fpos = frame.pos.to_u64()
+            let end = std.bytes.find_byte(path, fpos, plen, '/')
+            if end > fpos {
+                pos = end
+                cur = frame.node
+                resumed = true
+                break
+            }
+        }
+
+        if !resumed {
+            break found_mask
+        }
+    }
+}
+
+// --- Total, Trap-Free Percent Encoding & Decoding Helpers ---
+
+@inline
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_i32() }
+    -1
+}
+
+/// Total, panic-free percent decoder for path parameters.
+/// Fast-paths inputs without `%`. Malformed `%` escapes are preserved verbatim; invalid UTF-8 is lossily replaced.
+pub fn percent_decode_path_bytes(raw: [u8]) -> str {
+    let n = raw.len()
+    let has_pct = for i in 0u64..n {
+        if raw[i] == '%' { break true }
+    } else {
+        false
+    }
+    if !has_pct {
+        return std.text.from_utf8_lossy(raw)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '%' && i + 2u64 < n {
+            let hi = hex_val(raw[i + 1u64])
+            let lo = hex_val(raw[i + 2u64])
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn push_pct_encoded(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_byte(hex_digit((b >> 4u8) & 0x0Fu8))
+    out.push_byte(hex_digit(b & 0x0Fu8))
+}
+
+priv fn percent_encode_segment(mut out: std.bytes.Bytes, val: str) {
+    let raw: [u8] = val
+    for b in raw {
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            push_pct_encoded(mut out, b)
+        }
+    }
+}
+
+priv fn percent_encode_wildcard(mut out: std.bytes.Bytes, val: str) {
+    let raw: [u8] = val
+    for b in raw {
+        if is_unreserved(b) || b == '/' {
+            out.push_byte(b)
+        } else {
+            push_pct_encoded(mut out, b)
+        }
+    }
+}
+
+priv fn find_param_value(params: [(str, str)], key: str, route: str) -> str fails { ReverseError } {
+    for pair in params {
+        if pair.0 == key {
+            return pair.1.clone()
+        }
+    }
+    fail ReverseError.MissingParam { route: route.clone(), param: key.clone() }
+}
+
+priv fn find_wildcard_value(params: [(str, str)], wname: str, route: str) -> str fails { ReverseError } {
+    for pair in params {
+        if pair.0 == wname || pair.0 == "*" {
+            return pair.1.clone()
+        }
+    }
+    fail ReverseError.MissingParam { route: route.clone(), param: wname.clone() }
+}
