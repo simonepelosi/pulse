@@ -196,6 +196,7 @@ pub struct App {
     priv middlewares: Vec<CompiledMiddleware>
     priv req_id_counters: Vec<std.sync.Atomic<u64>>
     priv rate_tables: Vec<RateLimitTable>
+    priv concurrency_counters: Vec<std.sync.Atomic<u64>>
     priv global_mw_ids: Vec<u32>
     priv compiled_chains: Vec<Vec<u32>>
     priv error_handler: fn(move HttpError, move Context, bool) -> Response
@@ -223,6 +224,7 @@ pub fn App.new() -> App {
         middlewares: [],
         req_id_counters: [],
         rate_tables: [],
+        concurrency_counters: [],
         global_mw_ids: [],
         compiled_chains: [],
         error_handler: default_error_handler,
@@ -321,6 +323,26 @@ pub fn App.pre_rewrite(mut app: App, move cfg: RewriteConfig) {
     app.pre(PreMiddleware.Rewrite(move cfg))
 }
 
+/// Registers `HTTPSRedirect` pre-routing middleware redirecting `http://` to `https://`.
+pub fn App.pre_https_redirect(mut app: App, cfg: HttpsRedirectConfig = HttpsRedirectConfig.default()) {
+    app.pre(PreMiddleware.HttpsRedirect(cfg))
+}
+
+/// Registers `WWWRedirect` pre-routing middleware (`example.com` -> `www.example.com`).
+pub fn App.pre_www_redirect(mut app: App, cfg: WwwRedirectConfig = WwwRedirectConfig.default()) {
+    app.pre(PreMiddleware.WwwRedirect(cfg))
+}
+
+/// Registers `NonWWWRedirect` pre-routing middleware (`www.example.com` -> `example.com`).
+pub fn App.pre_non_www_redirect(mut app: App, code: u16 = 301u16) {
+    app.pre(PreMiddleware.WwwRedirect(WwwRedirectConfig { mode: WwwRedirectMode.RemoveWww, code }))
+}
+
+/// Registers `MethodOverride` pre-routing middleware (`X-HTTP-Method-Override` / `_method` on `POST`).
+pub fn App.pre_method_override(mut app: App, move cfg: MethodOverrideConfig = MethodOverrideConfig.default()) {
+    app.pre(PreMiddleware.MethodOverride(move cfg))
+}
+
 /// Registers a custom pure pre-routing function middleware.
 pub fn App.pre_fn(
     mut app: App,
@@ -352,6 +374,21 @@ pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
         .Secure(scfg) => CompiledMiddleware.Secure(compile_secure(move scfg)),
         .BasicAuth(bacfg) => CompiledMiddleware.BasicAuth(move bacfg),
         .KeyAuth(kacfg) => CompiledMiddleware.KeyAuth(move kacfg),
+        .Jwt(jcfg) => CompiledMiddleware.Jwt(move jcfg),
+        .Csrf(ccfg) => {
+            let cidx = app.req_id_counters.len().to_u32()
+            app.req_id_counters.push(std.sync.Atomic.new<u64>(1u64))
+            CompiledMiddleware.Csrf(compile_csrf(move ccfg, cidx))
+        },
+        .Compress(ccfg) => CompiledMiddleware.Compress(ccfg),
+        .Decompress(dcfg) => CompiledMiddleware.Decompress(dcfg),
+        .Etag(ecfg) => CompiledMiddleware.Etag(ecfg),
+        .BodyDump(bdcfg) => CompiledMiddleware.BodyDump(bdcfg),
+        .ConcurrencyLimit(clcfg) => {
+            let cidx = app.concurrency_counters.len().to_u32()
+            app.concurrency_counters.push(std.sync.Atomic.new<u64>(0u64))
+            CompiledMiddleware.ConcurrencyLimit(CompiledConcurrencyLimit { cfg: clcfg, counter_idx: cidx })
+        },
         .Custom(cm) => CompiledMiddleware.Custom(cm),
         .Hook(hk) => CompiledMiddleware.Hook(hk),
     }
@@ -412,6 +449,41 @@ pub fn App.use_basic_auth(mut app: App, move cfg: BasicAuthConfig) -> u32 {
 /// Registers global `KeyAuth` middleware (`401 Unauthorized` + `WWW-Authenticate`).
 pub fn App.use_key_auth(mut app: App, move cfg: KeyAuthConfig) -> u32 {
     app.use_mw(Middleware.KeyAuth(move cfg))
+}
+
+/// Registers global `JWT` authentication middleware (`HS256`/`HS384`/`HS512`/`EdDSA`).
+pub fn App.use_jwt(mut app: App, move cfg: JwtConfig) -> u32 {
+    app.use_mw(Middleware.Jwt(move cfg))
+}
+
+/// Registers global `CSRF` protection middleware (`Sec-Fetch-Site` + constant-time double-submit cookie).
+pub fn App.use_csrf(mut app: App, move cfg: CsrfConfig = CsrfConfig.default()) -> u32 {
+    app.use_mw(Middleware.Csrf(move cfg))
+}
+
+/// Registers global response compression middleware (`zstd`, `gzip`, `deflate`).
+pub fn App.use_compress(mut app: App, cfg: CompressConfig = CompressConfig.default()) -> u32 {
+    app.use_mw(Middleware.Compress(cfg))
+}
+
+/// Registers global request decompression middleware (`Content-Encoding: gzip | deflate | zstd`).
+pub fn App.use_decompress(mut app: App, cfg: DecompressConfig = DecompressConfig.default()) -> u32 {
+    app.use_mw(Middleware.Decompress(cfg))
+}
+
+/// Registers global `ETag` hashing & `If-None-Match` -> `304 Not Modified` middleware.
+pub fn App.use_etag(mut app: App, cfg: EtagConfig = EtagConfig.default()) -> u32 {
+    app.use_mw(Middleware.Etag(cfg))
+}
+
+/// Registers global `BodyDump` observability / webhook-auditing middleware.
+pub fn App.use_body_dump(mut app: App, cfg: BodyDumpConfig) -> u32 {
+    app.use_mw(Middleware.BodyDump(cfg))
+}
+
+/// Registers global lock-free `ConcurrencyLimit` load-shedding middleware (`503 Service Unavailable`).
+pub fn App.use_concurrency_limit(mut app: App, cfg: ConcurrencyLimitConfig = ConcurrencyLimitConfig.default()) -> u32 {
+    app.use_mw(Middleware.ConcurrencyLimit(cfg))
 }
 
 /// Returns a `http.ServeOptions` whose `config.max_body` reflects the strictest global `BodyLimit`
@@ -827,6 +899,11 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                     let raw_inner = pre_ctx.into_raw_request()
                     pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path, app.proxy_cfg.clone())
                 },
+                .RewriteMethod { method } => {
+                    let raw_inner = pre_ctx.into_raw_request()
+                    raw_inner.head.method = method
+                    pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override, app.proxy_cfg.clone())
+                },
                 .Respond { response } => {
                     return PreparedDispatch.ShortCircuit { response: response.into_raw() }
                 },
@@ -1072,6 +1149,7 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             app.middlewares.view_of(),
             app.req_id_counters.view_of(),
             app.rate_tables.view_of(),
+            app.concurrency_counters.view_of(),
             chain_slice,
             move ctx,
             slot_opt,
@@ -1106,6 +1184,7 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         app.middlewares.view_of(),
         app.req_id_counters.view_of(),
         app.rate_tables.view_of(),
+        app.concurrency_counters.view_of(),
         chain_slice,
         move ctx,
         slot_opt,

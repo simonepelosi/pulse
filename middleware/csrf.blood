@@ -1,0 +1,144 @@
+namespace pulse
+
+priv const DEFAULT_CSRF_SIP_KEY: [u8; 16] = [
+    0x70u8, 0x75u8, 0x6Cu8, 0x73u8, 0x65u8, 0x2Du8, 0x63u8, 0x73u8,
+    0x72u8, 0x66u8, 0x2Du8, 0x74u8, 0x6Fu8, 0x6Bu8, 0x65u8, 0x6Eu8,
+]
+
+/// Configuration for defense-in-depth CSRF protection middleware:
+/// combines modern `Sec-Fetch-Site` cross-origin rejection with constant-time double-submit cookie verification.
+pub struct CsrfConfig {
+    pub cookie_name: str = "_csrf"
+    pub header_name: str = "X-CSRF-Token"
+    pub cookie_path: str = "/"
+    pub cookie_secure: bool = false
+    pub cookie_same_site: http.SameSite = http.SameSite.Lax
+    /// Check `Sec-Fetch-Site: cross-site` header on state-changing requests (Echo v5 / Go 1.25 style).
+    pub check_sec_fetch_site: bool = true
+    /// Optional trusted origins exempted from `Sec-Fetch-Site: cross-site` rejection.
+    pub trusted_origins: Vec<str> = []
+    /// Optional custom token generator (defaults to SipHash-1-3 keyed monotonic hex token).
+    pub token_generator: Option<fn() -> str> = .None
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `CsrfConfig` (`_csrf` cookie, `X-CSRF-Token` header, `Sec-Fetch-Site` check enabled).
+pub fn CsrfConfig.default() -> CsrfConfig {
+    CsrfConfig {}
+}
+
+priv struct CompiledCsrf {
+    cfg: CsrfConfig
+    counter_idx: u32
+    sip_key: std.crypto.SipKey
+}
+
+priv fn compile_csrf(move cfg: CsrfConfig, counter_idx: u32) -> CompiledCsrf {
+    let seed = std.perf.now_ns()
+    let kbytes: [u8; 16] = DEFAULT_CSRF_SIP_KEY
+    for i in 0u64..8u64 {
+        kbytes[i] = kbytes[i] ^ ((seed >> (i * 8u64)) & 0xFFu64).to_u8()
+    }
+    CompiledCsrf {
+        cfg: move cfg,
+        counter_idx,
+        sip_key: std.crypto.SipKey.from_bytes(kbytes),
+    }
+}
+
+priv fn is_safe_csrf_method(m: http.Method) -> bool {
+    m is http.Method.Get | http.Method.Head | http.Method.Options | http.Method.Trace
+}
+
+priv fn generate_csrf_token(comp: CompiledCsrf, counters: [std.sync.Atomic<u64>]) -> str {
+    if comp.cfg.token_generator is .Some(gen) {
+        return gen()
+    }
+    let idx = comp.counter_idx.to_u64()
+    let seq = if idx < counters.len() {
+        counters[idx].fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else {
+        1u64
+    }
+    let msg = std.bytes.Bytes.with_capacity(16u64)
+    msg.push_u64_le(seq)
+    msg.push_u64_le(std.perf.now_ns())
+    let h1 = comp.sip_key.hash13(msg.view_of())
+    msg.push_u64_le(h1)
+    let h2 = comp.sip_key.hash13(msg.view_of())
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_hex(h1, 16u64, std.enc.Case.Lower)
+    out.push_hex(h2, 16u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+/// Checks CSRF policy on incoming request `c`.
+/// On safe methods, returns a token to mint in a cookie if not already present.
+/// On unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`), validates `Sec-Fetch-Site` and double-submit token (`403` on failure).
+priv fn csrf_before_compiled(
+    comp: CompiledCsrf,
+    counters: [std.sync.Atomic<u64>],
+    mut c: Context,
+) -> Option<str> fails { HttpError } {
+    let cfg = comp.cfg
+    let existing_cookie = c.cookie(cfg.cookie_name)
+
+    if is_safe_csrf_method(c.method()) {
+        match existing_cookie {
+            .Some(tok) if !tok.is_empty() => {
+                c.set("csrf_token", tok)
+                return .None
+            },
+            _ => {
+                let fresh = generate_csrf_token(comp, counters)
+                c.set("csrf_token", fresh)
+                return .Some(move fresh)
+            },
+        }
+    }
+
+    // 1. Modern browser Sec-Fetch-Site defense against cross-site state-changing requests
+    if cfg.check_sec_fetch_site {
+        if c.header("Sec-Fetch-Site") is .Some(sfs) {
+            if sfs.trim().eq_ignore_ascii_case("cross-site") {
+                let trusted = match c.header("Origin") {
+                    .Some(orig) => cfg.trusted_origins.contains(orig),
+                    .None => false,
+                }
+                if !trusted {
+                    fail HttpError.forbidden("cross-site request blocked by CSRF policy")
+                }
+            }
+        }
+    }
+
+    // 2. Constant-time double-submit cookie vs header token check
+    let .Some(cookie_tok) = existing_cookie else {
+        fail HttpError.forbidden("missing CSRF cookie")
+    }
+    if cookie_tok.is_empty() {
+        fail HttpError.forbidden("empty CSRF cookie")
+    }
+    let .Some(req_tok) = c.header(cfg.header_name) else {
+        fail HttpError.forbidden("missing CSRF header token")
+    }
+    if !constant_time_eq(cookie_tok, req_tok.trim()) {
+        fail HttpError.forbidden("invalid CSRF token")
+    }
+    c.set("csrf_token", cookie_tok)
+    .None
+}
+
+/// Appends the freshly minted CSRF cookie onto `res` when generated on a safe request.
+priv fn csrf_after_compiled(comp: CompiledCsrf, minted_token: Option<str>, move res: Response) -> Response {
+    let .Some(tok) = minted_token else {
+        return res
+    }
+    let opts = http.CookieOptions {
+        path: comp.cfg.cookie_path.clone(),
+        http_only: false,
+        secure: comp.cfg.cookie_secure,
+        same_site: comp.cfg.cookie_same_site,
+    }
+    res.with_cookie(comp.cfg.cookie_name, tok, opts)
+}

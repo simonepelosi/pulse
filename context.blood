@@ -694,6 +694,14 @@ pub fn Context.real_ip(c: Context) -> str {
     c.remote_ip.clone()
 }
 
+/// Replaces `c`'s buffered request body in-place (used by `Decompress` middleware).
+priv fn context_replace_body(mut c: Context, new_body: [u8]) {
+    let off = c.req.rx.len().to_u32()
+    c.req.rx.push_bytes(new_body)
+    c.req.body_span = std.bytes.Span { off, len: new_body.len().to_u32() }
+    c.req.head.content_length = new_body.len()
+}
+
 /// Zero-copy view of the raw request body bytes.
 pub fn Context.body_bytes(c: Context) -> [u8] from { c } {
     c.req.body_bytes()

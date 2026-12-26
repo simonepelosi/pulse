@@ -1,0 +1,136 @@
+namespace pulse
+
+priv fn sign_cookie_payload(name: str, value: str, secret: [u8]) -> str {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(name)
+    mac.update("=")
+    mac.update(value)
+    let tag = mac.finish()
+    let val_b64 = std.enc.base64_str(value, std.enc.Base64.UrlNoPad)
+    let tag_b64 = std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+    "$val_b64.$tag_b64"
+}
+
+/// Appends an HMAC-SHA256 authenticated `Set-Cookie` header (bound to cookie `name` to prevent cookie swapping).
+pub fn Response.with_signed_cookie(
+    move r: Response,
+    name: str,
+    value: str,
+    secret: [u8],
+    opts: http.CookieOptions = http.CookieOptions { http_only: true, path: "/" },
+) -> Response {
+    let signed = sign_cookie_payload(name, value, secret)
+    r.with_cookie(name, signed, opts)
+}
+
+/// Reads and verifies an HMAC-SHA256 signed cookie in constant time (`std.crypto.ct_eq`).
+/// Returns `.None` if the cookie is missing, malformed, tampered with, or signed for a different name.
+pub fn Context.signed_cookie(c: Context, name: str, secret: [u8]) -> Option<str> {
+    let .Some(raw_val) = c.cookie(name) else {
+        return .None
+    }
+    let raw: [u8] = raw_val
+    let dot = std.bytes.find_byte(raw, 0u64, raw.len(), '.')
+    if dot == 0u64 || dot + 1u64 >= raw.len() {
+        return .None
+    }
+    let val_bytes = match try std.enc.base64_decode_vec(raw[0..dot], std.enc.Base64.UrlNoPad) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let got_tag = match try std.enc.base64_decode_vec(raw[(dot + 1u64)..raw.len()], std.enc.Base64.UrlNoPad) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(name)
+    mac.update("=")
+    mac.update(val_bytes.view_of())
+    let expected = mac.finish()
+    if !std.crypto.ct_eq(expected, got_tag.view_of()) {
+        return .None
+    }
+    match try std.text.from_utf8_slice(val_bytes.view_of()) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+/// Appends an AES-128-GCM or AES-256-GCM AEAD encrypted `Set-Cookie` header using explicit 12-byte `nonce`
+/// (AAD bound to cookie `name`). Key length must be 16 or 32 bytes; nonce length must be 12 bytes.
+pub fn Response.with_encrypted_cookie(
+    move r: Response,
+    name: str,
+    value: str,
+    key: [u8],
+    nonce: [u8],
+    opts: http.CookieOptions = http.CookieOptions { http_only: true, path: "/" },
+) -> Response fails { HttpError } {
+    if nonce.len() != std.crypto.AEAD_NONCE_LEN {
+        fail HttpError.internal_error("encrypted cookie nonce must be 12 bytes")
+    }
+    let gcm = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        e => fail HttpError.internal_error("invalid AES-GCM cookie key: ${std.text.show(e)}"),
+    }
+    defer gcm.wipe()
+    let sealed = std.bytes.Bytes.with_capacity(12u64 + value.len() + 16u64)
+    sealed.push_bytes(nonce)
+    try {
+        gcm.seal(nonce, name, value, mut sealed)?
+    } catch {
+        e => fail HttpError.internal_error("AES-GCM cookie seal failed: ${std.text.show(e)}"),
+    }
+    let encoded = std.enc.base64_str(sealed.view_of(), std.enc.Base64.UrlNoPad)
+    r.with_cookie(name, encoded, opts)
+}
+
+/// Appends an AES-GCM encrypted `Set-Cookie` header using a fresh OS-CSPRNG 12-byte nonce (`needs { std.sys.Random }`).
+pub fn Response.with_encrypted_cookie_random(
+    move r: Response,
+    name: str,
+    value: str,
+    key: [u8],
+    opts: http.CookieOptions = http.CookieOptions { http_only: true, path: "/" },
+) -> Response
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    let nonce = try {
+        std.sys.Random.bytes(12u64)?
+    } catch {
+        e => fail HttpError.internal_error("CSPRNG nonce generation failed: ${std.text.show(e)}"),
+    }
+    r.with_encrypted_cookie(name, value, key, nonce.view_of(), opts)?
+}
+
+/// Reads, authenticates, and decrypts an AES-128/256-GCM encrypted cookie (AAD bound to cookie `name`).
+/// Returns `.None` if missing, malformed, tampered with, or encrypted under a different key or cookie name.
+pub fn Context.encrypted_cookie(c: Context, name: str, key: [u8]) -> Option<str> {
+    let .Some(raw_val) = c.cookie(name) else {
+        return .None
+    }
+    let decoded = match try std.enc.base64_decode_vec(raw_val, std.enc.Base64.UrlNoPad) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let dslice = decoded.view_of()
+    if dslice.len() < 28u64 {
+        return .None
+    }
+    let gcm = match try std.crypto.AesGcmKey.new(key) {
+        .Ok(k) => k,
+        .Err(_) => return .None,
+    }
+    defer gcm.wipe()
+    let plain = std.bytes.Bytes.with_capacity(dslice.len() - 28u64)
+    match try gcm.open(dslice[0..12], name, dslice[12..dslice.len()], mut plain) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match try std.text.from_utf8_slice(plain.view_of()) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
