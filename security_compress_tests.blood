@@ -1,0 +1,319 @@
+namespace pulse
+
+priv fn h_large_text(move c: Context) -> Result<Response, HttpError> {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0u64..80u64 {
+        out.push_str("pulse-ultra-fast-blood-http-")
+    }
+    .Ok(c.text(200u16, out.into_str_lossy()))
+}
+
+priv fn h_small_text(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "tiny"))
+}
+
+priv fn h_echo_text_body(move c: Context) -> Result<Response, HttpError> {
+    let txt = adapt(try c.body_text())?
+    .Ok(c.text(200u16, move txt))
+}
+
+priv fn h_jwt_whoami(move c: Context) -> Result<Response, HttpError> {
+    let sub = c.get_cloned("jwt_sub") ?? ""
+    let claims = c.get_cloned("jwt_claims") ?? ""
+    .Ok(c.text(200u16, "sub=$sub|claims=$claims"))
+}
+
+priv fn h_csrf_ok(move c: Context) -> Result<Response, HttpError> {
+    let tok = c.get_cloned("csrf_token") ?? ""
+    .Ok(c.text(200u16, "csrf=$tok"))
+}
+
+priv fn h_method_echo(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, method_name(c.method())))
+}
+
+priv fn h_signed_cookie_set(move c: Context) -> Result<Response, HttpError> {
+    let key: [u8; 16] = [1u8; 16]
+    .Ok(c.text(200u16, "set").with_signed_cookie("session", "user-42", key))
+}
+
+priv fn h_signed_cookie_get(move c: Context) -> Result<Response, HttpError> {
+    let key: [u8; 16] = [1u8; 16]
+    let val = c.signed_cookie("session", key) ?? "invalid"
+    .Ok(c.text(200u16, move val))
+}
+
+priv fn h_enc_cookie_set(move c: Context) -> Result<Response, HttpError> {
+    let key: [u8; 32] = [7u8; 32]
+    let nonce: [u8; 12] = [3u8; 12]
+    let r = adapt(try c.text(200u16, "set").with_encrypted_cookie("vault", "payload-99", key, nonce))?
+    .Ok(move r)
+}
+
+priv fn h_enc_cookie_get(move c: Context) -> Result<Response, HttpError> {
+    let key: [u8; 32] = [7u8; 32]
+    let val = c.encrypted_cookie("vault", key) ?? "invalid"
+    .Ok(c.text(200u16, move val))
+}
+
+priv fn fixed_jwt_clock() -> i64 {
+    1_700_000_000
+}
+
+priv fn fixed_csrf_gen() -> str {
+    "fixed-csrf-token-value"
+}
+
+priv fn noop_body_dump(rec: BodyDumpRecord) {
+    assert rec.status == 200u16 || rec.status == 304u16
+    assert !rec.path.is_empty()
+}
+
+test "middleware: Compress (zstd, gzip, deflate) and Decompress with zip-bomb protection" {
+    let app = pulse.new()
+    let _ = app.use_compress(CompressConfig { min_length: 128u64, ..CompressConfig.default() })
+    let _ = app.use_decompress(DecompressConfig { max_decompressed_bytes: 512u64 })
+    let _ = app.get("/large", h_large_text)?
+    let _ = app.get("/small", h_small_text)?
+    let _ = app.post("/echo", h_echo_text_body)?
+    let t = test_app(move app)
+
+    // 1. Zstd preferred over gzip on equal q
+    let r_zstd = t.send(TestRequest.get("/large").header("Accept-Encoding", "gzip, zstd"))?
+    assert r_zstd.status() == 200u16
+    assert r_zstd.header("Content-Encoding") == .Some("zstd")
+    assert r_zstd.header("Vary") == .Some("Accept-Encoding")
+    let dec_z = std.compress.zstd.decompress(r_zstd.bytes(), 4096u64)?
+    assert std.text.from_utf8_lossy(dec_z.view_of()).starts_with("pulse-ultra-fast-")
+
+    // 2. Gzip selected when zstd disallowed via q=0
+    let r_gzip = t.send(TestRequest.get("/large").header("Accept-Encoding", "zstd;q=0, gzip;q=0.9"))?
+    assert r_gzip.header("Content-Encoding") == .Some("gzip")
+    let dec_g = std.compress.gzip.decompress(r_gzip.bytes(), 4096u64)?
+    assert std.text.from_utf8_lossy(dec_g.view_of()).starts_with("pulse-ultra-fast-")
+
+    // 3. Deflate selected when explicitly requested
+    let r_defl = t.send(TestRequest.get("/large").header("Accept-Encoding", "deflate"))?
+    assert r_defl.header("Content-Encoding") == .Some("deflate")
+    let dec_d = std.compress.deflate.inflate_raw(r_defl.bytes(), 4096u64)?
+    assert std.text.from_utf8_lossy(dec_d.view_of()).starts_with("pulse-ultra-fast-")
+
+    // 4. Below min_length stays uncompressed
+    let r_small = t.send(TestRequest.get("/small").header("Accept-Encoding", "gzip, zstd"))?
+    assert r_small.header("Content-Encoding") == .None
+    assert r_small.text()? == "tiny"
+
+    // 5. Decompress incoming gzip, zstd, and deflate request bodies
+    let gz_in = std.compress.gzip.compress(b"hello-gzip-body")
+    let rg = t.send(TestRequest.post("/echo").header("Content-Encoding", "gzip").body(move gz_in))?
+    assert rg.status() == 200u16 && rg.text()? == "hello-gzip-body"
+
+    let zs_in = std.compress.zstd.compress(b"hello-zstd-body")
+    let rz = t.send(TestRequest.post("/echo").header("Content-Encoding", "zstd").body(move zs_in))?
+    assert rz.status() == 200u16 && rz.text()? == "hello-zstd-body"
+
+    let df_in = std.compress.deflate.deflate(b"hello-deflate-body")
+    let rd = t.send(TestRequest.post("/echo").header("Content-Encoding", "deflate").body(move df_in))?
+    assert rd.status() == 200u16 && rd.text()? == "hello-deflate-body"
+
+    // 6. Zip-bomb exceeding max_decompressed_bytes (512B) -> 413 Payload Too Large
+    let big = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0u64..2048u64 {
+        big.push_byte('A')
+    }
+    let bomb = std.compress.gzip.compress(big.view_of())
+    let rbomb = t.send(TestRequest.post("/echo").header("Content-Encoding", "gzip").body(move bomb))?
+    assert rbomb.status() == 413u16
+
+    // 7. Corrupt compressed body -> 400; unsupported encoding -> 415
+    let corrupt: Vec<u8> = b"not-valid-gzip"
+    assert t.send(TestRequest.post("/echo").header("Content-Encoding", "gzip").body(move corrupt))?.status() == 400u16
+    let other: Vec<u8> = b"abc"
+    assert t.send(TestRequest.post("/echo").header("Content-Encoding", "lz4").body(move other))?.status() == 415u16
+}
+
+test "middleware: JWT (HS256, HS384, HS512, EdDSA), alg-confusion rejection, exp/nbf/iss/aud" {
+    let key: [u8; 32] = [42u8; 32]
+    let valid_claims = "{\"sub\":\"user-7\",\"iss\":\"pulse\",\"aud\":[\"api\",\"admin\"],\"exp\":1700003600,\"nbf\":1699999000,\"iat\":1699999500,\"jti\":\"j1\"}"
+
+    // HS256 / HS384 / HS512 sign & verify round-trips
+    let tok256 = jwt_sign(JwtAlg.HS256, key, valid_claims)?
+    let tok384 = jwt_sign(JwtAlg.HS384, key, valid_claims)?
+    let tok512 = jwt_sign(JwtAlg.HS512, key, valid_claims)?
+
+    let cfg256 = JwtConfig {
+        issuer: "pulse",
+        audience: "api",
+        require_exp: true,
+        clock_fn: .Some(fixed_jwt_clock),
+        ..JwtConfig.hmac(key, JwtAlg.HS256)
+    }
+    let c256 = jwt_verify(cfg256, tok256, .Some(1_700_000_000))?
+    assert c256.sub == "user-7" && c256.iss == "pulse" && c256.jti == "j1"
+
+    let c384 = jwt_verify(JwtConfig.hmac(key, JwtAlg.HS384), tok384, .Some(1_700_000_000))?
+    assert c384.sub == "user-7"
+    let c512 = jwt_verify(JwtConfig.hmac(key, JwtAlg.HS512), tok512, .Some(1_700_000_000))?
+    assert c512.sub == "user-7"
+
+    // Algorithm confusion (HS384 token against HS256 config) and alg="none" MUST fail
+    assert (try jwt_verify(cfg256, tok384, .Some(1_700_000_000))) is .Err(_)
+    let none_hdr = std.enc.base64_str("{\"alg\":\"none\",\"typ\":\"JWT\"}", std.enc.Base64.UrlNoPad)
+    let none_pay = std.enc.base64_str(valid_claims, std.enc.Base64.UrlNoPad)
+    assert (try jwt_verify(cfg256, "$none_hdr.$none_pay.", .Some(1_700_000_000))) is .Err(_)
+
+    // Expired & not-yet-valid tokens MUST fail
+    assert (try jwt_verify(cfg256, tok256, .Some(1_700_010_000))) is .Err(_)
+    assert (try jwt_verify(cfg256, tok256, .Some(1_600_000_000))) is .Err(_)
+
+    // EdDSA (Ed25519) sign & verify + Clock-backed verification
+    let seed: [u8; 32] = [9u8; 32]
+    let pub_key = std.crypto.ed25519_public(seed)
+    let ed_tok = jwt_sign(JwtAlg.EdDSA, seed, "{\"sub\":\"ed-user\",\"exp\":9999999999}")?
+    let ed_cfg = JwtConfig.ed25519(pub_key)
+    provide { std.sys.Clock.Fixed } {
+        let ce = jwt_verify_with_clock(ed_cfg, ed_tok)?
+        assert ce.sub == "ed-user"
+    }
+
+    // End-to-end middleware integration
+    let app = pulse.new()
+    let _ = app.use_jwt(move cfg256)
+    let _ = app.get("/me", h_jwt_whoami)?
+    let t = test_app(move app)
+
+    assert t.send(TestRequest.get("/me"))?.status() == 401u16
+    assert t.send(TestRequest.get("/me").bearer("bad.jwt.token"))?.status() == 401u16
+    let ok = t.send(TestRequest.get("/me").bearer(tok256))?
+    assert ok.status() == 200u16 && ok.text()?.contains("sub=user-7")
+}
+
+test "middleware: CSRF protection (cookie minting, double-submit, Sec-Fetch-Site)" {
+    let app = pulse.new()
+    let _ = app.use_csrf(CsrfConfig {
+        trusted_origins: ["https://trusted.example.com"],
+        token_generator: .Some(fixed_csrf_gen),
+        ..CsrfConfig.default()
+    })
+    let _ = app.get("/form", h_csrf_ok)?
+    let _ = app.post("/submit", h_csrf_ok)?
+    let t = test_app(move app)
+
+    // GET mints _csrf cookie
+    let r_get = t.send(TestRequest.get("/form"))?
+    assert r_get.status() == 200u16
+    let sc = r_get.header("Set-Cookie") ?? ""
+    assert sc.contains("_csrf=fixed-csrf-token-value")
+
+    // POST without cookie/header -> 403
+    assert t.send(TestRequest.post("/submit"))?.status() == 403u16
+
+    // POST with mismatched token -> 403
+    assert t.send(
+        TestRequest.post("/submit")
+            .cookie("_csrf", "fixed-csrf-token-value")
+            .header("X-CSRF-Token", "wrong-token"),
+    )?.status() == 403u16
+
+    // POST with Sec-Fetch-Site: cross-site from untrusted origin -> 403
+    assert t.send(
+        TestRequest.post("/submit")
+            .cookie("_csrf", "fixed-csrf-token-value")
+            .header("X-CSRF-Token", "fixed-csrf-token-value")
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Origin", "https://evil.test"),
+    )?.status() == 403u16
+
+    // POST with valid double-submit cookie+header (and trusted cross-site origin) -> 200
+    let r_ok = t.send(
+        TestRequest.post("/submit")
+            .cookie("_csrf", "fixed-csrf-token-value")
+            .header("X-CSRF-Token", "fixed-csrf-token-value")
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Origin", "https://trusted.example.com"),
+    )?
+    assert r_ok.status() == 200u16 && r_ok.text()? == "csrf=fixed-csrf-token-value"
+}
+
+test "cookies: HMAC-SHA256 signed cookies and AES-256-GCM encrypted cookies" {
+    let app = pulse.new()
+    let _ = app.get("/sign/set", h_signed_cookie_set)?
+    let _ = app.get("/sign/get", h_signed_cookie_get)?
+    let _ = app.get("/enc/set", h_enc_cookie_set)?
+    let _ = app.get("/enc/get", h_enc_cookie_get)?
+    let t = test_app(move app)
+
+    // Signed cookie round-trip & tamper rejection
+    let rs = t.send(TestRequest.get("/sign/set"))?
+    let raw_sc = rs.header("Set-Cookie") ?? ""
+    let signed_val = http.Cookie.get(raw_sc.split(";")[0], "session") ?? ""
+    assert !signed_val.is_empty()
+    assert t.send(TestRequest.get("/sign/get").cookie("session", signed_val))?.text()? == "user-42"
+    assert t.send(TestRequest.get("/sign/get").cookie("session", "${signed_val}X"))?.text()? == "invalid"
+
+    // Encrypted cookie round-trip, tamper rejection & OS-CSPRNG nonce helper
+    let re = t.send(TestRequest.get("/enc/set"))?
+    let raw_ec = re.header("Set-Cookie") ?? ""
+    let enc_val = http.Cookie.get(raw_ec.split(";")[0], "vault") ?? ""
+    assert !enc_val.is_empty()
+    assert t.send(TestRequest.get("/enc/get").cookie("vault", enc_val))?.text()? == "payload-99"
+    assert t.send(TestRequest.get("/enc/get").cookie("vault", "tampered"))?.text()? == "invalid"
+
+    let key: [u8; 32] = [7u8; 32]
+    provide { std.sys.Random.Live } {
+        let resp_rand = Response.no_content(200u16).with_encrypted_cookie_random("vault", "rnd-ok", key)?
+        assert resp_rand.header("Set-Cookie") is .Some(_)
+    }
+}
+
+test "middleware: ETag 304, HTTPS/WWW redirects, MethodOverride, BodyDump, ConcurrencyLimit" {
+    // 1. ETag + If-None-Match -> 304 Not Modified
+    let app_et = pulse.new()
+    let _ = app_et.use_etag(EtagConfig { weak: true })
+    let _ = app_et.use_body_dump(BodyDumpConfig { on_dump: noop_body_dump })
+    let _ = app_et.use_concurrency_limit(ConcurrencyLimitConfig { max_in_flight: 4u64 })
+    let _ = app_et.get("/doc", h_small_text)?
+    let tet = test_app(move app_et)
+
+    let r1 = tet.send(TestRequest.get("/doc"))?
+    assert r1.status() == 200u16
+    let tag = r1.header("ETag") ?? ""
+    assert tag.starts_with("W/\"")
+
+    let r304 = tet.send(TestRequest.get("/doc").header("If-None-Match", tag))?
+    assert r304.status() == 304u16 && r304.bytes().len() == 0u64
+
+    // 2. HTTPSRedirect & WWW / NonWWW redirects
+    let app_https = pulse.new()
+    app_https.set_trust_proxy(true)
+    app_https.pre_https_redirect()
+    let _ = app_https.get("/app", h_small_text)?
+    let th = test_app(move app_https)
+    let rh1 = th.send(TestRequest.get("http://example.com/app?x=1"))?
+    assert rh1.status() == 301u16 && rh1.header("Location") == .Some("https://example.com/app?x=1")
+    let rh2 = th.send(TestRequest.get("http://example.com/app").header("X-Forwarded-Proto", "https"))?
+    assert rh2.status() == 200u16
+
+    let app_www = pulse.new()
+    app_www.pre_www_redirect()
+    let _ = app_www.get("/home", h_small_text)?
+    let rw1 = test_app(move app_www).get("http://example.com/home").send()?
+    assert rw1.status() == 301u16 && rw1.header("Location") == .Some("http://www.example.com/home")
+
+    let app_nonwww = pulse.new()
+    app_nonwww.pre_non_www_redirect(308u16)
+    let _ = app_nonwww.get("/home", h_small_text)?
+    let rw2 = test_app(move app_nonwww).get("http://www.example.com/home").send()?
+    assert rw2.status() == 308u16 && rw2.header("Location") == .Some("http://example.com/home")
+
+    // 3. MethodOverride via header and _method query parameter
+    let app_mo = pulse.new()
+    app_mo.pre_method_override()
+    let _ = app_mo.delete("/items/:id", h_method_echo)?
+    let _ = app_mo.put("/items/:id", h_method_echo)?
+    let tmo = test_app(move app_mo)
+    let rm1 = tmo.send(TestRequest.post("/items/1").header("X-HTTP-Method-Override", "DELETE"))?
+    assert rm1.status() == 200u16 && rm1.text()? == "DELETE"
+    let rm2 = tmo.send(TestRequest.post("/items/1?_method=PUT"))?
+    assert rm2.status() == 200u16 && rm2.text()? == "PUT"
+}

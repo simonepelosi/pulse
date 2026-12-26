@@ -1,0 +1,296 @@
+namespace pulse
+
+/// Configuration for `ETag` response hashing and RFC 9110 `If-None-Match` -> `304 Not Modified` middleware.
+@derive(Copy)
+pub struct EtagConfig {
+    /// Emit weak ETags (`W/"..."`, default `false` emits strong `"..."`).
+    pub weak: bool = false
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `EtagConfig` (strong BLAKE2s-256 ETag, no skipper).
+pub fn EtagConfig.default() -> EtagConfig {
+    EtagConfig {}
+}
+
+priv fn strip_weak_prefix(tag: str) -> str {
+    let trimmed = tag.trim()
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        let raw: [u8] = trimmed
+        std.text.from_utf8_lossy(raw[2..raw.len()]).trim()
+    } else {
+        trimmed
+    }
+}
+
+priv fn if_none_match_matches(header_val: str, etag: str) -> bool {
+    let trimmed = header_val.trim()
+    if trimmed == "*" {
+        return true
+    }
+    let target = strip_weak_prefix(etag)
+    for part in trimmed.split(",") {
+        if strip_weak_prefix(part) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes a fast zero-alloc BLAKE2s-256 ETag for `res`, sets `ETag`, and converts matching
+/// `If-None-Match` GET/HEAD requests into `304 Not Modified` with an empty body.
+pub fn etag_apply(
+    cfg: EtagConfig,
+    req_method: http.Method,
+    if_none_match: Option<str>,
+    move res: Response,
+) -> Response {
+    let st = res.status()
+    if st < 200u16 || st >= 300u16 || st == 204u16 {
+        return res
+    }
+    if res.header("ETag") is .Some(existing) {
+        if (req_method is http.Method.Get | http.Method.Head) {
+            if if_none_match is .Some(inm) {
+                if if_none_match_matches(inm, existing) {
+                    return Response.no_content(304u16).with_header("ETag", existing)
+                }
+            }
+        }
+        return res
+    }
+
+    let digest: [u8; 32] = match res.raw.body {
+        .Empty | .SizedEmpty(_) => return res,
+        .Text(s) => {
+            let sb: [u8] = s
+            std.crypto.blake2s_256(sb)
+        },
+        .Bytes(bs) => std.crypto.blake2s_256(bs.view_of()),
+    }
+    let hex = std.enc.hex_str(digest[0..16])
+    let etag = if cfg.weak { "W/\"$hex\"" } else { "\"$hex\"" }
+
+    if req_method is http.Method.Get | http.Method.Head {
+        if if_none_match is .Some(inm) {
+            if if_none_match_matches(inm, etag) {
+                let r304 = Response.no_content(304u16).with_header("ETag", etag)
+                if res.header("Cache-Control") is .Some(cc) {
+                    r304 = r304.with_header("Cache-Control", cc)
+                }
+                if res.header("Vary") is .Some(v) {
+                    r304 = r304.with_header("Vary", v)
+                }
+                return r304
+            }
+        }
+    }
+    res.with_header("ETag", etag)
+}
+
+/// Configuration for `HTTPSRedirect` pre-routing middleware (`http://` -> `https://`).
+@derive(Copy)
+pub struct HttpsRedirectConfig {
+    pub code: u16 = 301u16
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `HttpsRedirectConfig` (`301 Moved Permanently`).
+pub fn HttpsRedirectConfig.default() -> HttpsRedirectConfig {
+    HttpsRedirectConfig {}
+}
+
+/// Applies `HTTPSRedirect` pre-routing middleware.
+pub fn apply_https_redirect(cfg: HttpsRedirectConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) || c.is_tls() {
+        return PreOutcome.Continue
+    }
+    let host = c.host()
+    if host.is_empty() {
+        return PreOutcome.Continue
+    }
+    let loc = append_query_if_present("https://$host${c.path()}", c)
+    let code = if cfg.code >= 300u16 && cfg.code < 400u16 { cfg.code } else { 301u16 }
+    PreOutcome.Respond { response: Response.redirect(code, loc) }
+}
+
+/// Host redirection mode for `WwwRedirect` pre-routing middleware.
+@derive(Copy, Eq, Show)
+pub enum WwwRedirectMode {
+    /// Redirect `example.com` -> `www.example.com`.
+    AddWww
+    /// Redirect `www.example.com` -> `example.com`.
+    RemoveWww
+}
+
+/// Configuration for `WWWRedirect` / `NonWWWRedirect` pre-routing middleware.
+@derive(Copy)
+pub struct WwwRedirectConfig {
+    pub mode: WwwRedirectMode = WwwRedirectMode.AddWww
+    pub code: u16 = 301u16
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `WwwRedirectConfig` (`AddWww`, `301`).
+pub fn WwwRedirectConfig.default() -> WwwRedirectConfig {
+    WwwRedirectConfig {}
+}
+
+/// Applies `WWWRedirect` / `NonWWWRedirect` pre-routing middleware.
+pub fn apply_www_redirect(cfg: WwwRedirectConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) {
+        return PreOutcome.Continue
+    }
+    let host = c.host()
+    if host.is_empty() || host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[") {
+        return PreOutcome.Continue
+    }
+    let has_www = host.len() > 4u64 && ascii_lower_str(host).starts_with("www.")
+    let target_host: Option<str> = match cfg.mode {
+        .AddWww => if has_www { .None } else { .Some("www.$host") },
+        .RemoveWww => if has_www {
+            let hb: [u8] = host
+            .Some(std.text.from_utf8_lossy(hb[4..hb.len()]))
+        } else {
+            .None
+        },
+    }
+    let .Some(new_host) = target_host else {
+        return PreOutcome.Continue
+    }
+    let scheme = c.scheme()
+    let loc = append_query_if_present("$scheme://$new_host${c.path()}", c)
+    let code = if cfg.code >= 300u16 && cfg.code < 400u16 { cfg.code } else { 301u16 }
+    PreOutcome.Respond { response: Response.redirect(code, loc) }
+}
+
+/// Configuration for `MethodOverride` pre-routing middleware (`X-HTTP-Method-Override` / `_method` on `POST`).
+pub struct MethodOverrideConfig {
+    pub header_name: str = "X-HTTP-Method-Override"
+    pub query_param: str = "_method"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `MethodOverrideConfig` (`X-HTTP-Method-Override` header, `_method` query fallback).
+pub fn MethodOverrideConfig.default() -> MethodOverrideConfig {
+    MethodOverrideConfig {}
+}
+
+priv fn parse_override_method(raw: str) -> Option<http.Method> {
+    let m = raw.trim()
+    if m.eq_ignore_ascii_case("PUT") { return .Some(http.Method.Put) }
+    if m.eq_ignore_ascii_case("PATCH") { return .Some(http.Method.Patch) }
+    if m.eq_ignore_ascii_case("DELETE") { return .Some(http.Method.Delete) }
+    .None
+}
+
+/// Applies `MethodOverride` to `POST` requests carrying a valid override header or query param.
+pub fn apply_method_override(cfg: MethodOverrideConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) || !(c.method() is http.Method.Post) {
+        return PreOutcome.Continue
+    }
+    let raw_opt: Option<str> = match c.header(cfg.header_name) {
+        .Some(v) => .Some(v),
+        .None => if !cfg.query_param.is_empty() { c.query(cfg.query_param) } else { .None },
+    }
+    let .Some(raw) = raw_opt else {
+        return PreOutcome.Continue
+    }
+    match parse_override_method(raw) {
+        .Some(method) => PreOutcome.RewriteMethod { method },
+        .None => PreOutcome.Continue,
+    }
+}
+
+/// Snapshot passed to `BodyDump` observability/webhook-signing callbacks.
+@derive(Eq, Show)
+pub struct BodyDumpRecord {
+    pub method: str
+    pub path: str
+    pub request_body: Vec<u8>
+    pub status: u16
+    pub response_body: Vec<u8>
+}
+
+/// Configuration for `BodyDump` middleware capturing request and response bodies for auditing or webhook signing.
+@derive(Copy)
+pub struct BodyDumpConfig {
+    pub on_dump: fn(BodyDumpRecord) -> ()
+    pub max_capture_bytes: u64 = 1_048_576u64
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+priv fn slice_copy_capped(raw: [u8], cap: u64) -> Vec<u8> {
+    let n = if raw.len() < cap { raw.len() } else { cap }
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(raw[i])
+    }
+    out
+}
+
+priv fn response_body_copy_capped(res: Response, cap: u64) -> Vec<u8> {
+    match res.raw.body {
+        .Empty | .SizedEmpty(_) => [],
+        .Text(s) => {
+            let sb: [u8] = s
+            slice_copy_capped(sb, cap)
+        },
+        .Bytes(bs) => slice_copy_capped(bs.view_of(), cap),
+    }
+}
+
+/// Configuration for lock-free `ConcurrencyLimit` load-shedding middleware (`503 Service Unavailable` + `Retry-After`).
+@derive(Copy)
+pub struct ConcurrencyLimitConfig {
+    pub max_in_flight: u64 = 1024u64
+    pub retry_after_secs: u64 = 1u64
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `ConcurrencyLimitConfig` (1024 max concurrent requests, `Retry-After: 1`).
+pub fn ConcurrencyLimitConfig.default() -> ConcurrencyLimitConfig {
+    ConcurrencyLimitConfig {}
+}
+
+@derive(Copy)
+priv struct CompiledConcurrencyLimit {
+    cfg: ConcurrencyLimitConfig
+    counter_idx: u32
+}
+
+/// Attempts lock-free CAS acquisition of an in-flight concurrency slot.
+priv fn concurrency_try_acquire(
+    comp: CompiledConcurrencyLimit,
+    counters: [std.sync.Atomic<u64>],
+) -> bool {
+    let idx = comp.counter_idx.to_u64()
+    if idx >= counters.len() {
+        return true
+    }
+    let limit = if comp.cfg.max_in_flight == 0u64 { 1u64 } else { comp.cfg.max_in_flight }
+    for _ in 0u64..16u64 {
+        let cur = counters[idx].load(std.sync.Ordering.Acquire)
+        if cur >= limit {
+            return false
+        }
+        let (_, ok) = counters[idx].compare_exchange(
+            cur,
+            cur + 1u64,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Releases one acquired in-flight concurrency slot on LIFO unwind (guaranteed on both success and error).
+priv fn concurrency_release(comp: CompiledConcurrencyLimit, counters: [std.sync.Atomic<u64>]) {
+    let idx = comp.counter_idx.to_u64()
+    if idx < counters.len() {
+        let _ = counters[idx].fetch_sub(1u64, std.sync.Ordering.Release)
+    }
+}

@@ -1,0 +1,343 @@
+namespace pulse
+
+/// Supported RFC 7519 JSON Web Token signature algorithms (pure Blood `std.crypto`, zero FFI).
+@derive(Copy, Eq, Show)
+pub enum JwtAlg {
+    HS256
+    HS384
+    HS512
+    EdDSA
+}
+
+priv fn JwtAlg.as_str(alg: JwtAlg) -> str {
+    match alg {
+        .HS256 => "HS256",
+        .HS384 => "HS384",
+        .HS512 => "HS512",
+        .EdDSA => "EdDSA",
+    }
+}
+
+/// Verified JWT standard claims plus the full decoded JSON claims object.
+@derive(Eq, Show)
+pub struct JwtClaims {
+    pub sub: str = ""
+    pub iss: str = ""
+    pub aud: str = ""
+    pub exp: Option<i64> = .None
+    pub nbf: Option<i64> = .None
+    pub iat: Option<i64> = .None
+    pub jti: str = ""
+    pub raw_json: str = ""
+}
+
+/// Configuration for `JWT` authentication middleware (`401 Unauthorized` + `WWW-Authenticate: Bearer`).
+pub struct JwtConfig {
+    pub alg: JwtAlg = JwtAlg.HS256
+    /// HMAC shared secret bytes (for `HS256`/`HS384`/`HS512`) or 32-byte Ed25519 public key (for `EdDSA`).
+    pub secret: Vec<u8> = []
+    pub lookup: KeyLookup = KeyLookup.Header { name: "Authorization", prefix: "Bearer " }
+    pub issuer: str = ""
+    pub audience: str = ""
+    pub leeway_secs: i64 = 0
+    pub require_exp: bool = false
+    /// Optional clock callback returning current Unix timestamp in seconds for `exp`/`nbf` validation.
+    pub clock_fn: Option<fn() -> i64> = .None
+    pub context_sub_key: str = "jwt_sub"
+    pub context_claims_key: str = "jwt_claims"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `JwtConfig` (`HS256`, `Authorization: Bearer`, fails closed until `secret` is provided).
+pub fn JwtConfig.default() -> JwtConfig {
+    JwtConfig {}
+}
+
+/// Builds a `JwtConfig` verifying HMAC (`HS256`/`HS384`/`HS512`) tokens with `secret`.
+pub fn JwtConfig.hmac(secret: [u8], alg: JwtAlg = JwtAlg.HS256) -> JwtConfig {
+    let key = Vec.with_capacity<u8>(secret.len())
+    for b in secret {
+        key.push(b)
+    }
+    JwtConfig { alg, secret: move key }
+}
+
+/// Builds a `JwtConfig` verifying `EdDSA` (Ed25519) tokens with a 32-byte `public_key`.
+pub fn JwtConfig.ed25519(public_key: [u8; 32]) -> JwtConfig {
+    let key = Vec.with_capacity<u8>(32u64)
+    for b in public_key {
+        key.push(b)
+    }
+    JwtConfig { alg: JwtAlg.EdDSA, secret: move key }
+}
+
+/// Signs a JSON claims payload into a compact RFC 7519 JWT string (`header.payload.signature`).
+/// For `EdDSA`, `key` must be a 32-byte Ed25519 private seed.
+pub fn jwt_sign(alg: JwtAlg, key: [u8], claims_json: str) -> str fails { HttpError } {
+    if key.len() == 0u64 {
+        fail HttpError.internal_error("empty JWT signing key")
+    }
+    let header_json = "{\"alg\":\"${alg.as_str()}\",\"typ\":\"JWT\"}"
+    let h_b64 = std.enc.base64_str(header_json, std.enc.Base64.UrlNoPad)
+    let p_b64 = std.enc.base64_str(claims_json, std.enc.Base64.UrlNoPad)
+    let signing_input = "$h_b64.$p_b64"
+    let si_bytes: [u8] = signing_input
+
+    let sig_b64 = match alg {
+        .HS256 => {
+            let mac = std.crypto.HmacSha256.new(key)
+            mac.update(si_bytes)
+            let tag = mac.finish()
+            std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+        },
+        .HS384 => {
+            let mac = std.crypto.HmacSha384.new(key)
+            mac.update(si_bytes)
+            let tag = mac.finish()
+            std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+        },
+        .HS512 => {
+            let mac = std.crypto.HmacSha512.new(key)
+            mac.update(si_bytes)
+            let tag = mac.finish()
+            std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+        },
+        .EdDSA => {
+            if key.len() != 32u64 {
+                fail HttpError.internal_error("EdDSA signing key must be 32 bytes")
+            }
+            let seed: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                seed[i] = key[i]
+            }
+            let sig = std.crypto.ed25519_sign_bytes(seed, si_bytes)
+            std.enc.base64_str(sig, std.enc.Base64.UrlNoPad)
+        },
+    }
+    "$signing_input.$sig_b64"
+}
+
+priv fn jwt_unauth(msg: str) -> HttpError {
+    HttpError.unauthorized(msg).with_www_authenticate("Bearer")
+}
+
+priv fn verify_jwt_signature(alg: JwtAlg, key: [u8], signing_input: [u8], sig: [u8]) -> bool {
+    if key.len() == 0u64 {
+        return false
+    }
+    match alg {
+        .HS256 => {
+            let mac = std.crypto.HmacSha256.new(key)
+            mac.update(signing_input)
+            let expected = mac.finish()
+            std.crypto.ct_eq(expected, sig)
+        },
+        .HS384 => {
+            let mac = std.crypto.HmacSha384.new(key)
+            mac.update(signing_input)
+            let expected = mac.finish()
+            std.crypto.ct_eq(expected, sig)
+        },
+        .HS512 => {
+            let mac = std.crypto.HmacSha512.new(key)
+            mac.update(signing_input)
+            let expected = mac.finish()
+            std.crypto.ct_eq(expected, sig)
+        },
+        .EdDSA => {
+            if key.len() != 32u64 || sig.len() != 64u64 {
+                return false
+            }
+            let pk: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                pk[i] = key[i]
+            }
+            std.crypto.ed25519_verify_bytes(pk, signing_input, sig) is std.crypto.SignatureCheck.Valid
+        },
+    }
+}
+
+priv fn jwt_aud_matches(aud_node: std.json.DocNode, expected: str) -> bool {
+    if aud_node.as_str() is .Some(single) {
+        return single == expected
+    }
+    let n = aud_node.len()
+    for i in 0u64..n {
+        if aud_node.at(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                if s == expected {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verifies a JWT string against `cfg` at explicit Unix timestamp `now_unix_secs` (pass `None` to skip time claims unless `require_exp` is set).
+/// Rejects `"none"` algorithm and algorithm-confusion attacks, verifies signature in constant time, and validates `exp`/`nbf`/`iss`/`aud`.
+pub fn jwt_verify(cfg: JwtConfig, token: str, now_unix_secs: Option<i64>) -> JwtClaims fails { HttpError } {
+    if cfg.secret.is_empty() {
+        fail jwt_unauth("JWT verification key not configured")
+    }
+    let raw: [u8] = token
+    let n = raw.len()
+    let d1 = std.bytes.find_byte(raw, 0u64, n, '.')
+    if d1 == 0u64 || d1 >= n {
+        fail jwt_unauth("malformed JWT")
+    }
+    let d2 = std.bytes.find_byte(raw, d1 + 1u64, n, '.')
+    if d2 <= d1 + 1u64 || d2 >= n {
+        fail jwt_unauth("malformed JWT")
+    }
+    // Reject extra dots (> 3 segments)
+    if std.bytes.find_byte(raw, d2 + 1u64, n, '.') < n {
+        fail jwt_unauth("malformed JWT")
+    }
+
+    let hdr_bytes = try {
+        std.enc.base64_decode_vec(raw[0..d1], std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail jwt_unauth("invalid JWT header encoding"),
+    }
+    let hdr_str = try {
+        std.text.from_utf8_slice(hdr_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail jwt_unauth("invalid JWT header UTF-8"),
+    }
+    let hdr_doc = try {
+        std.json.Doc.parse(hdr_str)?
+    } catch {
+        std.json.Bad { .. } => fail jwt_unauth("invalid JWT header JSON"),
+    }
+    let .Some(alg_node) = hdr_doc.root().get("alg") else {
+        fail jwt_unauth("missing JWT alg header")
+    }
+    let .Some(alg_str) = alg_node.as_str() else {
+        fail jwt_unauth("invalid JWT alg header")
+    }
+    if alg_str != cfg.alg.as_str() {
+        fail jwt_unauth("unexpected JWT algorithm")
+    }
+
+    let sig_bytes = try {
+        std.enc.base64_decode_vec(raw[(d2 + 1u64)..n], std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail jwt_unauth("invalid JWT signature encoding"),
+    }
+    if !verify_jwt_signature(cfg.alg, cfg.secret.view_of(), raw[0..d2], sig_bytes.view_of()) {
+        fail jwt_unauth("invalid JWT signature")
+    }
+
+    let pay_bytes = try {
+        std.enc.base64_decode_vec(raw[(d1 + 1u64)..d2], std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => fail jwt_unauth("invalid JWT payload encoding"),
+    }
+    let pay_str = try {
+        std.text.from_utf8_slice(pay_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail jwt_unauth("invalid JWT payload UTF-8"),
+    }
+    let pay_doc = try {
+        std.json.Doc.parse(pay_str)?
+    } catch {
+        std.json.Bad { .. } => fail jwt_unauth("invalid JWT payload JSON"),
+    }
+    let root = pay_doc.root()
+
+    let sub = match root.get("sub") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let iss = match root.get("iss") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let aud_str = match root.get("aud") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let jti = match root.get("jti") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let exp_opt: Option<i64> = match root.get("exp") {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+    let nbf_opt: Option<i64> = match root.get("nbf") {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+    let iat_opt: Option<i64> = match root.get("iat") {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+
+    if !cfg.issuer.is_empty() && iss != cfg.issuer {
+        fail jwt_unauth("invalid JWT issuer")
+    }
+    if !cfg.audience.is_empty() {
+        let ok_aud = match root.get("aud") {
+            .Some(an) => jwt_aud_matches(an, cfg.audience),
+            .None => false,
+        }
+        if !ok_aud {
+            fail jwt_unauth("invalid JWT audience")
+        }
+    }
+    if cfg.require_exp && (exp_opt is .None) {
+        fail jwt_unauth("JWT missing required exp claim")
+    }
+    if now_unix_secs is .Some(now_s) {
+        if exp_opt is .Some(exp_s) {
+            if now_s > exp_s + cfg.leeway_secs {
+                fail jwt_unauth("JWT has expired")
+            }
+        }
+        if nbf_opt is .Some(nbf_s) {
+            if now_s + cfg.leeway_secs < nbf_s {
+                fail jwt_unauth("JWT is not yet valid")
+            }
+        }
+    }
+
+    JwtClaims {
+        sub: move sub,
+        iss: move iss,
+        aud: move aud_str,
+        exp: exp_opt,
+        nbf: nbf_opt,
+        iat: iat_opt,
+        jti: move jti,
+        raw_json: move pay_str,
+    }
+}
+
+/// Verifies a JWT string using `std.sys.Clock` for current wall-clock UTC time.
+pub fn jwt_verify_with_clock(cfg: JwtConfig, token: str) -> JwtClaims
+    needs { std.sys.Clock }
+    fails { HttpError }
+{
+    let now_s = std.time.wall_ns() / 1_000_000_000
+    jwt_verify(cfg, token, .Some(now_s))?
+}
+
+/// Validates a JWT token from `c` using `cfg` and records `sub` / raw claims JSON into `Context` metadata.
+pub fn jwt_auth_check(cfg: JwtConfig, mut c: Context) fails { HttpError } {
+    let .Some(token) = extract_key(cfg.lookup, c) else {
+        fail jwt_unauth("missing JWT token")
+    }
+    let now_opt: Option<i64> = match cfg.clock_fn {
+        .Some(cf) => .Some(cf()),
+        .None => .None,
+    }
+    let claims = jwt_verify(cfg, token, now_opt)?
+    if !cfg.context_sub_key.is_empty() && !claims.sub.is_empty() {
+        c.set(cfg.context_sub_key, claims.sub)
+    }
+    if !cfg.context_claims_key.is_empty() {
+        c.set(cfg.context_claims_key, claims.raw_json)
+    }
+}

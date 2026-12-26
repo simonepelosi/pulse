@@ -117,6 +117,11 @@ pub fn HttpError.internal_error(internal_detail: str) -> HttpError {
     HttpError.new(500u16, "INTERNAL_ERROR", "internal server error").with_internal(internal_detail)
 }
 
+/// `503 Service Unavailable` error constructor with optional `Retry-After` seconds.
+pub fn HttpError.service_unavailable(message: str, retry_after_secs: u64 = 1u64) -> HttpError {
+    HttpError.new(503u16, "SERVICE_UNAVAILABLE", message).with_retry_after(retry_after_secs)
+}
+
 /// `504 Gateway Timeout` error constructor.
 pub fn HttpError.gateway_timeout(message: str) -> HttpError {
     HttpError.new(504u16, "GATEWAY_TIMEOUT", message)

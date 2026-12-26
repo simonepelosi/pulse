@@ -1,0 +1,263 @@
+namespace pulse
+
+/// Negotiated HTTP content encoding selected by `Compress` middleware.
+@derive(Copy, Eq, Show)
+pub enum ContentEncoding {
+    Identity
+    Zstd
+    Gzip
+    Deflate
+}
+
+priv fn ContentEncoding.header_val(e: ContentEncoding) -> str {
+    match e {
+        .Identity => "",
+        .Zstd => "zstd",
+        .Gzip => "gzip",
+        .Deflate => "deflate",
+    }
+}
+
+/// Configuration for response compression middleware (`zstd`, `gzip`, and `deflate` over `std.compress`).
+@derive(Copy)
+pub struct CompressConfig {
+    /// Minimum response body size in bytes before compression is attempted.
+    pub min_length: u64 = 1024u64
+    /// Gzip/Deflate compression level (`1..9`, default `5`).
+    pub level: u8 = 5u8
+    /// Allow `zstd` encoding when offered by client `Accept-Encoding`.
+    pub enable_zstd: bool = true
+    /// Allow `gzip` encoding when offered by client `Accept-Encoding`.
+    pub enable_gzip: bool = true
+    /// Allow `deflate` encoding when offered by client `Accept-Encoding`.
+    pub enable_deflate: bool = true
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `CompressConfig` (1024 B threshold, level 5, zstd + gzip + deflate enabled).
+pub fn CompressConfig.default() -> CompressConfig {
+    CompressConfig {}
+}
+
+/// Configuration for incoming request decompression (`Content-Encoding: gzip | deflate | zstd`).
+@derive(Copy)
+pub struct DecompressConfig {
+    /// Hard upper bound on decompressed bytes to defeat zip-bomb attacks (`413` on exceed).
+    pub max_decompressed_bytes: u64 = 4_194_304u64
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `DecompressConfig` (4 MiB zip-bomb ceiling).
+pub fn DecompressConfig.default() -> DecompressConfig {
+    DecompressConfig {}
+}
+
+/// Negotiates the best enabled `ContentEncoding` from an `Accept-Encoding` header value
+/// respecting RFC 9110 `;q=` weights (`zstd > gzip > deflate` on equal q-value).
+pub fn negotiate_encoding(cfg: CompressConfig, accept_encoding: str) -> ContentEncoding {
+    if accept_encoding.is_empty() {
+        return ContentEncoding.Identity
+    }
+    let zstd_q: u64 = 0u64
+    let gzip_q: u64 = 0u64
+    let defl_q: u64 = 0u64
+    let star_q: u64 = 0u64
+    let zstd_seen = false
+    let gzip_seen = false
+    let defl_seen = false
+
+    for item in accept_encoding.split(",") {
+        let parts = item.split(";")
+        if parts.is_empty() {
+            continue
+        }
+        let name = ascii_lower_str(parts[0]).trim()
+        if name.is_empty() {
+            continue
+        }
+        let q: u64 = 1000u64
+        for i in 1u64..parts.len() {
+            let p = parts[i].trim()
+            if p.starts_with("q=") || p.starts_with("Q=") {
+                let pb: [u8] = p
+                q = parse_q_milli(std.text.from_utf8_lossy(pb[2..pb.len()]))
+                break
+            }
+        }
+        if name == "zstd" {
+            zstd_q = q
+            zstd_seen = true
+        } else if name == "gzip" || name == "x-gzip" {
+            gzip_q = q
+            gzip_seen = true
+        } else if name == "deflate" {
+            defl_q = q
+            defl_seen = true
+        } else if name == "*" {
+            star_q = q
+        }
+    }
+
+    let eff_zstd = if cfg.enable_zstd { if zstd_seen { zstd_q } else { star_q } } else { 0u64 }
+    let eff_gzip = if cfg.enable_gzip { if gzip_seen { gzip_q } else { star_q } } else { 0u64 }
+    let eff_defl = if cfg.enable_deflate { if defl_seen { defl_q } else { star_q } } else { 0u64 }
+
+    let best = ContentEncoding.Identity
+    let best_q: u64 = 0u64
+    if eff_zstd > best_q {
+        best = ContentEncoding.Zstd
+        best_q = eff_zstd
+    }
+    if eff_gzip > best_q {
+        best = ContentEncoding.Gzip
+        best_q = eff_gzip
+    }
+    if eff_defl > best_q {
+        best = ContentEncoding.Deflate
+    }
+    best
+}
+
+priv fn is_compressible_content_type(ct: str) -> bool {
+    if ct.is_empty() {
+        return true
+    }
+    let essence = media_type_essence(ct)
+    if essence.starts_with("image/") {
+        return essence == "image/svg+xml"
+    }
+    if essence.starts_with("video/") || essence.starts_with("audio/") {
+        return false
+    }
+    if essence == "application/gzip"
+        || essence == "application/x-gzip"
+        || essence == "application/zip"
+        || essence == "application/zstd"
+        || essence == "application/octet-stream"
+        || essence == "font/woff2"
+    {
+        return false
+    }
+    true
+}
+
+/// Compresses `res` according to `cfg` and negotiated `enc`, appending `Vary: Accept-Encoding`
+/// and setting `Content-Encoding` only when compressed output is strictly smaller.
+pub fn compress_apply(
+    cfg: CompressConfig,
+    enc: ContentEncoding,
+    req_method: http.Method,
+    move res: Response,
+) -> Response {
+    if (enc is .Identity) || (req_method is http.Method.Head) {
+        return res
+    }
+    let st = res.status()
+    if st < 200u16 || st == 204u16 || st == 205u16 || st == 304u16 {
+        return res
+    }
+    if res.header("Content-Encoding") is .Some(_) {
+        return res
+    }
+    if !is_compressible_content_type(res.raw.content_type) {
+        return res
+    }
+
+    let raw_bytes: Vec<u8> = match res.raw.body {
+        .Empty | .SizedEmpty(_) => return res,
+        .Text(s) => {
+            if s.len() < cfg.min_length {
+                return res
+            }
+            let sb: [u8] = s
+            let v = Vec.with_capacity<u8>(sb.len())
+            for b in sb {
+                v.push(b)
+            }
+            v
+        },
+        .Bytes(bs) => {
+            if bs.len() < cfg.min_length {
+                return res
+            }
+            bs.clone()
+        },
+    }
+
+    let eff_level = if cfg.level < 1u8 { 1u8 } else if cfg.level > 9u8 { 9u8 } else { cfg.level }
+    let compressed: Vec<u8> = match enc {
+        .Zstd => std.compress.zstd.compress(raw_bytes.view_of()),
+        .Gzip => std.compress.gzip.compress_level(raw_bytes.view_of(), eff_level),
+        .Deflate => std.compress.deflate.deflate_level(raw_bytes.view_of(), eff_level),
+        .Identity => return res,
+    }
+
+    // Never inflate payloads on incompressible data
+    if compressed.len() >= raw_bytes.len() {
+        return append_vary(move res, "Accept-Encoding")
+    }
+
+    let raw = res.raw
+    raw.body = http.Body.Bytes(move compressed)
+    let out = Response { raw: move raw }
+    out = out.with_header("Content-Encoding", enc.header_val())
+    append_vary(move out, "Accept-Encoding")
+}
+
+/// Decompresses an incoming `gzip`, `deflate`, or `zstd` request body in-place on `mut c`,
+/// enforcing `cfg.max_decompressed_bytes` (`413` on zip-bomb / limit exceed, `400` on invalid data).
+pub fn decompress_request_body(cfg: DecompressConfig, mut c: Context) fails { HttpError } {
+    let .Some(enc_hdr) = c.header("Content-Encoding") else {
+        return
+    }
+    let enc = ascii_lower_str(enc_hdr).trim()
+    if enc.is_empty() || enc == "identity" {
+        return
+    }
+    let body = c.body_bytes()
+    if body.len() == 0u64 {
+        return
+    }
+    let max_out = cfg.max_decompressed_bytes
+    let decoded: Vec<u8> = if enc == "gzip" || enc == "x-gzip" {
+        try {
+            std.compress.gzip.decompress(body, max_out)?
+        } catch {
+            e => {
+                let desc = std.text.show(e)
+                if desc.contains("Limit") || desc.contains("Output") || desc.contains("TooLarge") {
+                    fail HttpError.payload_too_large("decompressed gzip body exceeds limit")
+                }
+                fail HttpError.bad_request("invalid gzip request body").with_internal(desc)
+            },
+        }
+    } else if enc == "zstd" {
+        try {
+            std.compress.zstd.decompress(body, max_out)?
+        } catch {
+            e => {
+                let desc = std.text.show(e)
+                if desc.contains("Limit") || desc.contains("Output") || desc.contains("TooLarge") {
+                    fail HttpError.payload_too_large("decompressed zstd body exceeds limit")
+                }
+                fail HttpError.bad_request("invalid zstd request body").with_internal(desc)
+            },
+        }
+    } else if enc == "deflate" {
+        try {
+            std.compress.deflate.inflate_raw(body, max_out)?
+        } catch {
+            e => {
+                let desc = std.text.show(e)
+                if desc.contains("Limit") || desc.contains("Output") || desc.contains("TooLarge") {
+                    fail HttpError.payload_too_large("decompressed deflate body exceeds limit")
+                }
+                fail HttpError.bad_request("invalid deflate request body").with_internal(desc)
+            },
+        }
+    } else {
+        fail HttpError.unsupported_media_type("unsupported Content-Encoding '$enc'")
+    }
+
+    context_replace_body(mut c, decoded.view_of())
+}
