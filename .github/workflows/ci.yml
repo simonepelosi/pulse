@@ -45,11 +45,14 @@ jobs:
       - name: Run Blood style & pub-doc check
         run: python3 scripts/style-check.py
 
-      - name: Typecheck & ownership verification (blood check --frozen)
-        run: blood check --frozen
+      - name: Fetch locked dependencies (blood pkg fetch --frozen)
+        run: blood pkg fetch --frozen
 
-      - name: Soundness, performance & style lint (blood lint --frozen)
-        run: blood lint --frozen
+      - name: Typecheck & ownership verification (blood check)
+        run: blood check
+
+      - name: Soundness, performance & style lint (blood lint)
+        run: blood lint
 
       - name: Dead-private & symbol reachability coverage gate (>= 80%)
         run: |
@@ -60,7 +63,7 @@ jobs:
 
       - name: Upload coverage report artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: ${{ !cancelled() && hashFiles('coverage-report.json') != '' }}
         with:
           name: pulse-coverage-report
           path: coverage-report.json
@@ -108,14 +111,17 @@ jobs:
       - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
         run: bash scripts/install-blood.sh
 
+      - name: Fetch locked dependencies (blood pkg fetch --frozen)
+        run: blood pkg fetch --frozen
+
       - name: Run full uncached test suite (${{ matrix.label }})
         env:
           TEST_FLAGS: ${{ matrix.flags }}
         run: |
           if [[ -n "${TEST_FLAGS}" ]]; then
-            blood test --frozen "${TEST_FLAGS}"
+            blood test "${TEST_FLAGS}"
           else
-            blood test --frozen
+            blood test
           fi
 
   sanitizers:
@@ -144,10 +150,13 @@ jobs:
       - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
         run: bash scripts/install-blood.sh
 
+      - name: Fetch locked dependencies (blood pkg fetch --frozen)
+        run: blood pkg fetch --frozen
+
       - name: Run test suite under --${{ matrix.sanitizer }}
         env:
           SANITIZER: ${{ matrix.sanitizer }}
-        run: blood test --frozen "--${SANITIZER}"
+        run: blood test "--${SANITIZER}"
 
   meta-linters:
     name: Shell, Python, YAML & Workflow Linters

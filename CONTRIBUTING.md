@@ -51,18 +51,19 @@ Every PR and push to `main` must pass all GitHub Actions gates (`.github/workflo
 bash scripts/security-audit.sh
 python3 scripts/style-check.py
 
-# 2. Typecheck, soundness lint & reachability coverage gate (>= 80%, 0 dead priv)
-blood check --frozen
-blood lint --frozen
+# 2. Verify locked deps, typecheck, soundness lint & reachability coverage gate (>= 80%, 0 dead priv)
+blood pkg fetch --frozen
+blood check
+blood lint
 python3 scripts/coverage-gate.py --min-symbol-coverage 80.0
 
 # 3. Full uncached tests across dev, release, guard pages & sanitizers
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --release
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --guard
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --asan
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --ubsan
-BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --tsan
+BLOOD_NO_VERDICT_CACHE=1 blood test
+BLOOD_NO_VERDICT_CACHE=1 blood test --release
+BLOOD_NO_VERDICT_CACHE=1 blood test --guard
+BLOOD_NO_VERDICT_CACHE=1 blood test --asan
+BLOOD_NO_VERDICT_CACHE=1 blood test --ubsan
+BLOOD_NO_VERDICT_CACHE=1 blood test --tsan
 ```
 
 ---
