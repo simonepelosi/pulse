@@ -1,0 +1,286 @@
+namespace pulse
+
+/// Single field validation failure returned inside `ValidationError`.
+@derive(std.Json, Eq, Show)
+pub struct FieldError {
+    pub field: str
+    pub code: str
+    pub message: str
+}
+
+/// Structured validation failure mapping to `422 Unprocessable Entity` via `IntoHttpError`.
+@derive(Eq, Show)
+pub struct ValidationError {
+    pub message: str = "validation failed"
+    pub fields: Vec<FieldError> = []
+}
+
+/// Creates an empty `ValidationError` accumulator.
+pub fn ValidationError.new(message: str = "validation failed") -> ValidationError {
+    ValidationError {
+        message: message.clone(),
+        fields: [],
+    }
+}
+
+/// Adds a field error to `v`.
+pub fn ValidationError.add(mut v: ValidationError, field: str, code: str, message: str) {
+    v.fields.push(FieldError {
+        field: field.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Returns true when no field errors have been recorded.
+pub fn ValidationError.is_empty(v: ValidationError) -> bool {
+    v.fields.is_empty()
+}
+
+/// Fails with `v` if any field errors were recorded; succeeds otherwise.
+pub fn ValidationError.finish(move v: ValidationError) fails { ValidationError } {
+    if !v.fields.is_empty() {
+        fail v
+    }
+}
+
+/// Convenience helper producing a single-field `ValidationError`.
+pub fn ValidationError.single(field: str, code: str, message: str) -> ValidationError {
+    ValidationError {
+        message: "$field: $message",
+        fields: [FieldError {
+            field: field.clone(),
+            code: code.clone(),
+            message: message.clone(),
+        }],
+    }
+}
+
+impl IntoHttpError for ValidationError {
+    fn into_http_error(move e: Self) -> HttpError {
+        let msg = if e.fields.is_empty() {
+            e.message
+        } else {
+            let out: str = ""
+            for i in 0u64..e.fields.len() {
+                if i > 0u64 {
+                    out.push("; ")
+                }
+                out.push("${e.fields[i].field}: ${e.fields[i].message}")
+            }
+            out
+        }
+        HttpError.new(422u16, "VALIDATION_ERROR", msg)
+    }
+}
+
+/// Pluggable validation trait implemented by request DTOs.
+pub trait Validate {
+    fn validate(v: Self) fails { ValidationError }
+}
+
+/// Extracts all request headers into lowercase `(name, trimmed_value)` pairs without trapping.
+pub fn Context.headers_all_pairs(c: Context) -> Vec<(str, str)> {
+    let raw_req = c.raw_request()
+    let rx = raw_req.rx.view_of()
+    let hspan = raw_req.head.headers
+    let start = hspan.off.to_u64()
+    let len = hspan.len.to_u64()
+    let pairs: Vec<(str, str)> = []
+    if start > rx.len() || len > rx.len() - start || len == 0u64 {
+        return pairs
+    }
+    let end = start + len
+    let pos = start
+    while pos < end {
+        let lf = std.bytes.find_byte(rx, pos, end, '\n')
+        let line_end = if lf > pos && lf <= end && rx[lf - 1u64] == '\r' {
+            lf - 1u64
+        } else {
+            lf
+        }
+        if line_end > pos {
+            let colon = std.bytes.find_byte(rx, pos, line_end, ':')
+            if colon > pos && colon < line_end {
+                let name = ascii_lower_str(rx[pos..colon])
+                let vstart = colon + 1u64
+                while vstart < line_end && (rx[vstart] == ' ' || rx[vstart] == '\t') {
+                    vstart += 1u64
+                }
+                let vend = line_end
+                while vend > vstart && (rx[vend - 1u64] == ' ' || rx[vend - 1u64] == '\t') {
+                    vend -= 1u64
+                }
+                let val = std.text.from_utf8_lossy(rx[vstart..vend])
+                pairs.push((move name, move val))
+            }
+        }
+        if lf >= end {
+            break
+        }
+        pos = lf + 1u64
+    }
+    pairs
+}
+
+priv fn ascii_lower_str(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn media_type_essence(content_type: str) -> str {
+    let raw: [u8] = content_type
+    let semi = std.bytes.find_byte(raw, 0u64, raw.len(), ';')
+    ascii_lower_str(raw[0..semi]).trim()
+}
+
+/// Binds the request JSON body into `T: std.Json` (fails with `400 HttpError` on malformed JSON).
+pub fn Context.bind_json<T: std.Json>(c: Context) -> T fails { HttpError } {
+    let body = c.body_bytes()
+    if body.len() == 0u64 {
+        fail HttpError.bad_request("empty JSON request body")
+    }
+    try {
+        std.json.decode_bytes<T>(body)?
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Binds the URL query string into `T: http.Query` (fails with `400 HttpError` on missing/invalid fields).
+pub fn Context.bind_query<T: http.Query>(c: Context) -> T fails { HttpError } {
+    let pairs = c.queries()
+    try {
+        http.Query.from_query_pairs(pairs.view_of())?
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Binds an `application/x-www-form-urlencoded` request body into `T: http.Query`.
+pub fn Context.bind_form<T: http.Query>(c: Context) -> T fails { HttpError } {
+    let pairs = parse_query_pairs_total(c.body_bytes())
+    try {
+        http.Query.from_query_pairs(pairs.view_of())?
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Binds matched URL path parameters (`:id`, etc.) into `T: http.Query`.
+pub fn Context.bind_params<T: http.Query>(c: Context) -> T fails { HttpError } {
+    let pairs = c.params()
+    try {
+        http.Query.from_query_pairs(pairs.view_of())?
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Binds request headers (lowercased header names) into `T: http.Query`.
+pub fn Context.bind_headers<T: http.Query>(c: Context) -> T fails { HttpError } {
+    let pairs = c.headers_all_pairs()
+    try {
+        http.Query.from_query_pairs(pairs.view_of())?
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Content-Type-aware unified binder (`application/json`, `application/x-www-form-urlencoded`,
+/// or query string for bodyless `GET`/`HEAD`/`DELETE` requests).
+pub fn Context.bind<T: std.Json + http.Query>(c: Context) -> T fails { HttpError } {
+    let body = c.body_bytes()
+    let m = c.method()
+    if body.len() == 0u64 && (m is http.Method.Get | http.Method.Head | http.Method.Delete) {
+        return c.bind_query<T>()?
+    }
+    match c.content_type() {
+        .Some(ct) => {
+            let essence = media_type_essence(ct)
+            if essence == "application/json" || essence.ends_with("+json") {
+                c.bind_json<T>()?
+            } else if essence == "application/x-www-form-urlencoded" {
+                c.bind_form<T>()?
+            } else if essence.is_empty() && body.len() == 0u64 {
+                c.bind_query<T>()?
+            } else {
+                fail HttpError.unsupported_media_type("unsupported Content-Type '$essence'")
+            }
+        },
+        .None => {
+            if body.len() == 0u64 {
+                c.bind_query<T>()?
+            } else {
+                // Trim leading ASCII whitespace to detect JSON object/array without trapping.
+                let i: u64 = 0u64
+                while i < body.len() && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n') {
+                    i += 1u64
+                }
+                if i < body.len() && (body[i] == '{' || body[i] == '[') {
+                    c.bind_json<T>()?
+                } else {
+                    c.bind_form<T>()?
+                }
+            }
+        },
+    }
+}
+
+/// Runs `Validate.validate(val)` and maps any `ValidationError` to `422 HttpError`.
+pub fn Context.validate<T: Validate>(_c: Context, val: T) fails { HttpError } {
+    try {
+        Validate.validate(val)?
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Content-Type-aware bind followed by `Validate.validate` (`400`/`415` on bind error, `422` on validation error).
+pub fn Context.bind_and_validate<T: std.Json + http.Query + Validate>(c: Context) -> T fails { HttpError } {
+    let val: T = c.bind<T>()?
+    c.validate(val)?
+    val
+}
+
+/// Binds JSON body and runs `Validate.validate`.
+pub fn Context.bind_json_and_validate<T: std.Json + Validate>(c: Context) -> T fails { HttpError } {
+    let val: T = c.bind_json<T>()?
+    c.validate(val)?
+    val
+}
+
+/// Binds query parameters and runs `Validate.validate`.
+pub fn Context.bind_query_and_validate<T: http.Query + Validate>(c: Context) -> T fails { HttpError } {
+    let val: T = c.bind_query<T>()?
+    c.validate(val)?
+    val
+}
+
+/// Binds form parameters and runs `Validate.validate`.
+pub fn Context.bind_form_and_validate<T: http.Query + Validate>(c: Context) -> T fails { HttpError } {
+    let val: T = c.bind_form<T>()?
+    c.validate(val)?
+    val
+}
+
+/// Binds path parameters and runs `Validate.validate`.
+pub fn Context.bind_params_and_validate<T: http.Query + Validate>(c: Context) -> T fails { HttpError } {
+    let val: T = c.bind_params<T>()?
+    c.validate(val)?
+    val
+}
+
+/// Binds request headers and runs `Validate.validate`.
+pub fn Context.bind_headers_and_validate<T: http.Query + Validate>(c: Context) -> T fails { HttpError } {
+    let val: T = c.bind_headers<T>()?
+    c.validate(val)?
+    val
+}
