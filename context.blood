@@ -156,7 +156,9 @@ pub struct Context {
     priv params: MatchedParams
     priv path_override: str
     priv request_id: str
+    priv request_id_header: str
     priv remote_ip: str
+    priv trust_proxy: bool
     priv meta: Vec<(str, str)>
 }
 
@@ -169,6 +171,7 @@ pub fn Context.new(
     move params: MatchedParams = MatchedParams.empty(),
     path_override: str = "",
     remote_ip: str = "127.0.0.1",
+    trust_proxy: bool = false,
 ) -> Context {
     Context {
         req: move req,
@@ -180,7 +183,9 @@ pub fn Context.new(
         params: move params,
         path_override: path_override.clone(),
         request_id: "",
+        request_id_header: "X-Request-ID",
         remote_ip: remote_ip.clone(),
+        trust_proxy,
         meta: [],
     }
 }
@@ -195,6 +200,7 @@ priv fn context_new_inline(
     move param_names: Vec<str>,
     move params: MatchedParams,
     path_override: str,
+    trust_proxy: bool,
 ) -> Context {
     Context {
         req: move req,
@@ -206,7 +212,33 @@ priv fn context_new_inline(
         params: move params,
         path_override: path_override.clone(),
         request_id: "",
+        request_id_header: "X-Request-ID",
         remote_ip: "127.0.0.1",
+        trust_proxy,
+        meta: [],
+    }
+}
+
+priv fn context_snapshot(
+    route_id: u32,
+    move route_pattern: str,
+    move request_id: str,
+    move request_id_header: str,
+    trust_proxy: bool,
+) -> Context {
+    Context {
+        req: empty_http_request(),
+        route_id,
+        route_pattern: move route_pattern,
+        inline_p0: "",
+        inline_p1: "",
+        param_names: [],
+        params: MatchedParams.empty(),
+        path_override: "",
+        request_id: move request_id,
+        request_id_header: move request_id_header,
+        remote_ip: "127.0.0.1",
+        trust_proxy,
         meta: [],
     }
 }
@@ -299,9 +331,19 @@ pub fn Context.param_at(c: Context, idx: u64) -> Option<str> {
     .Some(percent_decode_path_bytes(c.params.raw_bytes(c.path_bytes(), idx)))
 }
 
-/// All path parameter names for the matched route.
-pub fn Context.param_names(c: Context) -> [str] from { c } {
-    c.param_names.view_of()
+/// All path parameter names for the matched route (works uniformly for 0, 1, 2, or 3+ params).
+pub fn Context.param_names(c: Context) -> Vec<str> {
+    if !c.param_names.is_empty() {
+        return c.param_names.clone()
+    }
+    let out: Vec<str> = []
+    if !c.inline_p0.is_empty() {
+        out.push(c.inline_p0.clone())
+    }
+    if !c.inline_p1.is_empty() {
+        out.push(c.inline_p1.clone())
+    }
+    out
 }
 
 /// All matched `(name, decoded_value)` path parameter pairs.
@@ -347,12 +389,31 @@ pub fn Context.queries(c: Context) -> Vec<(str, str)> {
 }
 
 /// Returns the first decoded value for query parameter `name`, or `None`.
+/// Scans the raw query bytes in a single pass without allocating a full pair list.
 pub fn Context.query(c: Context, name: str) -> Option<str> {
-    let pairs = parse_query_pairs_total(c.req.query())
-    for pair in pairs {
-        if pair.0 == name {
-            return .Some(pair.1.clone())
+    let raw = c.req.query()
+    let n = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    while pos <= n {
+        let amp = std.bytes.find_byte(raw, pos, n, '&')
+        if amp > pos {
+            let eq = std.bytes.find_byte(raw, pos, amp, '=')
+            let key_end = if eq < amp { eq } else { amp }
+            let k = percent_decode_form_bytes(raw[pos..key_end])
+            if k == name {
+                if eq < amp {
+                    return .Some(percent_decode_form_bytes(raw[(eq + 1u64)..amp]))
+                }
+                return .Some("")
+            }
         }
+        if amp >= n {
+            break
+        }
+        pos = amp + 1u64
     }
     .None
 }
@@ -378,18 +439,21 @@ pub fn Context.cookie(c: Context, name: str) -> Option<str> {
     http.Cookie.get(raw_cookie, name)
 }
 
-/// Extracts best-effort client IP from `X-Forwarded-For` (first hop), `X-Real-IP`, or socket remote IP.
+/// Extracts client IP: returns `remote_ip` by default, or honors `X-Forwarded-For` (first hop) /
+/// `X-Real-IP` only when `app.set_trust_proxy(true)` is enabled.
 pub fn Context.real_ip(c: Context) -> str {
-    if c.req.header("X-Forwarded-For") is .Some(xff) {
-        let first = first_comma_segment(xff)
-        if !first.is_empty() {
-            return first
+    if c.trust_proxy {
+        if c.req.header("X-Forwarded-For") is .Some(xff) {
+            let first = first_comma_segment(xff)
+            if !first.is_empty() {
+                return first
+            }
         }
-    }
-    if c.req.header("X-Real-IP") is .Some(xri) {
-        let trimmed = xri.trim()
-        if !trimmed.is_empty() {
-            return trimmed
+        if c.req.header("X-Real-IP") is .Some(xri) {
+            let trimmed = xri.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
         }
     }
     c.remote_ip.clone()
@@ -459,8 +523,21 @@ pub fn Context.request_id_cloned(c: Context) -> str {
     c.request_id.clone()
 }
 
+/// Returns the response header name used to echo the request ID (defaults to `"X-Request-ID"`).
+pub fn Context.request_id_header_cloned(c: Context) -> str {
+    c.request_id_header.clone()
+}
+
 /// Sets the request ID directly (used by `RequestID` middleware).
 pub fn Context.set_request_id(mut c: Context, id: str) {
+    c.set("request_id", id)
+}
+
+/// Sets the request ID along with the header name used when echoing it on responses.
+priv fn context_set_request_id_with_header(mut c: Context, id: str, header_name: str) {
+    if !header_name.is_empty() {
+        c.request_id_header = header_name.clone()
+    }
     c.set("request_id", id)
 }
 
@@ -523,7 +600,7 @@ pub fn Context.is_websocket_upgrade(c: Context) -> bool {
         return false
     }
     match c.req.head.upgrade_protocol(c.req.rx.view_of()) {
-        .Some(proto) => eq_ascii_icase(proto, "websocket"),
+        .Some(proto) => proto.eq_ignore_ascii_case("websocket"),
         .None => false,
     }
 }
@@ -601,17 +678,6 @@ priv fn first_comma_segment(raw: str) -> str {
     std.text.from_utf8_lossy(bytes[0..end]).trim()
 }
 
-priv fn eq_ascii_icase(a: str, b: str) -> bool {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    if ab.len() != bb.len() { return false }
-    for i in 0u64..ab.len() {
-        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
-        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
-        if ca != cb { return false }
-    }
-    true
-}
 
 /// Total, panic-free query/form component decoder (`+` -> space, `%XX` -> byte, malformed kept verbatim).
 pub fn percent_decode_form_bytes(raw: [u8]) -> str {

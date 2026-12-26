@@ -341,11 +341,22 @@ pub fn Router.param_str(
     .Some(percent_decode_path_bytes(raw))
 }
 
-/// Assigns a unique name (e.g. `"users.show"`) to an existing route for reverse URL generation.
+/// Assigns a unique non-empty name (e.g. `"users.show"`) to an existing route for reverse URL generation.
 pub fn Router.name_route(mut r: Router, route_id: u32, name: str) fails { RouteError } {
     let idx = route_id.to_u64()
     if idx >= r.routes.len() {
         fail RouteError.RouteNotFound { id: route_id }
+    }
+    if name.is_empty() {
+        let prev = r.routes[idx].name.clone()
+        if !prev.is_empty() {
+            let _ = r.name_index.remove(prev)
+            r.routes[idx].name = ""
+        }
+        return
+    }
+    if r.routes[idx].name == name {
+        return
     }
     if r.name_index.contains_str(name) {
         fail RouteError.DuplicateName { name: name.clone() }

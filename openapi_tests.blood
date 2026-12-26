@@ -1,7 +1,7 @@
 namespace pulse
 
 // ============================================================================
-// Phase 5 Verification Tests: Opt-In Zero-Overhead OpenAPI 3.1 & Swagger UI
+// OpenAPI 3.1, @derive(pulse.ToSchema), Schema Builders & Docs UI Tests
 // ============================================================================
 
 /// Mailing address attached to a user profile.
@@ -99,7 +99,7 @@ priv fn must_at(n: std.json.DocNode, idx: u64) -> std.json.DocNode from { n } {
     }
 }
 
-test "phase5 derive ToSchema on nested structs, enums, and built-ins" {
+test "openapi: derive ToSchema on nested structs, enums, and built-ins" {
     let create_schema = OaCreateUser.to_schema_json()
     let d = std.json.Doc.parse(create_schema)?
     let root = d.root()
@@ -164,7 +164,7 @@ test "phase5 derive ToSchema on nested structs, enums, and built-ins" {
     assert(must_get(must_get(must_get(uprops, "labels"), "additionalProperties"), "type").as_str() == .Some("string"))
 }
 
-test "phase5 manual Schema builders and modifiers" {
+test "openapi: manual Schema builders and modifiers" {
     let email_schema = Schema.string()
         .format("email")
         .min_length(5u64)
@@ -195,7 +195,7 @@ test "phase5 manual Schema builders and modifiers" {
     assert(must_at(req, 0u64).as_str() == .Some("email"))
 }
 
-test "phase5 OpenAPI 3.1 spec generation, Swagger UI, Scalar UI, and zero-overhead router" {
+test "openapi: 3.1 spec generation, Swagger UI, Scalar UI, XSS escaping, and zero-overhead router" {
     assert(pattern_to_openapi_path("/api/v1/users/:id/posts/:post_id") == "/api/v1/users/{id}/posts/{post_id}")
     assert(pattern_to_openapi_path("/files/*") == "/files/{wildcard}")
 
@@ -409,4 +409,9 @@ test "phase5 OpenAPI 3.1 spec generation, Swagger UI, Scalar UI, and zero-overhe
     assert(scalar_html.contains("@scalar/api-reference"))
     assert(scalar_html.contains("data-url=\"/spec.json\""))
     assert(scalar_html.contains("Scalar &lt;API&gt;"))
+
+    // Verify Swagger UI escapes `</script>` breakout attempts in spec_path
+    let xss_html = render_swagger_ui_html("API", "/spec</script><script>alert(1)</script>")
+    assert(!xss_html.contains("</script><script>"))
+    assert(xss_html.contains("\\u003c/script>"))
 }

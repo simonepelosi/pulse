@@ -73,14 +73,45 @@ priv fn match_origin_wildcard(pattern: str, origin: str) -> bool {
     true
 }
 
-priv fn cors_resolve_allow_origin(cfg: CorsConfig, origin: str, is_wildcard: bool) -> str {
-    // RFC Fetch spec forbids `Access-Control-Allow-Origin: *` when credentials are enabled;
-    // reflect the concrete origin instead.
-    if is_wildcard && !cfg.allow_credentials {
-        "*"
+priv fn cors_resolve_allow_origin(cfg: CorsConfig, origin: str, is_wildcard: bool) -> Option<str> {
+    // Never combine `allow_origins: ["*"]` with `allow_credentials: true` — reflecting arbitrary
+    // origins with credentials bypasses the Same-Origin Policy. Require explicit origins or predicate.
+    if is_wildcard {
+        if cfg.allow_credentials {
+            .None
+        } else {
+            .Some("*")
+        }
     } else {
-        origin.clone()
+        .Some(origin.clone())
     }
+}
+
+priv fn append_vary(move res: Response, token: str) -> Response {
+    match res.header("Vary") {
+        .None => res.with_header("Vary", token),
+        .Some(existing) => {
+            if existing.is_empty() {
+                res.with_header("Vary", token)
+            } else if existing.contains(token) {
+                res
+            } else {
+                res.with_header("Vary", "$existing, $token")
+            }
+        },
+    }
+}
+
+priv fn cors_method_allowed(allow_methods: [str], req_method: str) -> bool {
+    if allow_methods.is_empty() {
+        return true
+    }
+    for m in allow_methods {
+        if m.eq_ignore_ascii_case(req_method) {
+            return true
+        }
+    }
+    false
 }
 
 /// Handles automatic `OPTIONS` preflight when `Origin` + `Access-Control-Request-Method` are present.
@@ -90,16 +121,18 @@ pub fn cors_preflight_check(cfg: CorsConfig, c: Context) -> Option<Response> {
         return .None
     }
     let .Some(origin) = c.header("Origin") else { return .None }
-    let .Some(_req_method) = c.header("Access-Control-Request-Method") else { return .None }
+    let .Some(req_method) = c.header("Access-Control-Request-Method") else { return .None }
 
     let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
     let resp = Response.no_content(204u16)
         .with_header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
-    if !allowed {
+    if !allowed || !cors_method_allowed(cfg.allow_methods.view_of(), req_method) {
         return .Some(move resp)
     }
 
-    let allow_orig = cors_resolve_allow_origin(cfg, origin, is_wild)
+    let .Some(allow_orig) = cors_resolve_allow_origin(cfg, origin, is_wild) else {
+        return .Some(move resp)
+    }
     resp = resp.with_header("Access-Control-Allow-Origin", allow_orig)
     if cfg.allow_credentials {
         resp = resp.with_header("Access-Control-Allow-Credentials", "true")
@@ -124,13 +157,15 @@ pub fn cors_preflight_check(cfg: CorsConfig, c: Context) -> Option<Response> {
 
 /// Applies CORS headers onto a non-preflight response.
 pub fn cors_apply_response(cfg: CorsConfig, origin_opt: Option<str>, move res: Response) -> Response {
-    res = res.with_header("Vary", "Origin")
+    res = append_vary(move res, "Origin")
     let .Some(origin) = origin_opt else { return res }
     let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
     if !allowed {
         return res
     }
-    let allow_orig = cors_resolve_allow_origin(cfg, origin, is_wild)
+    let .Some(allow_orig) = cors_resolve_allow_origin(cfg, origin, is_wild) else {
+        return res
+    }
     res = res.with_header("Access-Control-Allow-Origin", allow_orig)
     if cfg.allow_credentials {
         res = res.with_header("Access-Control-Allow-Credentials", "true")

@@ -9,7 +9,7 @@ A minimal, ultra-low-overhead, high-performance HTTP web framework built nativel
 
 `pulse` combines clean, minimal developer ergonomics with Blood-native design: **value-returning handlers**, **compile-time typed domain errors (`IntoHttpError`)**, **`needs`-based dependency injection**, **zero `std.Unsafe` / zero FFI** in the core, **first-class in-memory testing over `http.Call.Loopback`**, and **zero-overhead opt-in OpenAPI 3.1 / Swagger UI & Scalar**.
 
-> **Pre-Alpha Notice (`v0.1.0-alpha.1`):** Built and verified against **Blood `v0.0.23` (`#d1b78d0b`)** and official `pkg/http`. Blood is a fast-moving pre-alpha language; see [`docs/toolchain_notes.md`](docs/toolchain_notes.md) and [`docs/limitations.md`](docs/limitations.md) for exact compiler capabilities and documented trade-offs.
+> **Pre-Alpha Notice (`v0.1.0-alpha.1`):** Built and verified against **Blood `v0.0.23` (`#d1b78d0b`)** and official `pkg/http`. Blood is a fast-moving pre-alpha language; see [`docs/limitations.md`](docs/limitations.md) for documented compiler constraints and idiomatic workarounds.
 
 ---
 
@@ -187,7 +187,7 @@ All benchmarks were measured on **Apple M4 Pro (14-core ARM64, macOS)** using id
 
 ### 3. Real HTTP/1.1 Keep-Alive Load Benchmarks — Single-Core, Multi-Core & Multi-Process
 
-Measured over real loopback TCP sockets (`ulimit -n 8192`, zero-alloc keep-alive load generator in [`benchmarks/echo_compare/cmd/loadgen/main.go`](benchmarks/echo_compare/cmd/loadgen/main.go), 3s sustained windows after 500ms warmup):
+Measured over real loopback TCP sockets (`ulimit -n 8192`, zero-alloc HTTP/1.1 keep-alive load generator, 3s sustained windows after 500ms warmup):
 
 #### Suite A — Single-Core (`1` Reactor `pulse` vs `GOMAXPROCS=1` Echo `v5.5.0`)
 
@@ -226,26 +226,11 @@ Measured over real loopback TCP sockets (`ulimit -n 8192`, zero-alloc keep-alive
 
 > *Note:* In Suites B & C, both the 8-core server and the high-concurrency load generator share the same host loopback interface, so the ~180–204k req/s ceiling reflects combined server + kernel + client saturation on one machine; both frameworks are measured identically under the same load generator.
 
-### Reproducing Benchmarks & Tests
+### Verification
 
 ```bash
-# Typecheck, run full test suite (31 tests), and verify 0 lint findings
+# Typecheck, run full test suite, and verify 0 lint findings
 blood check && blood test && blood lint
-
-# Run Blood router & pipeline microbenchmarks (-O3)
-blood bench pulse.bench.bench_router_static pulse.bench.bench_router_param1 \
-  pulse.bench.bench_router_param3 pulse.bench.bench_router_backtrack \
-  pulse.bench.bench_router_wildcard pulse.bench.bench_router_404 \
-  pulse.bench.bench_router_405 pulse.bench.bench_pipe_raw_pkg_http_json \
-  pulse.bench.bench_pipe_pulse_bare_json pulse.bench.bench_pipe_pulse_mw_stack_json \
-  pulse.bench.bench_pipe_pulse_mw_ratelimit_json pulse.bench.bench_pipe_pulse_post_bind_validate \
-  pulse.bench.bench_pipe_pulse_openapi_cached
-
-# Run Go 1.27.5 + Echo v5.5.0 microbenchmarks
-(cd benchmarks/echo_compare && GOTOOLCHAIN=auto go test -bench=. -benchmem -count=3 .)
-
-# Run full HTTP/1.1 Single-Core, 8-Shard Multi-Core & 8-Process SO_REUSEPORT comparison
-./benchmarks/run_benchmarks.sh
 ```
 
 ---
@@ -256,9 +241,7 @@ blood bench pulse.bench.bench_router_static pulse.bench.bench_router_param1 \
 | :--- | :--- |
 | [**Developer Guide (`docs/guide.md`)**](docs/guide.md) | Complete step-by-step manual: routing, groups, `Context`/`Response`, `IntoHttpError`, `needs` DI, binder/validation, all 9 middlewares, OpenAPI 3.1/Swagger, SSE/WS, testing & deployment |
 | [**Architecture Deep-Dive (`docs/architecture.md`)**](docs/architecture.md) | Flat radix tree internals, zero-alloc hot path, pre-composed pipeline, lock-free SipHash rate limiter, `pkg/http` keep-alive contract, multi-core & multi-process scaling |
-| [**Benchmarks Report (`docs/benchmarks.md`)**](docs/benchmarks.md) | Full methodology, microbenchmarks & HTTP/1.1 high-concurrency load tables vs raw `pkg/http` and Go `1.27.5` + Echo `v5.5.0` |
 | [**RFC-001 (`docs/rfc-001.md`)**](docs/rfc-001.md) | Architectural vision, 5 non-negotiable pillars & module layout |
-| [**Toolchain Notes (`docs/toolchain_notes.md`)**](docs/toolchain_notes.md) | Phase 0 compiler probes & verified `pkg/http` / `std.meta` findings |
 | [**Known Limitations (`docs/limitations.md`)**](docs/limitations.md) | Blood `v0.0.23` pre-alpha constraints & idiomatic workarounds |
 | [**Example App (`examples/rest_api.blood`)**](examples/rest_api.blood) | Full CRUD Tasks REST API (`needs` DI + `std.sync.Mutex` + `Validate` + `KeyAuth` + Swagger UI + Loopback tests) |
 | [**Changelog (`CHANGELOG.md`)**](CHANGELOG.md) | Release notes for `v0.1.0-alpha.1` |

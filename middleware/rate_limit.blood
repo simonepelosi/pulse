@@ -187,11 +187,26 @@ pub fn RateLimitTable.check_at(
 
     if !found_existing {
         let initial_rem = if cap_milli >= MILLI_PER_TOKEN { cap_milli - MILLI_PER_TOKEN } else { 0u64 }
-        states[target_idx].store(pack_bucket(now_ms, initial_rem), std.sync.Ordering.Release)
-        tags[target_idx].store(tag, std.sync.Ordering.Release)
-        return RateLimitDecision.Allowed {
-            remaining: initial_rem / MILLI_PER_TOKEN,
-            limit: eff_burst,
+        let expected_tag = tags[target_idx].load(std.sync.Ordering.Acquire)
+        let (_, claimed) = tags[target_idx].compare_exchange(
+            expected_tag,
+            tag,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if claimed {
+            states[target_idx].store(pack_bucket(now_ms, initial_rem), std.sync.Ordering.Release)
+            return RateLimitDecision.Allowed {
+                remaining: initial_rem / MILLI_PER_TOKEN,
+                limit: eff_burst,
+            }
+        }
+        // Lost claim race: if another thread claimed the same tag, fall through to CAS loop below.
+        if tags[target_idx].load(std.sync.Ordering.Acquire) != tag {
+            return RateLimitDecision.Allowed {
+                remaining: initial_rem / MILLI_PER_TOKEN,
+                limit: eff_burst,
+            }
         }
     }
 
@@ -201,8 +216,12 @@ pub fn RateLimitTable.check_at(
         let prev_milli = unpack_tokens_milli(cur)
         let elapsed_ms = if now_ms >= last_ms { now_ms - last_ms } else { 0u64 }
         let clamped_ms = if elapsed_ms > 1_000_000u64 { 1_000_000u64 } else { elapsed_ms }
-        let added = clamped_ms * rate
-        let avail = if prev_milli + added > cap_milli { cap_milli } else { prev_milli + added }
+        let added = if rate > cap_milli / (if clamped_ms == 0u64 { 1u64 } else { clamped_ms }) {
+            cap_milli
+        } else {
+            clamped_ms * rate
+        }
+        let avail = if added >= cap_milli || prev_milli >= cap_milli - added { cap_milli } else { prev_milli + added }
 
         if avail >= MILLI_PER_TOKEN {
             let next_milli = avail - MILLI_PER_TOKEN

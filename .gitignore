@@ -1,6 +1,5 @@
 # Blood build & toolchain artifacts
 .blood/
-benchmarks/_bench_entry_tmp.blood
 
 # Native binaries & object files
 *.exe

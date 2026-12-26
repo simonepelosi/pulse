@@ -250,7 +250,8 @@ test "router: route naming, reverse URL generation, and introspection" {
     let missing_param = try r.reverse("users.post", [("id", "42")])
     assert missing_param == .Err(ReverseError.MissingParam { route: "users.post", param: "slug" })
 
-    // Duplicate route name rejected
+    // Idempotent re-naming with same name succeeds; duplicate on another route rejected
+    r.name_route(id_show, "users.post")?
     let dup = try r.name_route(id_files, "users.post")
     assert dup is .Err(.DuplicateName { .. })
 

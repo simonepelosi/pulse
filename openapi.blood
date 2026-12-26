@@ -1517,7 +1517,8 @@ pub fn render_swagger_ui_html(title: str, spec_path: str) -> str {
     let safe_title = html_escape(title)
     let spec_js = std.bytes.Bytes.new()
     std.json.push_str(mut spec_js, spec_path)
-    let spec_lit = spec_js.into_str_lossy()
+    // Escape `</` and `<!--` inside inline `<script>` to prevent script-tag breakout.
+    let spec_lit = spec_js.into_str_lossy().replace("<", "\\u003c")
 
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n")

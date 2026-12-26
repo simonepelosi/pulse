@@ -369,9 +369,17 @@ let r_to = client.send_full(pulse.TestRequest.get("/slow"))?
 ## 12. Production Serving & Multi-Core / Multi-Process Scaling
 
 ### Single-Reactor with Graceful Shutdown
+`App.start`, `App.start_with`, `App.start_with_log`, and `App.start_reuseport` automatically apply `app.serve_options()` (syncing global `BodyLimit` into `http.Config.max_body`):
+
 ```blood
-let opts = app.serve_options() // syncs BodyLimit -> http.Config.max_body
-app.start_with("0.0.0.0:8080", opts)?
+// Enable proxy-header trust ONLY when running behind a trusted reverse proxy
+// app.set_trust_proxy(true)
+
+// Basic startup (uses std.Log.Null)
+app.start("0.0.0.0:8080")?
+
+// Or forward Logger middleware events to your std.Log layer
+app.start_with_log("0.0.0.0:8080")?
 ```
 
 ### Multi-Process Horizontal Scaling (`SO_REUSEPORT`)
@@ -394,4 +402,4 @@ http.serve_sharded_until<pulse.PulseHandler>(
 http.ListenerShards.close(move ls)
 ```
 
-See [`benchmarks/pulse_server.blood`](../benchmarks/pulse_server.blood) for a complete runnable server implementing all three modes.
+See [`examples/rest_api.blood`](../examples/rest_api.blood) for a complete runnable server example.

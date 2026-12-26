@@ -1,5 +1,121 @@
 namespace pulse
 
+// --- Pipeline Composition Helpers ---
+
+priv fn pre_rewrite_legacy(move c: Context) -> (Context, PreOutcome) {
+    let p = c.path()
+    if p == "/legacy/items" {
+        return (move c, PreOutcome.Rewrite { path: "/api/v1/items" })
+    }
+    if p == "/old-redirect" {
+        return (move c, PreOutcome.Respond { response: Response.redirect(301u16, "/api/v1/items") })
+    }
+    (move c, PreOutcome.Continue)
+}
+
+priv fn mw_tag_global(move c: Context, move next: Next) -> Result<Response, HttpError> {
+    let trace = c.get_cloned("trace") ?? ""
+    trace.push("G>")
+    c.set("trace", trace)
+    let res = next.call(move c)
+    match move res {
+        .Ok(r) => {
+            let h = r.header("X-Order") ?? ""
+            .Ok(r.with_header("X-Order", "${h}<G"))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn mw_tag_outer(move c: Context, move next: Next) -> Result<Response, HttpError> {
+    let trace = c.get_cloned("trace") ?? ""
+    trace.push("O>")
+    c.set("trace", trace)
+    let res = next.call(move c)
+    match move res {
+        .Ok(r) => {
+            let h = r.header("X-Order") ?? ""
+            .Ok(r.with_header("X-Order", "${h}<O"))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn mw_tag_inner(move c: Context, move next: Next) -> Result<Response, HttpError> {
+    let trace = c.get_cloned("trace") ?? ""
+    trace.push("I>")
+    c.set("trace", trace)
+    let res = next.call(move c)
+    match move res {
+        .Ok(r) => {
+            let h = r.header("X-Order") ?? ""
+            .Ok(r.with_header("X-Order", "${h}<I"))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn mw_tag_route(move c: Context, move next: Next) -> Result<Response, HttpError> {
+    let trace = c.get_cloned("trace") ?? ""
+    trace.push("R>")
+    c.set("trace", trace)
+    let res = next.call(move c)
+    match move res {
+        .Ok(r) => {
+            let h = r.header("X-Order") ?? ""
+            .Ok(r.with_header("X-Order", "${h}<R"))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn mw_block_if_header(move c: Context, move next: Next) -> Result<Response, HttpError> {
+    if c.header("X-Block") == .Some("err") {
+        return .Err(HttpError.forbidden("blocked by middleware"))
+    }
+    if c.header("X-Block") == .Some("early") {
+        return .Ok(c.text(200u16, "short-circuited"))
+    }
+    next.call(move c)
+}
+
+priv fn skip_health(c: Context) -> bool {
+    c.path() == "/health"
+}
+
+priv fn h_trace_echo(move c: Context) -> Result<Response, HttpError> {
+    let trace = c.get_cloned("trace") ?? ""
+    .Ok(c.text(200u16, "${trace}H").with_header("X-Order", "H"))
+}
+
+priv fn h_health_ok(move c: Context) -> Result<Response, HttpError> {
+    let trace = c.get_cloned("trace") ?? ""
+    .Ok(c.text(200u16, "ok:$trace"))
+}
+
+priv fn hook_before_req_id(move c: Context) -> (Context, Result<Option<Response>, HttpError>) {
+    c.set_request_id("hk-123")
+    c.set("hook_order", "B>")
+    (move c, .Ok(.None))
+}
+
+priv fn hook_after_req_id(move c: Context, move res: Response) -> Result<Response, HttpError> {
+    .Ok(res.with_header("X-Hook-ID", c.request_id_cloned()))
+}
+
+priv const H_HOOK_DI: u32 = 50u32
+
+priv layer HookTestDispatch: Dispatch {
+    fn handle(handler_id: u32, mut c: Context) -> Response fails { HttpError } {
+        if handler_id == H_HOOK_DI {
+            let ord = c.get_cloned("hook_order") ?? ""
+            c.text(200u16, "${ord}DI:${c.request_id()}")
+        } else {
+            fail HttpError.not_found("missing")
+        }
+    }
+}
+
 priv fn h_ok_path(move c: Context) -> Result<Response, HttpError> {
     let p = c.path()
     let rid = c.request_id_cloned()
@@ -18,13 +134,84 @@ priv fn h_echo_body_len(move c: Context) -> Result<Response, HttpError> {
     .Ok(c.text(200u16, "len=$n"))
 }
 
+priv fn h_vary_accept(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "ok").with_header("Vary", "Accept-Encoding"))
+}
+
 priv fn skip_public(c: Context) -> bool {
     c.path() == "/public" || c.path() == "/health"
 }
 
-// 1. Pre: RemoveTrailingSlash, AddTrailingSlash, Rewrite
-test "phase4: Pre middlewares (RemoveTrailingSlash, AddTrailingSlash, Rewrite, redirects, skipper)" {
-    // RemoveTrailingSlash (in-place rewrite + root preserved + skipper)
+// --- Pipeline Order & Hook Tests ---
+
+test "middleware: exact Pre -> Router -> Global -> Group -> Subgroup -> Route -> Handler order" {
+    let app = pulse.new()
+    app.pre_fn(pre_rewrite_legacy)
+
+    let _ = app.use_mw(Middleware.Custom(CustomMiddleware { run: mw_tag_global, skipper: .Some(skip_health) }))
+    let mw_outer = app.register_mw(Middleware.Custom(CustomMiddleware { run: mw_tag_outer }))
+    let mw_inner = app.register_mw(Middleware.Custom(CustomMiddleware { run: mw_tag_inner }))
+    let mw_block = app.register_mw(Middleware.Custom(CustomMiddleware { run: mw_block_if_header }))
+
+    let _ = app.get("/health", h_health_ok)?
+    let ids = app.group("/api") { mut api =>
+        api.use_mw(mw_outer)
+        api.group("/v1") { mut v1 =>
+            v1.use_mw(mw_inner)
+            v1.use_mw(mw_block)
+            let _ = v1.get("/items", h_trace_echo)
+        }
+    }?
+    let _ = app.use_route_fn(ids[0], mw_tag_route)?
+
+    let t = test_app(move app)
+
+    let r1 = t.send(TestRequest.get("/api/v1/items"))?
+    assert r1.status() == 200u16
+    assert r1.text()? == "G>O>I>R>H"
+    assert r1.header("X-Order") == .Some("H<R<I<O<G")
+
+    let r_rw = t.send(TestRequest.get("/legacy/items"))?
+    assert r_rw.status() == 200u16
+    assert r_rw.text()? == "G>O>I>R>H"
+
+    let r_redir = t.send(TestRequest.get("/old-redirect"))?
+    assert r_redir.status() == 301u16
+    assert r_redir.header("Location") == .Some("/api/v1/items")
+
+    let r_skip = t.send(TestRequest.get("/health"))?
+    assert r_skip.status() == 200u16
+    assert r_skip.text()? == "ok:"
+
+    let r_early = t.send(TestRequest.get("/api/v1/items").header("X-Block", "early"))?
+    assert r_early.status() == 200u16
+    assert r_early.text()? == "short-circuited"
+    assert r_early.header("X-Order") == .Some("<I<O<G")
+
+    let r_err = t.send(TestRequest.get("/api/v1/items").header("X-Block", "err"))?
+    assert r_err.status() == 403u16
+    let env: ErrorEnvelope = r_err.json<ErrorEnvelope>()?
+    assert env.error.code == "FORBIDDEN"
+    assert env.error.message == "blocked by middleware"
+}
+
+test "middleware: Hook composes cleanly with Mode A needs-DI Dispatch routes" {
+    let app = pulse.new()
+    let _ = app.use_hook(hook_before_req_id, hook_after_req_id)
+    let _ = app.get_id("/di", H_HOOK_DI)?
+
+    provide { HookTestDispatch } {
+        let t = test_app(move app)
+        let res = t.send_with_dispatch(TestRequest.get("/di"))?
+        assert res.status() == 200u16
+        assert res.text()? == "B>DI:hk-123"
+        assert res.header("X-Hook-ID") == .Some("hk-123")
+    }
+}
+
+// --- Built-in Middleware Modules ---
+
+test "middleware: Pre (RemoveTrailingSlash, AddTrailingSlash, Rewrite, redirects, skipper)" {
     let app1 = pulse.new()
     app1.pre_remove_trailing_slash(TrailingSlashConfig { skipper: .Some(skip_public) })
     let _ = app1.get("/", h_ok_path)?
@@ -36,7 +223,6 @@ test "phase4: Pre middlewares (RemoveTrailingSlash, AddTrailingSlash, Rewrite, r
     assert r_strip.status() == 200u16
     assert r_strip.text()?.starts_with("path=/users|")
 
-    // RemoveTrailingSlash with 301 redirect preserving query string
     let app2 = pulse.new()
     app2.pre_remove_trailing_slash(TrailingSlashConfig { redirect_code: 301u16 })
     let _ = app2.get("/users", h_ok_path)?
@@ -44,7 +230,6 @@ test "phase4: Pre middlewares (RemoveTrailingSlash, AddTrailingSlash, Rewrite, r
     assert r_redir.status() == 301u16
     assert r_redir.header("Location") == .Some("/users?page=2")
 
-    // AddTrailingSlash (in-place rewrite + 308 redirect)
     let app3 = pulse.new()
     app3.pre_add_trailing_slash()
     let _ = app3.get("/docs/", h_ok_path)?
@@ -59,7 +244,6 @@ test "phase4: Pre middlewares (RemoveTrailingSlash, AddTrailingSlash, Rewrite, r
     assert r_add_redir.status() == 308u16
     assert r_add_redir.header("Location") == .Some("/docs/?tab=api")
 
-    // Rule-based Rewrite (exact + wildcard $1 + wildcard *)
     let app5 = pulse.new()
     let rw_cfg = RewriteConfig.default()
         .with_rule("/old-health", "/health")
@@ -76,19 +260,17 @@ test "phase4: Pre middlewares (RemoveTrailingSlash, AddTrailingSlash, Rewrite, r
     assert t5.send(TestRequest.get("/assets/img/logo.png"))?.text()?.starts_with("path=/static/img/logo.png|")
 }
 
-// 2. RequestID
 priv fn custom_id_gen() -> str {
     "fixed-gen-001"
 }
 
-test "phase4: RequestID propagation, generation, sanitization, error echo, and skipper" {
+test "middleware: RequestID propagation, generation, sanitization, custom header, error echo, skipper" {
     let app = pulse.new()
     let _ = app.use_request_id(RequestIdConfig { skipper: .Some(skip_public) })
     let _ = app.get("/ping", h_ok_path)?
     let _ = app.get("/health", h_ok_path)?
     let t = test_app(move app)
 
-    // Generated IDs are unique across calls and stored in Context + echoed in X-Request-ID
     let r1 = t.send(TestRequest.get("/ping"))?
     let r2 = t.send(TestRequest.get("/ping"))?
     let id1 = r1.header("X-Request-ID") ?? ""
@@ -96,39 +278,39 @@ test "phase4: RequestID propagation, generation, sanitization, error echo, and s
     assert id1.starts_with("req-") && id2.starts_with("req-") && id1 != id2
     assert r1.text()?.contains("rid=$id1")
 
-    // Propagates valid incoming header
     let r3 = t.send(TestRequest.get("/ping").header("X-Request-ID", "trace-abc-77"))?
     assert r3.header("X-Request-ID") == .Some("trace-abc-77")
     assert r3.text()?.contains("rid=trace-abc-77")
 
-    // Rejects unsafe incoming header (contains space) and generates fresh safe ID
     let r4 = t.send(TestRequest.get("/ping").header("X-Request-ID", "bad id with spaces"))?
     let id4 = r4.header("X-Request-ID") ?? ""
     assert id4.starts_with("req-")
 
-    // Echoed even on 404 error responses & inside error JSON envelope
     let r404 = t.send(TestRequest.get("/missing").header("X-Request-ID", "err-id-404"))?
     assert r404.status() == 404u16
     assert r404.header("X-Request-ID") == .Some("err-id-404")
     let env404: ErrorEnvelope = r404.json<ErrorEnvelope>()?
     assert env404.error.request_id == "err-id-404"
 
-    // Skipper skips /health
     let r_skip = t.send(TestRequest.get("/health"))?
     assert r_skip.header("X-Request-ID") == .None
 
-    // Custom header name & generator
+    // Custom header name is respected on both 200 and error responses (never leaks default X-Request-ID)
     let app2 = pulse.new()
     let _ = app2.use_request_id(RequestIdConfig {
         header_name: "X-Correlation-ID",
         generator: .Some(custom_id_gen),
     })
     let _ = app2.get("/ping", h_ok_path)?
-    let rc = test_app(move app2).get("/ping").send()?
+    let t2 = test_app(move app2)
+    let rc = t2.send(TestRequest.get("/ping"))?
     assert rc.header("X-Correlation-ID") == .Some("fixed-gen-001")
+    let rc404 = t2.send(TestRequest.get("/absent"))?
+    assert rc404.status() == 404u16
+    assert rc404.header("X-Correlation-ID") == .Some("fixed-gen-001")
+    assert rc404.header("X-Request-ID") == .None
 }
 
-// 3. Logger (verified with a capturing std.Log test layer!)
 priv service LogCaptureCtrl {
     fn count() -> u64
     fn last_summary() -> str
@@ -191,8 +373,9 @@ priv layer CapturingLog: std.Log, LogCaptureCtrl {
     }
 }
 
-test "phase4: Logger emits structured fields (method, path, status, latency, request_id, error_code)" {
+test "middleware: Logger emits structured fields and respects trust_proxy" {
     let app = pulse.new()
+    app.set_trust_proxy(true)
     let _ = app.use_request_id()
     let _ = app.use_logger(LoggerConfig { skipper: .Some(skip_public) })
     let _ = app.get("/items", h_ok_path)?
@@ -213,24 +396,21 @@ test "phase4: Logger emits structured fields (method, path, status, latency, req
         assert s1.contains("request_id=log-req-1")
         assert s1.contains("remote_ip=198.51.100.7")
 
-        // 404 logs status=404 and error_code=NOT_FOUND
         let _ = t.send_with_log(TestRequest.get("/missing").header("X-Request-ID", "log-req-2"))?
         assert LogCaptureCtrl.count() == 2u64
         let s2 = LogCaptureCtrl.last_summary()
         assert s2.contains("status=404") && s2.contains("error_code=NOT_FOUND")
 
-        // Skipper skips /health
         let _ = t.send_with_log(TestRequest.get("/health"))?
         assert LogCaptureCtrl.count() == 2u64
     }
 }
 
-// 4. CORS
 priv fn allow_partner_origin(origin: str) -> bool {
     origin == "https://partner.org"
 }
 
-test "phase4: CORS exact/wildcard/subdomain/predicate origins, credentials, and OPTIONS preflight" {
+test "middleware: CORS origins, wildcard+credentials refusal, method check, Vary preservation, preflight" {
     let app = pulse.new()
     let _ = app.use_cors(CorsConfig {
         allow_origins: ["https://app.example.com", "https://*.trusted.dev"],
@@ -242,9 +422,9 @@ test "phase4: CORS exact/wildcard/subdomain/predicate origins, credentials, and 
         max_age: 600u64,
     })
     let _ = app.get("/data", h_ok_path)?
+    let _ = app.get("/vary", h_vary_accept)?
     let t = test_app(move app)
 
-    // Allowed exact origin
     let r_exact = t.send(TestRequest.get("/data").header("Origin", "https://app.example.com"))?
     assert r_exact.status() == 200u16
     assert r_exact.header("Access-Control-Allow-Origin") == .Some("https://app.example.com")
@@ -252,11 +432,15 @@ test "phase4: CORS exact/wildcard/subdomain/predicate origins, credentials, and 
     assert r_exact.header("Access-Control-Expose-Headers") == .Some("X-Request-ID")
     assert r_exact.header("Vary") == .Some("Origin")
 
+    // Existing Vary header from handler is preserved and appended rather than overwritten
+    let r_vary = t.send(TestRequest.get("/vary").header("Origin", "https://app.example.com"))?
+    assert r_vary.header("Vary") == .Some("Accept-Encoding, Origin")
+
     // Allowed subdomain wildcard
     let r_sub = t.send(TestRequest.get("/data").header("Origin", "https://api.trusted.dev"))?
     assert r_sub.header("Access-Control-Allow-Origin") == .Some("https://api.trusted.dev")
 
-    // Spoofed subdomain with '/' or '@' MUST be rejected!
+    // Spoofed subdomain with '/' or '@' MUST be rejected
     let r_spoof1 = t.send(TestRequest.get("/data").header("Origin", "https://evil.com/x.trusted.dev"))?
     assert r_spoof1.header("Access-Control-Allow-Origin") == .None
     let r_spoof2 = t.send(TestRequest.get("/data").header("Origin", "https://evil@a.trusted.dev"))?
@@ -266,7 +450,7 @@ test "phase4: CORS exact/wildcard/subdomain/predicate origins, credentials, and 
     let r_pred = t.send(TestRequest.get("/data").header("Origin", "https://partner.org"))?
     assert r_pred.header("Access-Control-Allow-Origin") == .Some("https://partner.org")
 
-    // Automatic OPTIONS preflight (even though OPTIONS /data isn't registered!) -> 204
+    // Automatic OPTIONS preflight for allowed method -> 204 with CORS headers
     let r_pre = t.send(
         TestRequest.options("/data")
             .header("Origin", "https://app.example.com")
@@ -279,17 +463,25 @@ test "phase4: CORS exact/wildcard/subdomain/predicate origins, credentials, and 
     assert r_pre.header("Access-Control-Allow-Headers") == .Some("Authorization, Content-Type")
     assert r_pre.header("Access-Control-Max-Age") == .Some("600")
 
-    // Wildcard '*' with allow_credentials=true reflects concrete origin (never emits '*'!)
+    // Preflight requesting disallowed method (DELETE) MUST NOT grant CORS headers
+    let r_pre_bad = t.send(
+        TestRequest.options("/data")
+            .header("Origin", "https://app.example.com")
+            .header("Access-Control-Request-Method", "DELETE"),
+    )?
+    assert r_pre_bad.status() == 204u16
+    assert r_pre_bad.header("Access-Control-Allow-Origin") == .None
+
+    // Wildcard '*' with allow_credentials=true MUST fail closed (never reflect arbitrary origins)
     let app_w = pulse.new()
     let _ = app_w.use_cors(CorsConfig { allow_origins: ["*"], allow_credentials: true })
     let _ = app_w.get("/data", h_ok_path)?
-    let r_wc = test_app(move app_w).get("/data").header("Origin", "https://client.test").send()?
-    assert r_wc.header("Access-Control-Allow-Origin") == .Some("https://client.test")
-    assert r_wc.header("Access-Control-Allow-Credentials") == .Some("true")
+    let r_wc = test_app(move app_w).get("/data").header("Origin", "https://attacker.test").send()?
+    assert r_wc.header("Access-Control-Allow-Origin") == .None
+    assert r_wc.header("Access-Control-Allow-Credentials") == .None
 }
 
-// 5. BodyLimit
-test "phase4: BodyLimit rejects oversized payloads with 413 and configures ServeOptions" {
+test "middleware: BodyLimit rejects oversized payloads with 413 and configures ServeOptions" {
     let app = pulse.new()
     let _ = app.use_body_limit(BodyLimitConfig { max_bytes: 16u64, skipper: .Some(skip_public) })
     let _ = app.post("/upload", h_echo_body_len)?
@@ -307,14 +499,15 @@ test "phase4: BodyLimit rejects oversized payloads with 413 and configures Serve
     let env: ErrorEnvelope = too_big.json<ErrorEnvelope>()?
     assert env.error.code == "PAYLOAD_TOO_LARGE"
 
-    // Skipper exempts /public
     let skipped = t.send(TestRequest.post("/public").text("this payload exceeds 16 bytes easily"))?
     assert skipped.status() == 200u16
+
+    // Overflow-safe constructors saturate rather than trapping
+    assert BodyLimitConfig.kib(std.u64.MAX).max_bytes == std.u64.MAX
+    assert BodyLimitConfig.mib(std.u64.MAX).max_bytes == std.u64.MAX
 }
 
-// 6. RateLimiter
-test "phase4: RateLimiter token-bucket deterministic refill, 429 + Retry-After, IP isolation, skipper" {
-    // Deterministic timestamp unit test (zero flakiness)
+test "middleware: RateLimiter token-bucket refill, overflow safety, 429 + Retry-After, IP isolation, skipper" {
     let rl_cfg = RateLimitConfig.new(2u64, 2u64, 32u64)
     let rl = RateLimitTable.new(rl_cfg)
     let t0 = std.perf.now_ns() + 1_000_000_000u64
@@ -324,13 +517,18 @@ test "phase4: RateLimiter token-bucket deterministic refill, 429 + Retry-After, 
         .Denied { retry_after_secs, .. } => retry_after_secs >= 1u64,
         _ => false,
     }
-    // Different key is isolated
     assert rl.check_at(rl_cfg, "ip-b", t0) is .Allowed { remaining: 1u64, .. }
-    // Advance 600ms at 2 tokens/sec -> 1.2 tokens refilled -> allowed again!
     assert rl.check_at(rl_cfg, "ip-a", t0 + 600_000_000u64) is .Allowed { .. }
 
-    // End-to-end HTTP middleware test
+    // Huge rate_per_sec must saturate refill instead of overflowing u64
+    let huge_cfg = RateLimitConfig.new(std.u64.MAX, 5u64, 16u64)
+    let huge_rl = RateLimitTable.new(huge_cfg)
+    assert huge_rl.check_at(huge_cfg, "ip-x", t0) is .Allowed { .. }
+    assert huge_rl.check_at(huge_cfg, "ip-x", t0 + 500_000_000_000u64) is .Allowed { .. }
+
+    // End-to-end HTTP middleware test with trust_proxy enabled for per-IP headers
     let app = pulse.new()
+    app.set_trust_proxy(true)
     let cfg = RateLimitConfig.new(1u64, 2u64, 32u64).with_skipper(skip_public)
     let _ = app.use_rate_limit(move cfg)
     let _ = app.get("/api", h_ok_path)?
@@ -352,16 +550,13 @@ test "phase4: RateLimiter token-bucket deterministic refill, 429 + Retry-After, 
     let env: ErrorEnvelope = a3.json<ErrorEnvelope>()?
     assert env.error.code == "TOO_MANY_REQUESTS"
 
-    // Different IP still succeeds
     let b1 = t.send(TestRequest.get("/api").header("X-Real-IP", "10.0.0.2"))?
     assert b1.status() == 200u16
 
-    // Skipper exempts /health
     let sk = t.send(TestRequest.get("/health").header("X-Real-IP", "10.0.0.1"))?
     assert sk.status() == 200u16
 }
 
-// 7. Timeout
 priv const H_FAST: u32 = 10u32
 priv const H_SLOW: u32 = 11u32
 
@@ -378,7 +573,9 @@ priv layer TimeoutDispatch: Dispatch needs { std.tasks.Tasks } {
     }
 }
 
-test "phase4: Timeout middleware enforces deadline via std.tasks with_timeout -> 504" {
+test "middleware: Timeout enforces deadline via std.tasks with_timeout -> 504" {
+    assert !timeout_exceeded(TimeoutConfig { timeout_ms: std.i64.MAX }, std.perf.now_ns())
+
     let app = pulse.new()
     let _ = app.use_timeout(TimeoutConfig { timeout_ms: 40, message: "upstream timed out", skipper: .Some(skip_public) })
     let _ = app.get_id("/fast", H_FAST)?
@@ -396,14 +593,12 @@ test "phase4: Timeout middleware enforces deadline via std.tasks with_timeout ->
         assert env.error.code == "GATEWAY_TIMEOUT"
         assert env.error.message == "upstream timed out"
 
-        // Skipper exempts /public so the slow handler completes with 200
         let r_skip = t.send_full(TestRequest.get("/public"))?
         assert r_skip.status() == 200u16 && r_skip.text()? == "too-slow"
     }
 }
 
-// 8. Secure
-test "phase4: Secure middleware sets headers on both 200 and error responses and honors skipper" {
+test "middleware: Secure sets headers on 200 and error responses and honors skipper" {
     let app = pulse.new()
     let _ = app.use_secure(SecureConfig {
         content_security_policy: "default-src 'self'",
@@ -424,23 +619,19 @@ test "phase4: Secure middleware sets headers on both 200 and error responses and
     assert r1.header("Content-Security-Policy") == .Some("default-src 'self'")
     assert r1.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains; preload")
 
-    // Also applied on 404 errors
     let r404 = t.send(TestRequest.get("/nope"))?
     assert r404.status() == 404u16
     assert r404.header("X-Content-Type-Options") == .Some("nosniff")
 
-    // Skipped on /public
     let r_skip = t.send(TestRequest.get("/public"))?
     assert r_skip.header("X-Content-Type-Options") == .None
 }
 
-// 9. BasicAuth & KeyAuth
-test "phase4: BasicAuth and KeyAuth constant-time verification, lookup modes, 401 + WWW-Authenticate" {
+test "middleware: BasicAuth and KeyAuth constant-time verification, lookup modes, 401 + WWW-Authenticate" {
     assert constant_time_eq("secret-token", "secret-token")
     assert !constant_time_eq("secret-token", "secret-tokeN")
     assert !constant_time_eq("short", "longer")
 
-    // BasicAuth
     let app_b = pulse.new()
     let bcfg = BasicAuthConfig {
         realm: "Admin Area",
@@ -453,27 +644,22 @@ test "phase4: BasicAuth and KeyAuth constant-time verification, lookup modes, 40
     let _ = app_b.get("/public", h_ok_path)?
     let tb = test_app(move app_b)
 
-    // Missing header -> 401 + WWW-Authenticate
     let b_miss = tb.send(TestRequest.get("/secret"))?
     assert b_miss.status() == 401u16
     assert b_miss.header("WWW-Authenticate") == .Some("Basic realm=\"Admin Area\"")
 
-    // Malformed base64 -> 401 (no trap)
     let b_bad_b64 = tb.send(TestRequest.get("/secret").header("Authorization", "Basic !!!not-b64!!!"))?
     assert b_bad_b64.status() == 401u16
 
-    // Wrong password -> 401
     let wrong_tok = std.enc.base64_str(b"alice:wrong", std.enc.Base64.Standard)
     let b_wrong = tb.send(TestRequest.get("/secret").header("Authorization", "Basic $wrong_tok"))?
     assert b_wrong.status() == 401u16
 
-    // Valid credentials -> 200 and user stored in Context
     let ok_tok = std.enc.base64_str(b"alice:s3cr3t", std.enc.Base64.Standard)
     let b_ok = tb.send(TestRequest.get("/secret").header("Authorization", "Basic $ok_tok"))?
     assert b_ok.status() == 200u16
     assert b_ok.text()?.contains("user=alice")
 
-    // Skipper exempts /public
     assert tb.send(TestRequest.get("/public"))?.status() == 200u16
 
     // KeyAuth: Header with Bearer prefix

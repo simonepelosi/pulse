@@ -3,7 +3,7 @@ namespace pulse
 /// Configuration for `Timeout` middleware returning `504 Gateway Timeout` when a handler exceeds its deadline.
 ///
 /// - Under `App.handle_request` (no `std.tasks.Tasks` required), enforces elapsed deadline after completion.
-/// - Under `App.handle_request_with_tasks` / `PulseHttpTasks` / `run_with_timeout` (`needs { std.tasks.Tasks }`),
+/// - Under `App.handle_request_with_tasks` / `run_with_timeout` (`needs { std.tasks.Tasks }`),
 ///   enforces true preemptive cancellation via Blood's native `with_timeout(std.time.millis(timeout_ms))`.
 pub struct TimeoutConfig {
     pub timeout_ms: i64 = 5000
@@ -47,7 +47,11 @@ pub fn timeout_exceeded(cfg: TimeoutConfig, start_ns: u64) -> bool {
     if cfg.timeout_ms <= 0 {
         return true
     }
+    let ms = cfg.timeout_ms.to_u64()
+    if ms > std.u64.MAX / 1_000_000u64 {
+        return false
+    }
     let now = std.perf.now_ns()
     let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
-    elapsed > cfg.timeout_ms.to_u64() * 1_000_000u64
+    elapsed > ms * 1_000_000u64
 }

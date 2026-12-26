@@ -113,7 +113,7 @@ Each `RateLimitTable` uses fixed-capacity open-addressed hash slots keyed with *
 
 ## 5. Dual-Mode `needs` Dependency Injection
 
-Blood `v0.0.23` separates pure stored `fn(...)` pointers from capability-bearing `service` + `layer` definitions (see [`toolchain_notes.md`](toolchain_notes.md)). `pulse` embraces this cleanly with two interoperable handler modes inside one `App`:
+Blood `v0.0.23` separates pure stored `fn(...)` pointers from capability-bearing `service` + `layer` definitions (see [`limitations.md`](limitations.md)). `pulse` embraces this cleanly with two interoperable handler modes inside one `App`:
 
 - **Mode A (`needs` DI — `pub shareable service pulse.Dispatch`):** Routes register against `u32` handler IDs (`app.get_id`, `group.post_id`). The application provides a `layer` for `pulse.Dispatch` whose `handle(handler_id, mut c)` calls domain handlers declaring narrow `needs { UserRepo, Clock, ... }` and `fails { DomainError }`, bridging errors via `pulse.map_err(try handler(c))?`. Because `Dispatch.handle` declares `from {}`, zero buffer copies cross the dispatch boundary.
 - **Mode B (Direct Pure Handlers):** Stateless handlers (`fn(move Context) -> Result<Response, HttpError>`) register directly via `app.get("/health", health)` with zero boilerplate and verified zero buffer copies.

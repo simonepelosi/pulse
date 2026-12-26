@@ -49,7 +49,7 @@ First public alpha release of `pulse`, built and verified against **Blood `v0.0.
 - `App.start`, `App.start_with`, `App.start_port_with`, `App.start_on_signals` with graceful `SIGINT`/`SIGTERM` shutdown.
 - `App.start_reuseport` for multi-process horizontal scaling via `SO_REUSEPORT`, and `PulseHandler` (`impl http.Handler`) for lock-free multi-core sharded serving via `http.listen_shards` + `http.serve_sharded_until`.
 - First-class in-memory testing harness ([`testing.blood`](testing.blood)): `pulse.test_app` over `http.Call.Loopback` supporting `send`, `send_with_dispatch`, `send_with_log`, `send_full`, and fluent one-shot builders.
-- Complete example REST API ([`examples/rest_api.blood`](examples/rest_api.blood)) and full benchmark suite ([`benchmarks/`](benchmarks/)).
+- Complete example REST API ([`examples/rest_api.blood`](examples/rest_api.blood)).
 
 ### Performance
 - Verified against **Go `1.27.5` + Echo `v5.5.0`** on Apple M4 Pro (14-core ARM64):

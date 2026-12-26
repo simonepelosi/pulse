@@ -51,7 +51,7 @@ pub fn request_id_before(
 ) -> str {
     if c.header(cfg.header_name) is .Some(incoming) {
         if is_safe_request_id(incoming) {
-            c.set_request_id(incoming)
+            context_set_request_id_with_header(mut c, incoming, cfg.header_name)
             return incoming
         }
     }
@@ -67,7 +67,7 @@ pub fn request_id_before(
             format_seq_request_id(seq)
         },
     }
-    c.set_request_id(id)
+    context_set_request_id_with_header(mut c, id, cfg.header_name)
     id
 }
 

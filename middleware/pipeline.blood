@@ -165,16 +165,14 @@ pub fn Next.call(move n: Next, move c: Context) -> Result<Response, HttpError> {
                         .Ok(.Some(early)) => return .Ok(early),
                         .Ok(.None) => {
                             let rid = c.request_id_cloned()
+                            let rid_hdr = c.request_id_header_cloned()
                             let rpat = c.route_pattern().to_owned()
                             let route_id = c.route_id()
                             let after = hk.after
                             let res = n.call(move c)
                             return match move res {
                                 .Ok(resp) => {
-                                    let snap = Context.new(empty_http_request(), route_id, rpat)
-                                    if !rid.is_empty() {
-                                        snap.set_request_id(rid)
-                                    }
+                                    let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
                                     after(move snap, move resp)
                                 },
                                 .Err(e) => .Err(e),
@@ -447,26 +445,22 @@ priv fn run_terminal_pure_or_dispatch(
         }
         let next = Next.from_steps(custom_steps, custom_len, term)
         let rid = c.request_id_cloned()
+        let rid_hdr = c.request_id_header_cloned()
         let rpat = c.route_pattern().to_owned()
         let route_id = c.route_id()
         let res = next.call(move c)
-        let snap = Context.new(empty_http_request(), route_id, rpat)
-        if !rid.is_empty() {
-            snap.set_request_id(rid)
-        }
+        let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
         return (move snap, move res)
     }
 
     match slot {
         .Some(.Pure { run }) => {
             let rid = c.request_id_cloned()
+            let rid_hdr = c.request_id_header_cloned()
             let rpat = c.route_pattern().to_owned()
             let route_id = c.route_id()
             let res = run(move c)
-            let snap = Context.new(empty_http_request(), route_id, rpat)
-            if !rid.is_empty() {
-                snap.set_request_id(rid)
-            }
+            let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
             (move snap, move res)
         },
         .Some(.Service { id }) => {
@@ -500,6 +494,7 @@ priv fn finalize_response_and_unwind(
     debug: bool,
 ) -> (Context, Response) needs { std.Log } {
     let rid = c.request_id_cloned()
+    let rid_hdr = c.request_id_header_cloned()
     let rpat = c.route_pattern().to_owned()
     let route_id = c.route_id()
 
@@ -508,10 +503,7 @@ priv fn finalize_response_and_unwind(
         .Err(err) => {
             let code = err.code.clone()
             let err_resp = error_handler(move err, move c, debug)
-            let snap = Context.new(empty_http_request(), route_id, rpat)
-            if !rid.is_empty() {
-                snap.set_request_id(rid)
-            }
+            let snap = context_snapshot(route_id, rpat.clone(), rid.clone(), rid_hdr.clone(), false)
             (move snap, move err_resp, move code)
         },
     }
@@ -554,10 +546,7 @@ priv fn finalize_response_and_unwind(
                 )
             },
             .Hook(hk) => {
-                let snap = Context.new(empty_http_request(), route_id, rpat)
-                if !rid.is_empty() {
-                    snap.set_request_id(rid)
-                }
+                let snap = context_snapshot(route_id, rpat.clone(), rid.clone(), rid_hdr.clone(), false)
                 let after = hk.after
                 match after(move snap, move resp) {
                     .Ok(updated) => {
@@ -565,10 +554,7 @@ priv fn finalize_response_and_unwind(
                     },
                     .Err(after_err) => {
                         error_code = after_err.code.clone()
-                        let esnap = Context.new(empty_http_request(), route_id, rpat)
-                        if !rid.is_empty() {
-                            esnap.set_request_id(rid)
-                        }
+                        let esnap = context_snapshot(route_id, rpat.clone(), rid.clone(), rid_hdr.clone(), false)
                         resp = error_handler(move after_err, move esnap, debug)
                     },
                 }
@@ -686,15 +672,13 @@ priv fn execute_pipeline_tasks(
                     match slot {
                         .Some(.Service { id }) if custom_len == 0u64 => {
                             let rid = base_ctx.request_id_cloned()
+                            let rid_hdr = base_ctx.request_id_header_cloned()
                             let rpat = base_ctx.route_pattern().to_owned()
                             let route_id = base_ctx.route_id()
                             match run_timed_service(base_ctx, id, tcfg.timeout_ms) {
                                 .Ok(pair) => pair,
                                 .Err(_) => {
-                                    let snap = Context.new(empty_http_request(), route_id, rpat)
-                                    if !rid.is_empty() {
-                                        snap.set_request_id(rid)
-                                    }
+                                    let snap = context_snapshot(route_id, move rpat, move rid, move rid_hdr, false)
                                     (move snap, Result<Response, HttpError>.Err(HttpError.gateway_timeout(tcfg.message)))
                                 },
                             }

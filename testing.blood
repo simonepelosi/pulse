@@ -219,7 +219,9 @@ pub fn TestApp.send_full(t: TestApp, req: TestRequest) -> TestResponse
     }
     let rx = std.bytes.Bytes.from_vec(move raw_wire)
     let scan: u64 = 0u64
-    let parsed = http.next_request(rx.view_of(), mut scan, 1_048_576u64)
+    let max_body = t.app.serve_options().config.max_body
+    let wire_cap = if rx.len() > max_body { rx.len() } else { max_body }
+    let parsed = http.next_request(rx.view_of(), mut scan, wire_cap)
     let wire = match parsed {
         .Whole { req: w } => w,
         _ => fail http.ClientError.Request {

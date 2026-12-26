@@ -135,9 +135,28 @@ priv fn custom_err_handler(move err: HttpError, move c: Context, _debug: bool) -
     c.text(err.status, "CUSTOM:${err.code}:${err.message}")
 }
 
+priv fn h_inspect_param_names(move c: Context) -> Result<Response, HttpError> {
+    let names = std.text.join(c.param_names(), ",")
+    .Ok(c.text(200u16, move names))
+}
+
 test "core: end-to-end Loopback round-trips for Context, Response builders, groups, 404 and 405" {
     let app = pulse.new()
-    let _ = app.group("/api/v1") { mut v1 =>
+    // By default trust_proxy is false: spoofed X-Forwarded-For must be ignored.
+    assert !app.trusts_proxy()
+    let _ = app.get("/untrusted-ip/:id", h_echo_inspect)?
+    let _ = app.get("/pnames/:a/:b", h_inspect_param_names)?
+    let untrusted = test_app(move app)
+    let r_untrusted = untrusted.send(
+        TestRequest.get("/untrusted-ip/1").header("X-Forwarded-For", "203.0.113.5"),
+    )?
+    assert r_untrusted.text()?.contains("ip=127.0.0.1|")
+    let r_pnames = untrusted.send(TestRequest.get("/pnames/x/y"))?
+    assert r_pnames.text()? == "a,b"
+
+    let app2 = pulse.new()
+    app2.set_trust_proxy(true)
+    let _ = app2.group("/api/v1") { mut v1 =>
         let _ = v1.get("/users/:id", h_echo_inspect)
         v1.name_last("users.inspect")
         let _ = v1.post("/users", h_create_user)
@@ -147,10 +166,10 @@ test "core: end-to-end Loopback round-trips for Context, Response builders, grou
         let _ = v1.get("/stream", h_stream)
     }?
 
-    assert app.reverse("users.inspect", [("id", "42")])? == "/api/v1/users/42"
-    let t = test_app(move app)
+    assert app2.reverse("users.inspect", [("id", "42")])? == "/api/v1/users/42"
+    let t = test_app(move app2)
 
-    // 1. Inspect params, query decoding, header, cookie, real_ip, meta store, Set-Cookie
+    // 1. Inspect params, query decoding, header, cookie, real_ip (with trust_proxy=true), meta store, Set-Cookie
     let r1 = t.send(
         TestRequest.get("/api/v1/users/john%20doe?filter=a+b%21&extra=1")
             .header("X-Custom", "val1")

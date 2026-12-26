@@ -247,6 +247,7 @@ pub struct DebugErrorEnvelope {
 /// (`Allow`, `Retry-After`, `WWW-Authenticate`). Never exposes `internal` unless `debug` is true.
 pub fn default_error_handler(move err: HttpError, move c: Context, debug: bool) -> Response {
     let rid = c.request_id_cloned()
+    let rid_header = c.request_id_header_cloned()
     let raw = if debug && !err.internal.is_empty() {
         let env = DebugErrorEnvelope {
             error: DebugErrorBody {
@@ -281,7 +282,7 @@ pub fn default_error_handler(move err: HttpError, move c: Context, debug: bool) 
         resp = resp.with_header("WWW-Authenticate", err.www_authenticate)
     }
     if !rid.is_empty() {
-        resp = resp.with_header("X-Request-ID", rid)
+        resp = resp.with_header(rid_header, rid)
     }
     resp
 }

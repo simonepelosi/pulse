@@ -9,7 +9,7 @@ pub struct FieldError {
 }
 
 /// Structured validation failure mapping to `422 Unprocessable Entity` via `IntoHttpError`.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ValidationError {
     pub message: str = "validation failed"
     pub fields: Vec<FieldError> = []

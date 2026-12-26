@@ -59,7 +59,7 @@ pub fn basic_auth_check(cfg: BasicAuthConfig, mut c: Context) fails { HttpError 
         fail HttpError.unauthorized("invalid authorization header").with_www_authenticate(challenge)
     }
     let scheme = std.text.from_utf8_lossy(raw[0..6])
-    if !eq_ascii_icase(scheme, "Basic ") {
+    if !scheme.eq_ignore_ascii_case("Basic ") {
         fail HttpError.unauthorized("unsupported authorization scheme").with_www_authenticate(challenge)
     }
     let b64 = std.text.from_utf8_lossy(raw[6..raw.len()]).trim()
@@ -159,7 +159,7 @@ priv fn extract_key(lookup: KeyLookup, c: Context) -> Option<str> {
                     return .None
                 }
                 let head = std.text.from_utf8_lossy(vb[0..pb.len()])
-                if !eq_ascii_icase(head, prefix) {
+                if !head.eq_ignore_ascii_case(prefix) {
                     return .None
                 }
                 let rest = std.text.from_utf8_lossy(vb[pb.len()..vb.len()]).trim()

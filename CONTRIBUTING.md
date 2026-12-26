@@ -22,7 +22,6 @@ Every contribution must honor all five pillars documented in [`docs/rfc-001.md`]
 
 ### Prerequisites
 - **Blood `v0.0.23`** (`blood --version` should report `blood 0.0.23`).
-- Optional (for Echo v5 comparison benchmarks): **Go `1.23+`** with `GOTOOLCHAIN=auto` (automatically fetches Go `1.27.5` and Echo `v5.5.0`).
 
 ### Verification Gate
 
@@ -40,19 +39,6 @@ blood lint
 
 # 4. Verify zero Unsafe / FFI in core
 ! grep -rn "std\.Unsafe\|allow_ffi" --include="*.blood" .
-```
-
-If you touch the benchmark suite or Go comparison code:
-
-```bash
-# Run Blood microbenchmarks (-O3)
-blood bench pulse.bench.bench_router_static pulse.bench.bench_pipe_pulse_bare_json
-
-# Run Go Echo v5 sanity tests
-(cd benchmarks/echo_compare && GOTOOLCHAIN=auto go test ./...)
-
-# Run full HTTP/1.1 load benchmark suite (single-core, sharded, multi-process)
-./benchmarks/run_benchmarks.sh
 ```
 
 ---

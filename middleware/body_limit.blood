@@ -3,8 +3,8 @@ namespace pulse
 /// Configuration for `BodyLimit` middleware rejecting oversized payloads with `413 Payload Too Large`.
 ///
 /// Checks both `Content-Length` from the parsed `http.RequestHead` and actual buffered `body_bytes().len()`.
-/// For transport-level rejection before buffering on live sockets, pair with `app.serve_config()` /
-/// `http.Config { max_body }`.
+/// `App.start`, `App.start_with`, `App.start_reuseport`, and `App.into_handler` automatically sync
+/// global `BodyLimit` into `http.Config.max_body` via `app.serve_options()`.
 @derive(Copy)
 pub struct BodyLimitConfig {
     pub max_bytes: u64 = 1_048_576u64
@@ -21,14 +21,16 @@ pub fn BodyLimitConfig.bytes(n: u64) -> BodyLimitConfig {
     BodyLimitConfig { max_bytes: n }
 }
 
-/// Constructs a `BodyLimitConfig` with `n` KiB limit.
+/// Constructs a `BodyLimitConfig` with `n` KiB limit (saturates to `u64.MAX` on overflow).
 pub fn BodyLimitConfig.kib(n: u64) -> BodyLimitConfig {
-    BodyLimitConfig { max_bytes: n * 1024u64 }
+    let lim = if n > std.u64.MAX / 1024u64 { std.u64.MAX } else { n * 1024u64 }
+    BodyLimitConfig { max_bytes: lim }
 }
 
-/// Constructs a `BodyLimitConfig` with `n` MiB limit.
+/// Constructs a `BodyLimitConfig` with `n` MiB limit (saturates to `u64.MAX` on overflow).
 pub fn BodyLimitConfig.mib(n: u64) -> BodyLimitConfig {
-    BodyLimitConfig { max_bytes: n * 1_048_576u64 }
+    let lim = if n > std.u64.MAX / 1_048_576u64 { std.u64.MAX } else { n * 1_048_576u64 }
+    BodyLimitConfig { max_bytes: lim }
 }
 
 /// Enforces `cfg.max_bytes` against both declared `Content-Length` and actual body length.
