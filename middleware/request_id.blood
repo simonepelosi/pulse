@@ -18,6 +18,30 @@ pub fn RequestIdConfig.default() -> RequestIdConfig {
     RequestIdConfig {}
 }
 
+priv struct CompiledRequestId {
+    cfg: RequestIdConfig
+    header_valid: bool
+    prefix_hex: str
+}
+
+priv fn compile_request_id(move cfg: RequestIdConfig, counter_idx: u32) -> CompiledRequestId {
+    let hb = http.HeaderBuf.new()
+    let valid = hb.push(cfg.header_name, "req-0")
+    let seed = std.perf.now_ns()
+    let buf: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 4u64
+        let nib = ((seed >> shift) & 0x0Fu64).to_u8()
+        buf[i] = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+    }
+    let pfx = std.text.from_utf8_lossy(buf[0..8])
+    CompiledRequestId {
+        cfg: RequestIdConfig { counter_idx, ..cfg },
+        header_valid: valid,
+        prefix_hex: move pfx,
+    }
+}
+
 /// Validates incoming request ID to reject empty, oversized (>128B), or control-byte values.
 priv fn is_safe_request_id(s: str) -> bool {
     let raw: [u8] = s
@@ -33,14 +57,34 @@ priv fn is_safe_request_id(s: str) -> bool {
     true
 }
 
-priv fn format_seq_request_id(seq: u64) -> str {
-    let ts = std.perf.now_ns()
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    out.push_str("req-")
-    out.push_hex(ts, 12u64, std.enc.Case.Lower)
-    out.push_byte('-')
-    out.push_hex(seq, 4u64, std.enc.Case.Lower)
-    out.into_str_lossy()
+priv fn hex_lower_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+/// Formats a compact 19-byte request ID (`"req-<8hex>-<6hex>"`, fits 23-byte SSO with 0 heap allocs
+/// and 0 per-request clock syscalls).
+priv fn format_seq_request_id(prefix_hex: str, seq: u64) -> str {
+    let buf: [u8; 20] = [0u8; 20]
+    buf[0] = 'r'
+    buf[1] = 'e'
+    buf[2] = 'q'
+    buf[3] = '-'
+    let pbytes: [u8] = prefix_hex
+    if pbytes.len() == 8u64 {
+        for i in 0u64..8u64 {
+            buf[4u64 + i] = pbytes[i]
+        }
+    } else {
+        for i in 0u64..8u64 {
+            buf[4u64 + i] = '0'
+        }
+    }
+    buf[12] = '-'
+    for i in 0u64..6u64 {
+        let shift = (5u64 - i) * 4u64
+        buf[13u64 + i] = hex_lower_digit(((seq >> shift) & 0x0Fu64).to_u8())
+    }
+    std.text.from_utf8_lossy(buf[0..19])
 }
 
 /// Resolves or generates the request ID using `counters[cfg.counter_idx]` and stores it in `mut c`.
@@ -49,6 +93,19 @@ pub fn request_id_before(
     counters: [std.sync.Atomic<u64>],
     mut c: Context,
 ) -> str {
+    request_id_before_compiled(
+        CompiledRequestId { cfg: cfg.clone(), header_valid: false, prefix_hex: "00000000" },
+        counters,
+        mut c,
+    )
+}
+
+priv fn request_id_before_compiled(
+    comp: CompiledRequestId,
+    counters: [std.sync.Atomic<u64>],
+    mut c: Context,
+) -> str {
+    let cfg = comp.cfg
     if c.header(cfg.header_name) is .Some(incoming) {
         if is_safe_request_id(incoming) {
             context_set_request_id_with_header(mut c, incoming, cfg.header_name)
@@ -64,7 +121,7 @@ pub fn request_id_before(
             } else {
                 1u64
             }
-            format_seq_request_id(seq)
+            format_seq_request_id(comp.prefix_hex, seq)
         },
     }
     context_set_request_id_with_header(mut c, id, cfg.header_name)
@@ -78,4 +135,14 @@ pub fn request_id_after(cfg: RequestIdConfig, id: str, move res: Response) -> Re
     } else {
         res.with_header(cfg.header_name, id)
     }
+}
+
+priv fn request_id_after_compiled(comp: CompiledRequestId, id: str, move res: Response) -> Response {
+    if id.is_empty() {
+        return res
+    }
+    if comp.header_valid && is_safe_request_id(id) && res.raw.headers.is_empty() {
+        return response_with_prevalidated_headers(move res, "${comp.cfg.header_name}: $id\r\n")
+    }
+    res.with_header(comp.cfg.header_name, id)
 }

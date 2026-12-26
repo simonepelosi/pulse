@@ -409,3 +409,147 @@ test "core: handle_request preserves HTTP/1.1 keep_alive flag across bare, middl
         assert hreq2.rx.len() == orig_len2
     }
 }
+
+priv fn h_ip_only(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, c.real_ip()))
+}
+
+test "core: TrustedProxyConfig right-to-left XFF defeats client IP spoofing" {
+    // Default trust_proxy=true skips private/loopback proxy hops from the right
+    let app1 = pulse.new()
+    app1.set_trust_proxy(true)
+    let _ = app1.get("/ip", h_ip_only)?
+    let t1 = test_app(move app1)
+    let r_spoof = t1.send(
+        TestRequest.get("/ip").header("X-Forwarded-For", "1.1.1.1, 203.0.113.42, 172.16.5.4, 10.0.0.1"),
+    )?
+    assert r_spoof.text()? == "203.0.113.42"
+
+    // Fixed hop count: trusted_hops=1 selects the rightmost entry added by the edge proxy
+    let app2 = pulse.new()
+    app2.set_trusted_proxies(TrustedProxyConfig.with_hops(1u64))
+    assert app2.trusted_proxies().trusted_hops == 1u64
+    let _ = app2.get("/ip", h_ip_only)?
+    let t2 = test_app(move app2)
+    let r_hop1 = t2.send(TestRequest.get("/ip").header("X-Forwarded-For", "9.9.9.9, 198.51.100.88"))?
+    assert r_hop1.text()? == "198.51.100.88"
+
+    // Explicit trusted proxy IP list
+    let app3 = pulse.new()
+    app3.set_trusted_proxies(TrustedProxyConfig.with_trusted_ips(["198.51.100.1"]))
+    let _ = app3.get("/ip", h_ip_only)?
+    let t3 = test_app(move app3)
+    let r_tip = t3.send(TestRequest.get("/ip").header("X-Forwarded-For", "8.8.8.8, 203.0.113.7, 198.51.100.1"))?
+    assert r_tip.text()? == "203.0.113.7"
+
+    // Context.set_remote_ip updates fallback IP when no proxy headers are trusted
+    let raw = "GET /ip HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let wire = match http.next_request(rx.view_of(), mut scan, 4096u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let ctx = Context.new(http.Request.from_wire(wire, move rx))
+    ctx.set_remote_ip("192.0.2.55")
+    assert ctx.real_ip() == "192.0.2.55"
+}
+
+test "core: IPv6 parse_socket_addr, listen_addr, and RFC 9457 ProblemDetails error handler" {
+    let v6_lo = parse_socket_addr("[::1]:8080")?
+    assert v6_lo.is_v6() && v6_lo.port() == 8080u16
+    let v6_any = parse_socket_addr("[::]:443")?
+    assert v6_any.is_v6() && v6_any.port() == 443u16
+    let v4_ok = parse_socket_addr("127.0.0.1:9000")?
+    assert v4_ok.is_v4() && v4_ok.port() == 9000u16
+    assert (try parse_socket_addr("")) is .Err(.InvalidAddr { .. })
+    assert (try parse_socket_addr("[not-ipv6]:80")) is .Err(.InvalidAddr { .. })
+
+    provide { std.sys.Net.Live } {
+        let fd = listen_addr("127.0.0.1:0")?
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let app = pulse.new()
+    app.set_error_handler(problem_details_error_handler)
+    let _ = app.use_request_id()
+    let _ = app.get("/ok", h_no_content)?
+    let t = test_app(move app)
+
+    let r404 = t.send(TestRequest.get("/missing").header("X-Request-ID", "prob-1"))?
+    assert r404.status() == 404u16
+    assert r404.header("Content-Type") == .Some("application/problem+json")
+    let pd: ProblemDetails = r404.json<ProblemDetails>()?
+    assert pd.status == 404u16
+    assert pd.code == "NOT_FOUND"
+    assert pd.instance == "/missing"
+    assert pd.request_id == "prob-1"
+    assert pd.internal.is_empty()
+}
+
+test "core: PulseHandler PreparedReply fast path serves OpenAPI spec/docs and rejects 413 in check_head" {
+    let app = pulse.new()
+    let _ = app.use_body_limit(BodyLimitConfig.bytes(16u64))
+    let _ = app.get("/ping", h_no_content)?
+    app.mount_openapi(OpenApiConfig { title: "Fast API", version: "1.0.0", ui: DocsUi.Swagger })?
+    let h = app.into_handler()
+
+    let date: [u8; 37] = match try std.time.parse_rfc3339("1970-01-01T00:00:00Z") {
+        .Ok(ts) => http.date_header(ts),
+        .Err(_) => [0; 37],
+    }
+
+    // 1. check_head rejects Content-Length > max_body with 413 JSON
+    let big_raw = "POST /ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n"
+    let rx_big = std.bytes.Bytes.with_capacity(big_raw.len())
+    rx_big.push_str(big_raw)
+    let parsed_head = http.parse_head(rx_big.view_of(), rx_big.len(), http.ConnLimits {})?
+    let tx_413 = std.bytes.Bytes.new()
+    assert !http.Handler.check_head(mut h, parsed_head, rx_big.view_of(), date, mut tx_413)
+    assert std.text.from_utf8_lossy(tx_413.view_of()).contains("413")
+
+    // 2. Normal request + OpenAPI spec + docs via PulseHandler.handle
+    let app2 = pulse.new()
+    let _ = app2.get("/ping", h_no_content)?
+    app2.mount_openapi(OpenApiConfig { title: "Fast API", version: "1.0.0", ui: DocsUi.Swagger })?
+    let h2 = app2.into_handler()
+
+    let req_spec = "GET /openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let rx1 = std.bytes.Bytes.with_capacity(req_spec.len())
+    rx1.push_str(req_spec)
+    let s1: u64 = 0u64
+    let w1 = match http.next_request(rx1.view_of(), mut s1, 4096u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let tx1 = std.bytes.Bytes.new()
+    http.Handler.handle(mut h2, w1, rx1.view_of(), date, false, mut tx1)
+    let out1 = std.text.from_utf8_lossy(tx1.view_of())
+    assert out1.contains("200 OK") && out1.contains("\"openapi\":\"3.1.0\"")
+
+    let req_docs = "GET /docs HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let rx2 = std.bytes.Bytes.with_capacity(req_docs.len())
+    rx2.push_str(req_docs)
+    let s2: u64 = 0u64
+    let w2 = match http.next_request(rx2.view_of(), mut s2, 4096u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let tx2 = std.bytes.Bytes.new()
+    http.Handler.handle(mut h2, w2, rx2.view_of(), date, false, mut tx2)
+    let out2 = std.text.from_utf8_lossy(tx2.view_of())
+    assert out2.contains("200 OK") && out2.contains("SwaggerUIBundle")
+
+    let req_ping = "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let rx3 = std.bytes.Bytes.with_capacity(req_ping.len())
+    rx3.push_str(req_ping)
+    let s3: u64 = 0u64
+    let w3 = match http.next_request(rx3.view_of(), mut s3, 4096u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let tx3 = std.bytes.Bytes.new()
+    http.Handler.handle(mut h2, w3, rx3.view_of(), date, false, mut tx3)
+    assert std.text.from_utf8_lossy(tx3.view_of()).contains("204 No Content")
+}

@@ -144,6 +144,64 @@ pub fn Response.sse(events: Vec<SseMessage>) -> Response {
         .with_header("X-Accel-Buffering", "no")
 }
 
+/// Fast-path internal helper appending already-validated CRLF header lines (e.g. `"X-A: 1\r\n"`).
+/// When `r.raw.headers` is empty, assigns in one step without scanning/stripping prior lines.
+priv fn response_with_prevalidated_headers(move r: Response, lines: str) -> Response {
+    if lines.is_empty() {
+        return r
+    }
+    let raw = r.raw
+    if raw.headers.is_empty() {
+        raw.headers = lines.clone()
+    } else {
+        raw.headers.push(lines)
+    }
+    Response { raw: move raw }
+}
+
+/// Trusted reverse-proxy policy controlling right-to-left client IP extraction from `X-Forwarded-For`.
+///
+/// Disabled by default (`trust_proxy = false`) so untrusted clients cannot spoof `c.real_ip()` or
+/// bypass per-IP rate limiting.
+pub struct TrustedProxyConfig {
+    pub trust_proxy: bool = false
+    /// When `> 0`, selects the `trusted_hops`-th IP from the right of `X-Forwarded-For`
+    /// (`1` = rightmost entry appended by 1 edge proxy; `2` = 2nd from right behind 2 proxies).
+    pub trusted_hops: u64 = 0u64
+    /// When `trusted_hops == 0` and `trust_proxy` is enabled, walks `X-Forwarded-For` right-to-left
+    /// skipping private/loopback RFC 1918/4193 proxy hops and `trusted_ips`.
+    pub trust_private_net: bool = true
+    /// Explicit proxy IP addresses skipped when walking `X-Forwarded-For` right-to-left.
+    pub trusted_ips: Vec<str> = []
+}
+
+/// Default `TrustedProxyConfig` (proxy forwarding headers ignored).
+pub fn TrustedProxyConfig.default() -> TrustedProxyConfig {
+    TrustedProxyConfig {}
+}
+
+/// Enables right-to-left `X-Forwarded-For` extraction skipping exactly `hops` edge proxies.
+pub fn TrustedProxyConfig.with_hops(hops: u64) -> TrustedProxyConfig {
+    let enabled = hops > 0u64
+    TrustedProxyConfig {
+        trust_proxy: enabled,
+        trusted_hops: hops,
+        trust_private_net: false,
+        trusted_ips: [],
+    }
+}
+
+/// Enables right-to-left `X-Forwarded-For` extraction skipping explicit proxy IPs (and optionally private nets).
+pub fn TrustedProxyConfig.with_trusted_ips(move ips: Vec<str>, trust_private_net: bool = false) -> TrustedProxyConfig {
+    let enabled = !ips.is_empty() || trust_private_net
+    TrustedProxyConfig {
+        trust_proxy: enabled,
+        trusted_hops: 0u64,
+        trust_private_net,
+        trusted_ips: move ips,
+    }
+}
+
 /// Per-request HTTP context wrapping `pkg/http`'s `http.Request` alongside extracted
 /// route parameters and lightweight HTTP metadata (`request_id`, auth subject, etc.).
 pub struct Context {
@@ -158,7 +216,7 @@ pub struct Context {
     priv request_id: str
     priv request_id_header: str
     priv remote_ip: str
-    priv trust_proxy: bool
+    priv proxy_cfg: TrustedProxyConfig
     priv meta: Vec<(str, str)>
 }
 
@@ -185,7 +243,7 @@ pub fn Context.new(
         request_id: "",
         request_id_header: "X-Request-ID",
         remote_ip: remote_ip.clone(),
-        trust_proxy,
+        proxy_cfg: TrustedProxyConfig { trust_proxy, ..TrustedProxyConfig.default() },
         meta: [],
     }
 }
@@ -200,7 +258,8 @@ priv fn context_new_inline(
     move param_names: Vec<str>,
     move params: MatchedParams,
     path_override: str,
-    trust_proxy: bool,
+    move proxy_cfg: TrustedProxyConfig,
+    remote_ip: str = "127.0.0.1",
 ) -> Context {
     Context {
         req: move req,
@@ -213,8 +272,8 @@ priv fn context_new_inline(
         path_override: path_override.clone(),
         request_id: "",
         request_id_header: "X-Request-ID",
-        remote_ip: "127.0.0.1",
-        trust_proxy,
+        remote_ip: remote_ip.clone(),
+        proxy_cfg: move proxy_cfg,
         meta: [],
     }
 }
@@ -225,6 +284,7 @@ priv fn context_snapshot(
     move request_id: str,
     move request_id_header: str,
     trust_proxy: bool,
+    path: str = "",
 ) -> Context {
     Context {
         req: empty_http_request(),
@@ -234,11 +294,11 @@ priv fn context_snapshot(
         inline_p1: "",
         param_names: [],
         params: MatchedParams.empty(),
-        path_override: "",
+        path_override: path.clone(),
         request_id: move request_id,
         request_id_header: move request_id_header,
         remote_ip: "127.0.0.1",
-        trust_proxy,
+        proxy_cfg: TrustedProxyConfig { trust_proxy, ..TrustedProxyConfig.default() },
         meta: [],
     }
 }
@@ -439,14 +499,19 @@ pub fn Context.cookie(c: Context, name: str) -> Option<str> {
     http.Cookie.get(raw_cookie, name)
 }
 
-/// Extracts client IP: returns `remote_ip` by default, or honors `X-Forwarded-For` (first hop) /
-/// `X-Real-IP` only when `app.set_trust_proxy(true)` is enabled.
+/// Sets the peer remote IP address on `c` (used by server adapters and unit tests).
+pub fn Context.set_remote_ip(mut c: Context, ip: str) {
+    c.remote_ip = ip.clone()
+}
+
+/// Extracts client IP: returns `remote_ip` by default, or extracts right-to-left from
+/// `X-Forwarded-For` / `X-Real-IP` according to `TrustedProxyConfig` when proxy trust is enabled.
 pub fn Context.real_ip(c: Context) -> str {
-    if c.trust_proxy {
+    if c.proxy_cfg.trust_proxy {
         if c.req.header("X-Forwarded-For") is .Some(xff) {
-            let first = first_comma_segment(xff)
-            if !first.is_empty() {
-                return first
+            let extracted = extract_xff_right_to_left(xff, c.proxy_cfg)
+            if !extracted.is_empty() {
+                return extracted
             }
         }
         if c.req.header("X-Real-IP") is .Some(xri) {
@@ -474,9 +539,11 @@ pub fn Context.body_text(c: Context) -> str fails { HttpError } {
 }
 
 /// Stores lightweight per-request HTTP metadata (`request_id`, authenticated subject, etc.).
+/// `request_id` uses the dedicated inline `Context.request_id` slot with zero `Vec` heap allocation.
 pub fn Context.set(mut c: Context, key: str, value: str) {
     if key == "request_id" {
         c.request_id = value.clone()
+        return
     }
     for i in 0u64..c.meta.len() {
         if c.meta[i].0 == key {
@@ -671,11 +738,67 @@ pub fn ws_upgrade_outcome(
 
 // --- Internal Total Parsing Helpers ---
 
-priv fn first_comma_segment(raw: str) -> str {
-    let bytes: [u8] = raw
-    let n = bytes.len()
-    let end = std.bytes.find_byte(bytes, 0u64, n, ',')
-    std.text.from_utf8_lossy(bytes[0..end]).trim()
+priv fn is_private_or_loopback_ip(ip: str) -> bool {
+    if ip == "::1" || ip == "localhost" {
+        return true
+    }
+    if ip.starts_with("127.") || ip.starts_with("10.") || ip.starts_with("192.168.") || ip.starts_with("169.254.") {
+        return true
+    }
+    if ip.starts_with("fc") || ip.starts_with("fd") || ip.starts_with("fe80:") {
+        return true
+    }
+    if ip.starts_with("172.") {
+        let raw: [u8] = ip
+        let dot2 = std.bytes.find_byte(raw, 4u64, raw.len(), '.')
+        if dot2 > 4u64 && dot2 < raw.len() {
+            let second = std.text.from_utf8_lossy(raw[4..dot2])
+            let parsed: Option<u64> = try std.num.parse_u64(second)
+            if parsed is .Some(v) {
+                return v >= 16u64 && v <= 31u64
+            }
+        }
+    }
+    false
+}
+
+priv fn is_trusted_proxy_ip(ip: str, cfg: TrustedProxyConfig) -> bool {
+    if cfg.trust_private_net && is_private_or_loopback_ip(ip) {
+        return true
+    }
+    for tip in cfg.trusted_ips {
+        if tip == ip {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_xff_right_to_left(raw: str, cfg: TrustedProxyConfig) -> str {
+    let parts = raw.split(",")
+    let clean: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            clean.push(move t)
+        }
+    }
+    let n = clean.len()
+    if n == 0u64 {
+        return ""
+    }
+    if cfg.trusted_hops > 0u64 {
+        let idx = if cfg.trusted_hops >= n { 0u64 } else { n - cfg.trusted_hops }
+        return clean[idx].clone()
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if !is_trusted_proxy_ip(clean[i], cfg) {
+            return clean[i].clone()
+        }
+    }
+    clean[0].clone()
 }
 
 

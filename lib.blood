@@ -193,14 +193,14 @@ pub struct App {
     priv route_docs: Vec<Option<RouteDoc>>
     priv openapi_cache: Option<OpenApiCache>
     priv pre_middlewares: Vec<PreMiddleware>
-    priv middlewares: Vec<Middleware>
+    priv middlewares: Vec<CompiledMiddleware>
     priv req_id_counters: Vec<std.sync.Atomic<u64>>
     priv rate_tables: Vec<RateLimitTable>
     priv global_mw_ids: Vec<u32>
     priv compiled_chains: Vec<Vec<u32>>
     priv error_handler: fn(move HttpError, move Context, bool) -> Response
     priv debug: bool
-    priv trust_proxy: bool
+    priv proxy_cfg: TrustedProxyConfig
 }
 
 /// Creates a new `pulse.App`.
@@ -224,7 +224,7 @@ pub fn App.new() -> App {
         compiled_chains: [],
         error_handler: default_error_handler,
         debug: false,
-        trust_proxy: false,
+        proxy_cfg: TrustedProxyConfig.default(),
     }
 }
 
@@ -241,12 +241,22 @@ pub fn App.is_debug(app: App) -> bool {
 /// Enables or disables trusting `X-Forwarded-For` / `X-Real-IP` headers in `Context.real_ip()`.
 /// Disabled by default to prevent IP spoofing and rate-limit bypass when exposed directly to clients.
 pub fn App.set_trust_proxy(mut app: App, enabled: bool) {
-    app.trust_proxy = enabled
+    app.proxy_cfg = TrustedProxyConfig { trust_proxy: enabled, ..TrustedProxyConfig.default() }
+}
+
+/// Configures right-to-left trusted reverse-proxy extraction policy (`hops` or explicit `trusted_ips`).
+pub fn App.set_trusted_proxies(mut app: App, move cfg: TrustedProxyConfig) {
+    app.proxy_cfg = move cfg
+}
+
+/// Returns the active `TrustedProxyConfig` on `app`.
+pub fn App.trusted_proxies(app: App) -> TrustedProxyConfig {
+    app.proxy_cfg.clone()
 }
 
 /// Returns whether proxy forwarding headers (`X-Forwarded-For`, `X-Real-IP`) are trusted.
 pub fn App.trusts_proxy(app: App) -> bool {
-    app.trust_proxy
+    app.proxy_cfg.trust_proxy
 }
 
 /// Replaces the global HTTP error handler.
@@ -295,15 +305,23 @@ pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
         .RequestId(rcfg) => {
             let cidx = app.req_id_counters.len().to_u32()
             app.req_id_counters.push(std.sync.Atomic.new<u64>(1u64))
-            Middleware.RequestId(RequestIdConfig { counter_idx: cidx, ..rcfg })
+            CompiledMiddleware.RequestId(compile_request_id(move rcfg, cidx))
         },
+        .Logger(lcfg) => CompiledMiddleware.Logger(move lcfg),
+        .Cors(ccfg) => CompiledMiddleware.Cors(compile_cors(move ccfg)),
+        .BodyLimit(bcfg) => CompiledMiddleware.BodyLimit(bcfg),
         .RateLimit(lcfg) => {
             let tidx = app.rate_tables.len().to_u32()
             let table = RateLimitTable.new(lcfg)
             app.rate_tables.push(move table)
-            Middleware.RateLimit(RateLimitConfig { table_idx: tidx, ..lcfg })
+            CompiledMiddleware.RateLimit(compile_rate_limit(move lcfg, tidx))
         },
-        other => move other,
+        .Timeout(tcfg) => CompiledMiddleware.Timeout(move tcfg),
+        .Secure(scfg) => CompiledMiddleware.Secure(compile_secure(move scfg)),
+        .BasicAuth(bacfg) => CompiledMiddleware.BasicAuth(move bacfg),
+        .KeyAuth(kacfg) => CompiledMiddleware.KeyAuth(move kacfg),
+        .Custom(cm) => CompiledMiddleware.Custom(cm),
+        .Hook(hk) => CompiledMiddleware.Hook(hk),
     }
     let id = app.middlewares.len().to_u32()
     app.middlewares.push(move prepared)
@@ -766,7 +784,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
     let path_override: str = ""
 
     if !app.pre_middlewares.is_empty() {
-        let pre_ctx = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), "", "127.0.0.1", app.trust_proxy)
+        let pre_ctx = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), "", app.proxy_cfg.clone())
         for pm in app.pre_middlewares {
             let (next_ctx, pre_out) = pm.apply(move pre_ctx)
             pre_ctx = move next_ctx
@@ -775,7 +793,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                 .Rewrite { path } => {
                     path_override = path.clone()
                     let raw_inner = pre_ctx.into_raw_request()
-                    pre_ctx = Context.new(move raw_inner, NO_ROUTE, "", [], MatchedParams.empty(), path, "127.0.0.1", app.trust_proxy)
+                    pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path, app.proxy_cfg.clone())
                 },
                 .Respond { response } => {
                     return PreparedDispatch.ShortCircuit { response: response.into_raw() }
@@ -809,7 +827,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             [],
                             MatchedParams { spans, count: param_count },
                             path_override,
-                            app.trust_proxy,
+                            app.proxy_cfg.clone(),
                         )
                     } else if pn_len == 1u64 {
                         context_new_inline(
@@ -821,7 +839,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             [],
                             MatchedParams { spans, count: param_count },
                             path_override,
-                            app.trust_proxy,
+                            app.proxy_cfg.clone(),
                         )
                     } else if pn_len == 2u64 {
                         context_new_inline(
@@ -833,7 +851,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             [],
                             MatchedParams { spans, count: param_count },
                             path_override,
-                            app.trust_proxy,
+                            app.proxy_cfg.clone(),
                         )
                     } else {
                         context_new_inline(
@@ -845,7 +863,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             info.param_names.clone(),
                             MatchedParams { spans, count: param_count },
                             path_override,
-                            app.trust_proxy,
+                            app.proxy_cfg.clone(),
                         )
                     }
                 },
@@ -858,7 +876,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                     [],
                     MatchedParams { spans, count: param_count },
                     path_override,
-                    app.trust_proxy,
+                    app.proxy_cfg.clone(),
                 ),
             }
             let slot: Option<HandlerSlot> = if ridx < app.handlers.len() {
@@ -875,17 +893,32 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
             }
         },
         .MethodNotAllowed { allow_mask } => {
-            let c = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), path_override, "127.0.0.1", app.trust_proxy)
+            // For CORS OPTIONS preflight against a path matched under other methods, resolve
+            // the target route's chain so group-scoped CORS middleware can handle preflight.
+            let chain_rid = if (owned_req.method() is http.Method.Options)
+                && (owned_req.header("Origin") is .Some(_))
+                && (owned_req.header("Access-Control-Request-Method") is .Some(_))
+            {
+                if !path_override.is_empty() {
+                    let pbytes: [u8] = path_override
+                    app.router.lookup_any_route_id(pbytes)
+                } else {
+                    app.router.lookup_any_route_id(owned_req.path())
+                }
+            } else {
+                NO_ROUTE
+            }
+            let c = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override, app.proxy_cfg.clone())
             PreparedDispatch.Matched {
                 ctx: move c,
-                chain_route_id: NO_ROUTE,
+                chain_route_id: chain_rid,
                 slot_opt: .None,
                 allow_mask,
                 is_405: true,
             }
         },
         .NotFound => {
-            let c = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), path_override, "127.0.0.1", app.trust_proxy)
+            let c = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override, app.proxy_cfg.clone())
             PreparedDispatch.Matched {
                 ctx: move c,
                 chain_route_id: NO_ROUTE,
@@ -927,7 +960,7 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
                             .Some(info) => info.pattern.clone(),
                             .None => "",
                         }
-                        let err_ctx = context_snapshot(rid, move rpat, move req_id, move req_id_hdr, app.trust_proxy)
+                        let err_ctx = context_snapshot(rid, move rpat, move req_id, move req_id_hdr, app.proxy_cfg.trust_proxy)
                         let err_fn = app.error_handler
                         err_fn(move err, move err_ctx, app.debug).into_raw()
                     },
@@ -962,7 +995,7 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             },
         }
     } else {
-        let (_final_ctx, resp) = execute_pipeline(
+        let resp = execute_pipeline(
             app.middlewares.view_of(),
             app.req_id_counters.view_of(),
             app.rate_tables.view_of(),
@@ -992,7 +1025,7 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
     }
     let chain_slice = app.chain_for(chain_route_id)
 
-    let (_final_ctx, resp) = execute_pipeline_tasks(
+    let resp = execute_pipeline_tasks(
         app.middlewares.view_of(),
         app.req_id_counters.view_of(),
         app.rate_tables.view_of(),
@@ -1048,7 +1081,30 @@ pub layer PulseHttpLogView(app: view App): http.App needs { Dispatch, std.Log } 
 
 // --- Server Lifecycle & Address Parsing ---
 
-/// Parses a listen address (`":8080"`, `"127.0.0.1:8080"`, `"0.0.0.0:3000"`, `"localhost:8080"`)
+/// Parses an IPv4 or IPv6 listen address (`":8080"`, `"127.0.0.1:8080"`, `"0.0.0.0:3000"`,
+/// `"localhost:8080"`, `"[::1]:8080"`, `"[::]:8080"`) into a `std.sys.SocketAddr`.
+pub fn parse_socket_addr(addr: str) -> std.sys.SocketAddr fails { AddrError } {
+    let raw: [u8] = addr
+    let n = raw.len()
+    if n == 0u64 {
+        fail AddrError.InvalidAddr { addr: addr.clone(), detail: "empty listen address" }
+    }
+    // IPv6 bracket notation: "[::1]:8080"
+    if raw[0] == '[' {
+        return try {
+            std.sys.SocketAddr.parse(addr)?
+        } catch {
+            std.Malformed { .. } => fail AddrError.InvalidAddr {
+                addr: addr.clone(),
+                detail: "invalid IPv6 host:port address",
+            },
+        }
+    }
+    let (ip, port) = parse_listen_addr(addr)?
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)
+}
+
+/// Parses an IPv4 listen address (`":8080"`, `"127.0.0.1:8080"`, `"0.0.0.0:3000"`, `"localhost:8080"`)
 /// into `(ipv4_host_order, port)`.
 pub fn parse_listen_addr(addr: str) -> (u32, u16) fails { AddrError } {
     let raw: [u8] = addr
@@ -1103,26 +1159,42 @@ priv fn parse_ipv4_literal(host: str, full_addr: str) -> u32 fails { AddrError }
     acc
 }
 
-/// Starts the HTTP server bound to `addr` (e.g. `"127.0.0.1:8080"` or `":8080"`) honoring
-/// registered `BodyLimit` (`app.serve_options()`) and clean graceful shutdown on `SIGINT`/`SIGTERM`.
+/// Opens a TCP listener bound to `addr` (IPv4 or IPv6, e.g. `"127.0.0.1:0"`, `":8080"`, `"[::1]:8080"`).
+/// Set `reuse_port = true` for `SO_REUSEPORT` multi-process horizontal scaling.
+pub fn listen_addr(addr: str, reuse_port: bool = false) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { AddrError, std.sys.IoError }
+{
+    let saddr = parse_socket_addr(addr)?
+    std.sys.Net.listen(saddr, std.sys.ListenOptions { reuse_port })?
+}
+
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6, e.g. `"127.0.0.1:8080"`, `":8080"`, `"[::1]:8080"`)
+/// honoring registered `BodyLimit` (`app.serve_options()`) and clean graceful shutdown on `SIGINT`/`SIGTERM`.
 pub fn App.start(move app: App, addr: str)
     needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { AddrError, std.sys.IoError, http.RouteConflict }
 {
-    let (ip, port) = parse_listen_addr(addr)?
-    let opts = app.serve_options(http.ServeOptions { addr: ip })
-    app.start_port_with(port, opts)?
+    let eff_opts = app.serve_options(http.ServeOptions {})
+    let listener = listen_addr(addr, false)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, eff_opts) { _ms => http.TickAction.Continue }?
 }
 
-/// Starts the HTTP server bound to `addr` using custom `http.ServeOptions` (tightened by any
-/// stricter global `BodyLimit`) and graceful OS-signal shutdown.
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6) using custom `http.ServeOptions`
+/// (tightened by any stricter global `BodyLimit`) and graceful OS-signal shutdown.
 pub fn App.start_with(move app: App, addr: str, options: http.ServeOptions)
     needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { AddrError, std.sys.IoError, http.RouteConflict }
 {
-    let (ip, port) = parse_listen_addr(addr)?
-    let merged = app.serve_options(http.ServeOptions { addr: ip, ..options })
-    app.start_port_with(port, merged)?
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, false)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, merged) { _ms => http.TickAction.Continue }?
 }
 
 /// Starts the HTTP server on `options.addr:port` with graceful `SIGINT`/`SIGTERM` shutdown.
@@ -1155,16 +1227,14 @@ pub fn App.start_on_signals(
     }
 }
 
-/// Starts the HTTP server bound to `addr` with `SO_REUSEPORT` enabled for multi-process horizontal
-/// scaling (e.g. launching N independent worker processes bound to the same port) and graceful
-/// `SIGINT`/`SIGTERM` shutdown.
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6) with `SO_REUSEPORT` enabled for multi-process
+/// horizontal scaling and graceful `SIGINT`/`SIGTERM` shutdown.
 pub fn App.start_reuseport(move app: App, addr: str, options: http.ServeOptions = http.ServeOptions {})
     needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { AddrError, std.sys.IoError, http.RouteConflict }
 {
-    let (ip, port) = parse_listen_addr(addr)?
-    let merged = app.serve_options(http.ServeOptions { addr: ip, ..options })
-    let listener = http.listen_reuseport_on(ip, port)?
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, true)?
     defer std.sys.Net.close_quiet(move listener)
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer std.sys.SignalWatcher.close(move watcher)?
@@ -1175,31 +1245,53 @@ pub fn App.start_reuseport(move app: App, addr: str, options: http.ServeOptions 
 /// `http.listen_shards` + `http.serve_sharded_until<pulse.PulseHandler>`.
 ///
 /// Each shard thread constructs and owns its own `PulseHandler` (shared-nothing architecture),
-/// giving lock-free multi-core scaling with zero cross-thread contention on routing or handlers.
+/// giving lock-free multi-core scaling with zero cross-thread contention on routing or handlers
+/// and zero-allocation `http.PreparedReply` fast paths for pre-serialized static OpenAPI assets.
 pub struct PulseHandler {
     pub app: App
     pub max_body: u64 = 1_048_576u64
+    priv spec_reply: Option<http.PreparedReply> = .None
+    priv docs_reply: Option<http.PreparedReply> = .None
 }
 
-/// Converts a `pulse.App` into a `PulseHandler` honoring its configured `BodyLimit` (`serve_options`).
+priv fn build_prepared_reply(content_type: str, body_str: str) -> http.PreparedReply {
+    let raw: [u8] = body_str
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    http.PreparedReply.new(200u16, content_type, move b)
+}
+
+/// Converts a `pulse.App` into a `PulseHandler` honoring its configured `BodyLimit` (`serve_options`)
+/// and pre-baking `http.PreparedReply` wire caches for any mounted OpenAPI assets.
 pub fn App.into_handler(move app: App) -> PulseHandler {
     let opts = app.serve_options()
-    PulseHandler { app: move app, max_body: opts.config.max_body }
+    let (spec_r, docs_r): (Option<http.PreparedReply>, Option<http.PreparedReply>) = match app.openapi_cache {
+        .Some(c) => {
+            let sr = build_prepared_reply("application/json; charset=utf-8", c.spec_json)
+            let dr: Option<http.PreparedReply> = if !c.docs_html.is_empty() {
+                .Some(build_prepared_reply("text/html; charset=utf-8", c.docs_html))
+            } else {
+                .None
+            }
+            (Option.Some(move sr), move dr)
+        },
+        .None => (.None, .None),
+    }
+    PulseHandler {
+        app: move app,
+        max_body: opts.config.max_body,
+        spec_reply: move spec_r,
+        docs_reply: move docs_r,
+    }
 }
 
 impl http.Handler for PulseHandler {
     fn check_head(mut h: PulseHandler, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         if !head.chunked && head.content_length > h.max_body {
-            let date_arr: [u8; 37] = [0; 37]
-            if date.len() == 37u64 {
-                for i in 0u64..37u64 {
-                    date_arr[i] = date[i]
-                }
-            }
             let err_resp = Response.text(413u16, "{\"error\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"request body exceeds limit\",\"request_id\":\"\"}}")
                 .with_content_type("application/json")
                 .into_raw()
-            http.write_response(mut tx, move err_resp, date_arr, true, http.BodyMode.Full)
+            http.write_response(mut tx, move err_resp, date, true, http.BodyMode.Full)
             return false
         }
         true
@@ -1207,19 +1299,41 @@ impl http.Handler for PulseHandler {
 
     fn handle(mut h: PulseHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+
+        // Zero-alloc / zero-copy fast path for pre-baked static OpenAPI assets when no pre-mw or route-mw applies.
+        if h.app.pre_middlewares.is_empty() && (req.head.method is http.Method.Get) {
+            let toff = req.head.target.off.to_u64()
+            let plen = req.head.path_len.to_u64()
+            if toff <= rx.len() && plen <= rx.len() - toff {
+                let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+                if h.app.router.lookup_into(req.head.method, rx[toff..(toff + plen)], mut spans) is .Found { route_id, .. } {
+                    let ridx = route_id.to_u64()
+                    if ridx < h.app.handlers.len() && h.app.chain_for(route_id).len() == 0u64 {
+                        if h.app.handlers[ridx] is .StaticAsset { kind } {
+                            if kind == ASSET_OPENAPI_SPEC {
+                                if std.mem.replace(mut h.spec_reply, .None) is .Some(sr) {
+                                    sr.write(mut tx, date, close, mode)
+                                    h.spec_reply = .Some(move sr)
+                                    return
+                                }
+                            } else if std.mem.replace(mut h.docs_reply, .None) is .Some(dr) {
+                                dr.write(mut tx, date, close, mode)
+                                h.docs_reply = .Some(move dr)
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let buf = std.bytes.Bytes.with_capacity(rx.len())
         buf.push_bytes(rx)
         let hreq = http.Request.from_wire(req, move buf)
         let hresp = provide { Dispatch.None, std.Log.Null } {
             h.app.handle_owned_request_with_log(move hreq)
         }
-        let date_arr: [u8; 37] = [0; 37]
-        if date.len() == 37u64 {
-            for i in 0u64..37u64 {
-                date_arr[i] = date[i]
-            }
-        }
-        http.write_response(mut tx, move hresp, date_arr, close, mode)
+        http.write_response(mut tx, move hresp, date, close, mode)
     }
 }
 
@@ -1239,8 +1353,8 @@ pub fn App.start_with_tick(
     }
 }
 
-/// Starts the HTTP server bound to `addr` forwarding structured `Logger` events to the caller's
-/// `std.Log` layer with graceful `SIGINT`/`SIGTERM` shutdown.
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6) forwarding structured `Logger` events
+/// to the caller's `std.Log` layer with graceful `SIGINT`/`SIGTERM` shutdown.
 pub fn App.start_with_log(
     move app: App,
     addr: str,
@@ -1249,9 +1363,8 @@ pub fn App.start_with_log(
     needs { Dispatch, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { AddrError, std.sys.IoError, http.RouteConflict }
 {
-    let (ip, port) = parse_listen_addr(addr)?
-    let merged = app.serve_options(http.ServeOptions { addr: ip, ..options })
-    let listener = http.listen_on(merged.addr, port)?
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, false)?
     defer std.sys.Net.close_quiet(move listener)
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer std.sys.SignalWatcher.close(move watcher)?

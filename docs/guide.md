@@ -254,9 +254,9 @@ Execution order: **`Pre` → Radix Router → `Global Use` → `Group Use` → `
 Every built-in middleware supports `Config.default()` and `skipper: Option<fn(Context) -> bool>`:
 
 1. **Pre-Routing Rewrite & Trailing Slash ([`middleware/rewrite.blood`](../middleware/rewrite.blood)):**
-   - `app.pre_remove_trailing_slash(TrailingSlashConfig { redirect_code: .Some(301u16), ..TrailingSlashConfig.default() })`
+   - `app.pre_remove_trailing_slash(TrailingSlashConfig { redirect_code: 301u16, ..TrailingSlashConfig.default() })`
    - `app.pre_add_trailing_slash()`
-   - `app.pre_rewrite(RewriteConfig { rules: [RewriteRule { pattern: "/old/*", target: "/api/v1/$1" }], ..RewriteConfig.default() })`
+   - `app.pre_rewrite(RewriteConfig { rules: [RewriteRule { from: "/old/*", to: "/api/v1/$1" }], ..RewriteConfig.default() })`
 2. **RequestID ([`middleware/request_id.blood`](../middleware/request_id.blood)):**
    - `app.use_request_id()` — validates and propagates incoming `X-Request-ID` (rejecting control chars / CRLF injection) or generates a lock-free atomic sequence ID, stores it in `Context`, and echoes it on the response.
 3. **Structured Logger ([`middleware/logger.blood`](../middleware/logger.blood)):**

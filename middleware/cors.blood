@@ -17,6 +17,39 @@ pub fn CorsConfig.default() -> CorsConfig {
     CorsConfig {}
 }
 
+priv struct CompiledCors {
+    cfg: CorsConfig
+    joined_methods: str
+    joined_headers: str
+    joined_expose: str
+    max_age_str: str
+    wildcard_simple: bool
+}
+
+/// Pre-computes joined CORS header values once at `App.register_mw` time to avoid per-request allocations.
+priv fn compile_cors(move cfg: CorsConfig) -> CompiledCors {
+    let jm = if !cfg.allow_methods.is_empty() { std.text.join(cfg.allow_methods, ", ") } else { "" }
+    let jh = if !cfg.allow_headers.is_empty() { std.text.join(cfg.allow_headers, ", ") } else { "" }
+    let je = if !cfg.expose_headers.is_empty() { std.text.join(cfg.expose_headers, ", ") } else { "" }
+    let ma: str = ""
+    if cfg.max_age > 0u64 {
+        std.text.push_u64(mut ma, cfg.max_age)
+    }
+    let wsimple = !cfg.allow_credentials
+        && (cfg.allow_origin_func is .None)
+        && cfg.expose_headers.is_empty()
+        && cfg.allow_origins.len() == 1u64
+        && cfg.allow_origins[0] == "*"
+    CompiledCors {
+        cfg: move cfg,
+        joined_methods: move jm,
+        joined_headers: move jh,
+        joined_expose: move je,
+        max_age_str: move ma,
+        wildcard_simple: wsimple,
+    }
+}
+
 /// Evaluates whether `origin` is permitted by `cfg` (exact, `*`, `scheme://*.domain`, or predicate).
 pub fn cors_origin_allowed(cfg: CorsConfig, origin: str) -> (bool, bool) {
     if origin.is_empty() {
@@ -117,6 +150,11 @@ priv fn cors_method_allowed(allow_methods: [str], req_method: str) -> bool {
 /// Handles automatic `OPTIONS` preflight when `Origin` + `Access-Control-Request-Method` are present.
 /// Returns `.Some(Response)` to short-circuit preflight, or `.None` to continue to the route handler.
 pub fn cors_preflight_check(cfg: CorsConfig, c: Context) -> Option<Response> {
+    cors_preflight_check_compiled(compile_cors(cfg.clone()), c)
+}
+
+priv fn cors_preflight_check_compiled(comp: CompiledCors, c: Context) -> Option<Response> {
+    let cfg = comp.cfg
     if !(c.method() is http.Method.Options) {
         return .None
     }
@@ -137,26 +175,55 @@ pub fn cors_preflight_check(cfg: CorsConfig, c: Context) -> Option<Response> {
     if cfg.allow_credentials {
         resp = resp.with_header("Access-Control-Allow-Credentials", "true")
     }
-    if !cfg.allow_methods.is_empty() {
-        resp = resp.with_header("Access-Control-Allow-Methods", std.text.join(cfg.allow_methods, ", "))
+    if !comp.joined_methods.is_empty() {
+        resp = resp.with_header("Access-Control-Allow-Methods", comp.joined_methods)
     }
-    if !cfg.allow_headers.is_empty() {
-        resp = resp.with_header("Access-Control-Allow-Headers", std.text.join(cfg.allow_headers, ", "))
+    if !comp.joined_headers.is_empty() {
+        resp = resp.with_header("Access-Control-Allow-Headers", comp.joined_headers)
     } else if c.header("Access-Control-Request-Headers") is .Some(req_hdrs) {
         if !req_hdrs.is_empty() {
             resp = resp.with_header("Access-Control-Allow-Headers", req_hdrs)
         }
     }
-    if cfg.max_age > 0u64 {
-        let s: str = ""
-        std.text.push_u64(mut s, cfg.max_age)
-        resp = resp.with_header("Access-Control-Max-Age", s)
+    if !comp.max_age_str.is_empty() {
+        resp = resp.with_header("Access-Control-Max-Age", comp.max_age_str)
     }
     .Some(move resp)
 }
 
 /// Applies CORS headers onto a non-preflight response.
 pub fn cors_apply_response(cfg: CorsConfig, origin_opt: Option<str>, move res: Response) -> Response {
+    cors_apply_response_compiled(compile_cors(cfg.clone()), origin_opt, move res)
+}
+
+priv fn cors_apply_response_compiled(comp: CompiledCors, origin_opt: Option<str>, move res: Response) -> Response {
+    let cfg = comp.cfg
+    if res.raw.headers.is_empty() {
+        match origin_opt {
+            .None => return response_with_prevalidated_headers(move res, "Vary: Origin\r\n"),
+            .Some(origin) => {
+                if comp.wildcard_simple && !origin.is_empty() {
+                    return response_with_prevalidated_headers(move res, "Vary: Origin\r\nAccess-Control-Allow-Origin: *\r\n")
+                }
+                let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
+                if !allowed {
+                    return response_with_prevalidated_headers(move res, "Vary: Origin\r\n")
+                }
+                let .Some(allow_orig) = cors_resolve_allow_origin(cfg, origin, is_wild) else {
+                    return response_with_prevalidated_headers(move res, "Vary: Origin\r\n")
+                }
+                res = response_with_prevalidated_headers(move res, "Vary: Origin\r\n")
+                    .with_added_header("Access-Control-Allow-Origin", allow_orig)
+                if cfg.allow_credentials {
+                    res = response_with_prevalidated_headers(move res, "Access-Control-Allow-Credentials: true\r\n")
+                }
+                if !comp.joined_expose.is_empty() {
+                    res = res.with_added_header("Access-Control-Expose-Headers", comp.joined_expose)
+                }
+                return res
+            },
+        }
+    }
     res = append_vary(move res, "Origin")
     let .Some(origin) = origin_opt else { return res }
     let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
@@ -170,8 +237,8 @@ pub fn cors_apply_response(cfg: CorsConfig, origin_opt: Option<str>, move res: R
     if cfg.allow_credentials {
         res = res.with_header("Access-Control-Allow-Credentials", "true")
     }
-    if !cfg.expose_headers.is_empty() {
-        res = res.with_header("Access-Control-Expose-Headers", std.text.join(cfg.expose_headers, ", "))
+    if !comp.joined_expose.is_empty() {
+        res = res.with_header("Access-Control-Expose-Headers", comp.joined_expose)
     }
     res
 }

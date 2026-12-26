@@ -17,6 +17,53 @@ pub fn SecureConfig.default() -> SecureConfig {
     SecureConfig {}
 }
 
+priv struct CompiledSecure {
+    cfg: SecureConfig
+    hsts_header: str
+    prebaked_headers: str
+}
+
+priv fn format_hsts_header(cfg: SecureConfig) -> str {
+    if cfg.hsts_max_age == 0u64 {
+        return ""
+    }
+    let hsts = "max-age=${cfg.hsts_max_age}"
+    if cfg.hsts_include_subdomains {
+        hsts.push("; includeSubDomains")
+    }
+    if cfg.hsts_preload {
+        hsts.push("; preload")
+    }
+    hsts
+}
+
+/// Pre-validates and compiles all static security headers into a single CRLF header block once at registration.
+priv fn compile_secure(move cfg: SecureConfig) -> CompiledSecure {
+    let hsts = format_hsts_header(cfg)
+    let tmp = Response.no_content(200u16)
+    if !cfg.x_content_type_options.is_empty() {
+        tmp = tmp.with_added_header("X-Content-Type-Options", cfg.x_content_type_options)
+    }
+    if !cfg.x_frame_options.is_empty() {
+        tmp = tmp.with_added_header("X-Frame-Options", cfg.x_frame_options)
+    }
+    if !cfg.referrer_policy.is_empty() {
+        tmp = tmp.with_added_header("Referrer-Policy", cfg.referrer_policy)
+    }
+    if !cfg.content_security_policy.is_empty() {
+        tmp = tmp.with_added_header("Content-Security-Policy", cfg.content_security_policy)
+    }
+    if !hsts.is_empty() {
+        tmp = tmp.with_added_header("Strict-Transport-Security", hsts)
+    }
+    let baked = tmp.raw.headers
+    CompiledSecure {
+        cfg: move cfg,
+        hsts_header: move hsts,
+        prebaked_headers: move baked,
+    }
+}
+
 /// Applies configured security headers to `res` without overwriting empty/disabled fields.
 pub fn secure_apply(cfg: SecureConfig, move res: Response) -> Response {
     if !cfg.x_content_type_options.is_empty() {
@@ -32,14 +79,31 @@ pub fn secure_apply(cfg: SecureConfig, move res: Response) -> Response {
         res = res.with_header("Content-Security-Policy", cfg.content_security_policy)
     }
     if cfg.hsts_max_age > 0u64 {
-        let hsts = "max-age=${cfg.hsts_max_age}"
-        if cfg.hsts_include_subdomains {
-            hsts.push("; includeSubDomains")
-        }
-        if cfg.hsts_preload {
-            hsts.push("; preload")
-        }
-        res = res.with_header("Strict-Transport-Security", hsts)
+        res = res.with_header("Strict-Transport-Security", format_hsts_header(cfg))
+    }
+    res
+}
+
+/// Fast-path application using pre-validated static headers when `res` carries no custom headers yet.
+priv fn secure_apply_compiled(comp: CompiledSecure, move res: Response) -> Response {
+    if !comp.prebaked_headers.is_empty() && res.raw.headers.is_empty() {
+        return response_with_prevalidated_headers(move res, comp.prebaked_headers)
+    }
+    let cfg = comp.cfg
+    if !cfg.x_content_type_options.is_empty() {
+        res = res.with_header("X-Content-Type-Options", cfg.x_content_type_options)
+    }
+    if !cfg.x_frame_options.is_empty() {
+        res = res.with_header("X-Frame-Options", cfg.x_frame_options)
+    }
+    if !cfg.referrer_policy.is_empty() {
+        res = res.with_header("Referrer-Policy", cfg.referrer_policy)
+    }
+    if !cfg.content_security_policy.is_empty() {
+        res = res.with_header("Content-Security-Policy", cfg.content_security_policy)
+    }
+    if !comp.hsts_header.is_empty() {
+        res = res.with_header("Strict-Transport-Security", comp.hsts_header)
     }
     res
 }

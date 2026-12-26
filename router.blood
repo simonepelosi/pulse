@@ -208,20 +208,22 @@ priv struct StaticEdge {
     node: u32
 }
 
-/// Compact radix tree node.
-/// Stores its first static edge inline (`edge0_byte`/`edge0_node`) to avoid pointer chasing on
-/// single-child chains (>75% of radix nodes), spilling additional static edges to `static_children`.
+/// Compact `@derive(Copy)` radix tree node with zero heap pointers inside the node.
+/// Stores its first static edge inline (`edge0_byte`/`edge0_node`) to avoid indirection on
+/// single-child chains (>75% of radix nodes), spilling additional static edges into `Router.edge_pool`.
+@derive(Copy)
 priv struct RadixNode {
     prefix_off: u32
     prefix_len: u32
     edge0_node: u32
+    edge_off: u32
     param_child: u32
     wild_child: u32
     route_id: u32
     handler_id: u32
     allow_mask: u16
+    edge_len: u16
     edge0_byte: u8
-    static_children: Vec<StaticEdge>
 }
 
 priv fn RadixNode.new(prefix_off: u32, prefix_len: u32) -> RadixNode {
@@ -229,13 +231,14 @@ priv fn RadixNode.new(prefix_off: u32, prefix_len: u32) -> RadixNode {
         prefix_off,
         prefix_len,
         edge0_node: NO_NODE,
+        edge_off: 0u32,
         param_child: NO_NODE,
         wild_child: NO_NODE,
         route_id: NO_ROUTE,
         handler_id: NO_ROUTE,
         allow_mask: 0u16,
+        edge_len: 0u16,
         edge0_byte: 0u8,
-        static_children: [],
     }
 }
 
@@ -261,6 +264,7 @@ pub struct Router {
     priv any_root: u32
     priv registered_mask: u16
     priv nodes: Vec<RadixNode>
+    priv edge_pool: Vec<StaticEdge>
     priv prefix_pool: Vec<u8>
     priv routes: Vec<RouteInfo>
     priv name_index: Map<str, u32>
@@ -273,6 +277,7 @@ pub fn Router.new() -> Router {
         any_root: NO_NODE,
         registered_mask: 0u16,
         nodes: [],
+        edge_pool: [],
         prefix_pool: [],
         routes: [],
         name_index: Map.new(),
@@ -423,7 +428,7 @@ pub fn Router.add_with_meta(
         r.any_root = alloc_node(mut r, 0u32, 0u32)
     }
     let mbit = method_bit(method)
-    insert_allow_segments(mut r, r.any_root, pattern, segs.view_of(), mbit)
+    insert_allow_segments(mut r, r.any_root, pattern, segs.view_of(), mbit, route_id)
 
     r.registered_mask = r.registered_mask | mbit
     if !name.is_empty() {
@@ -474,11 +479,12 @@ pub fn Router.lookup_into(
         return LookupOutcome.NotFound
     }
     let nodes = r.nodes.view_of()
+    let edges = r.edge_pool.view_of()
     let pool = r.prefix_pool.view_of()
     let midx = method_index(method)
     let root = r.roots[midx]
     if root != NO_NODE {
-        let hit = match_tree(nodes, pool, root, path, mut spans)
+        let hit = match_tree(nodes, edges, pool, root, path, mut spans)
         if hit is .Found { .. } {
             return hit
         }
@@ -490,12 +496,23 @@ pub fn Router.lookup_into(
     if other_mask == 0u16 || r.any_root == NO_NODE {
         return LookupOutcome.NotFound
     }
-    let found_mask: u16 = match_allow_mask(nodes, pool, r.any_root, path) & (~mbit)
+    let (raw_mask, _) = match_allow_mask(nodes, edges, pool, r.any_root, path)
+    let found_mask: u16 = raw_mask & (~mbit)
     if found_mask != 0u16 {
         LookupOutcome.MethodNotAllowed { allow_mask: found_mask }
     } else {
         LookupOutcome.NotFound
     }
+}
+
+/// Resolves a representative `route_id` matching `path` under any registered HTTP method.
+/// Used by `App` so group-scoped `CORS` middleware can handle `OPTIONS` preflight requests.
+pub fn Router.lookup_any_route_id(r: Router, path: [u8]) -> u32 {
+    if path.len() == 0u64 || r.any_root == NO_NODE {
+        return NO_ROUTE
+    }
+    let (_, rid) = match_allow_mask(r.nodes.view_of(), r.edge_pool.view_of(), r.prefix_pool.view_of(), r.any_root, path)
+    rid
 }
 
 /// Looks up `(method, path)` directly against raw path bytes with zero heap allocation on `Found` / `NotFound`.
@@ -679,19 +696,23 @@ priv fn push_prefix_bytes(mut r: Router, bytes: [u8]) -> (u32, u32) {
 }
 
 @inline
-priv fn find_static_child(node: RadixNode, first_byte: u8) -> u32 {
+priv fn find_static_child(node: RadixNode, edge_pool: [StaticEdge], first_byte: u8) -> u32 {
     if node.edge0_node == NO_NODE {
         return NO_NODE
     }
     if node.edge0_byte == first_byte {
         return node.edge0_node
     }
-    let edges = node.static_children.view_of()
-    let elen = edges.len()
-    let i: u64 = 0u64
-    while i < elen {
-        if edges[i].first_byte == first_byte {
-            return edges[i].node
+    let elen = node.edge_len.to_u64()
+    if elen == 0u64 {
+        return NO_NODE
+    }
+    let start = node.edge_off.to_u64()
+    let end = start + elen
+    let i = start
+    while i < end {
+        if edge_pool[i].first_byte == first_byte {
+            return edge_pool[i].node
         }
         i += 1u64
     }
@@ -703,12 +724,21 @@ priv fn add_static_child(mut r: Router, parent: u32, first_byte: u8, child_id: u
     if r.nodes[pidx].edge0_node == NO_NODE {
         r.nodes[pidx].edge0_byte = first_byte
         r.nodes[pidx].edge0_node = child_id
-    } else {
-        r.nodes[pidx].static_children.push(StaticEdge {
-            first_byte,
-            node: child_id,
-        })
+        return
     }
+    let old_off = r.nodes[pidx].edge_off.to_u64()
+    let old_len = r.nodes[pidx].edge_len.to_u64()
+    let new_off = r.edge_pool.len().to_u32()
+    for i in 0u64..old_len {
+        let existing = r.edge_pool[old_off + i]
+        r.edge_pool.push(existing)
+    }
+    r.edge_pool.push(StaticEdge {
+        first_byte,
+        node: child_id,
+    })
+    r.nodes[pidx].edge_off = new_off
+    r.nodes[pidx].edge_len = (old_len + 1u64).to_u16()
 }
 
 priv fn insert_static(mut r: Router, start_node: u32, bytes: [u8]) -> u32 {
@@ -718,7 +748,7 @@ priv fn insert_static(mut r: Router, start_node: u32, bytes: [u8]) -> u32 {
 
     while pos < total {
         let fb = bytes[pos]
-        let child_id = find_static_child(r.nodes[cur.to_u64()], fb)
+        let child_id = find_static_child(r.nodes[cur.to_u64()], r.edge_pool.view_of(), fb)
         if child_id == NO_NODE {
             let (poff, plen) = push_prefix_bytes(mut r, bytes[pos..total])
             let new_child = alloc_node(mut r, poff, plen)
@@ -745,32 +775,27 @@ priv fn insert_static(mut r: Router, start_node: u32, bytes: [u8]) -> u32 {
             let tail_len = (c_len - lcp).to_u32()
             let tail_first = r.prefix_pool[c_off + lcp]
 
-            let moved_edge0_byte = r.nodes[cidx].edge0_byte
-            let moved_edge0_node = r.nodes[cidx].edge0_node
-            let moved_children = std.mem.replace(mut r.nodes[cidx].static_children, [])
-            let moved_param = r.nodes[cidx].param_child
-            let moved_wild = r.nodes[cidx].wild_child
-            let moved_route = r.nodes[cidx].route_id
-            let moved_handler = r.nodes[cidx].handler_id
-            let moved_allow = r.nodes[cidx].allow_mask
-
+            let orig = r.nodes[cidx]
             let split_id = r.nodes.len().to_u32()
             r.nodes.push(RadixNode {
                 prefix_off: tail_off,
                 prefix_len: tail_len,
-                edge0_node: moved_edge0_node,
-                param_child: moved_param,
-                wild_child: moved_wild,
-                route_id: moved_route,
-                handler_id: moved_handler,
-                allow_mask: moved_allow,
-                edge0_byte: moved_edge0_byte,
-                static_children: move moved_children,
+                edge0_node: orig.edge0_node,
+                edge_off: orig.edge_off,
+                param_child: orig.param_child,
+                wild_child: orig.wild_child,
+                route_id: orig.route_id,
+                handler_id: orig.handler_id,
+                allow_mask: orig.allow_mask,
+                edge_len: orig.edge_len,
+                edge0_byte: orig.edge0_byte,
             })
 
             r.nodes[cidx].prefix_len = lcp.to_u32()
             r.nodes[cidx].edge0_byte = tail_first
             r.nodes[cidx].edge0_node = split_id
+            r.nodes[cidx].edge_off = 0u32
+            r.nodes[cidx].edge_len = 0u16
             r.nodes[cidx].param_child = NO_NODE
             r.nodes[cidx].wild_child = NO_NODE
             r.nodes[cidx].route_id = NO_ROUTE
@@ -837,6 +862,7 @@ priv fn insert_allow_segments(
     pattern: str,
     segs: [PatternSeg],
     mbit: u16,
+    route_id: u32,
 ) {
     let raw: [u8] = pattern
     let cur = root_id
@@ -870,6 +896,9 @@ priv fn insert_allow_segments(
     }
 
     r.nodes[cur.to_u64()].allow_mask = r.nodes[cur.to_u64()].allow_mask | mbit
+    if r.nodes[cur.to_u64()].route_id == NO_ROUTE {
+        r.nodes[cur.to_u64()].route_id = route_id
+    }
 }
 
 // --- Iterative Zero-Allocation Radix Tree Lookup ---
@@ -890,6 +919,7 @@ priv fn prefix_matches(pool: [u8], off: u64, plen: u64, path: [u8], pos: u64) ->
 /// (e.g. both static and `:param` children, or a `*` wildcard alongside other branches).
 priv fn match_tree(
     nodes: [RadixNode],
+    edges: [StaticEdge],
     pool: [u8],
     root: u32,
     path: [u8],
@@ -933,11 +963,11 @@ priv fn match_tree(
 
         // Branching ambiguity? Hand off to backtracking matcher at current cursor.
         if (has_static && (param != NO_NODE || wild != NO_NODE)) || (param != NO_NODE && wild != NO_NODE) {
-            return match_tree_bt(nodes, pool, cur, pos, pcount, path, mut spans)
+            return match_tree_bt(nodes, edges, pool, cur, pos, pcount, path, mut spans)
         }
 
         if has_static {
-            let child = find_static_child(nodes[nidx], path[pos])
+            let child = find_static_child(nodes[nidx], edges, path[pos])
             if child == NO_NODE {
                 return LookupOutcome.NotFound
             }
@@ -989,6 +1019,7 @@ priv fn match_tree(
 
 priv fn match_tree_bt(
     nodes: [RadixNode],
+    edges: [StaticEdge],
     pool: [u8],
     start_node: u32,
     start_pos: u64,
@@ -1042,7 +1073,7 @@ priv fn match_tree_bt(
 
         let advanced: bool = false
         if pos < plen {
-            let child = find_static_child(nodes[nidx], path[pos])
+            let child = find_static_child(nodes[nidx], edges, path[pos])
             if child != NO_NODE {
                 let cidx = child.to_u64()
                 let c_off = nodes[cidx].prefix_off.to_u64()
@@ -1102,28 +1133,37 @@ priv fn match_tree_bt(
 }
 
 /// Exhaustive single-walk matcher over `any_root` collecting the exact union of HTTP methods
-/// matching `path` (even across overlapping static/param/wildcard patterns registered under different methods).
+/// matching `path` and a representative `route_id` for group-scoped preflight dispatch.
 priv fn match_allow_mask(
     nodes: [RadixNode],
+    edges: [StaticEdge],
     pool: [u8],
     root: u32,
     path: [u8],
-) -> u16 {
+) -> (u16, u32) {
     let plen = path.len()
     let cur: u32 = root
     let pos: u64 = 0u64
     let found_mask: u16 = 0u16
+    let found_rid: u32 = NO_ROUTE
 
     // Fast deterministic path until we see any node with multiple branches.
     loop {
         let nidx = cur.to_u64()
         if pos == plen {
             found_mask = found_mask | nodes[nidx].allow_mask
+            if found_rid == NO_ROUTE && nodes[nidx].route_id != NO_ROUTE {
+                found_rid = nodes[nidx].route_id
+            }
             let wild = nodes[nidx].wild_child
             if wild != NO_NODE {
-                found_mask = found_mask | nodes[wild.to_u64()].allow_mask
+                let widx = wild.to_u64()
+                found_mask = found_mask | nodes[widx].allow_mask
+                if found_rid == NO_ROUTE && nodes[widx].route_id != NO_ROUTE {
+                    found_rid = nodes[widx].route_id
+                }
             }
-            return found_mask
+            return (found_mask, found_rid)
         }
 
         let has_static = nodes[nidx].edge0_node != NO_NODE
@@ -1131,19 +1171,21 @@ priv fn match_allow_mask(
         let wild = nodes[nidx].wild_child
 
         if (has_static && (param != NO_NODE || wild != NO_NODE)) || (param != NO_NODE && wild != NO_NODE) {
-            return found_mask | match_allow_mask_bt(nodes, pool, cur, pos, path)
+            let (bt_mask, bt_rid) = match_allow_mask_bt(nodes, edges, pool, cur, pos, path)
+            let eff_rid = if found_rid != NO_ROUTE { found_rid } else { bt_rid }
+            return (found_mask | bt_mask, eff_rid)
         }
 
         if has_static {
-            let child = find_static_child(nodes[nidx], path[pos])
+            let child = find_static_child(nodes[nidx], edges, path[pos])
             if child == NO_NODE {
-                return found_mask
+                return (found_mask, found_rid)
             }
             let cidx = child.to_u64()
             let c_off = nodes[cidx].prefix_off.to_u64()
             let c_len = nodes[cidx].prefix_len.to_u64()
             if !prefix_matches(pool, c_off, c_len, path, pos) {
-                return found_mask
+                return (found_mask, found_rid)
             }
             cur = child
             pos += c_len
@@ -1157,27 +1199,33 @@ priv fn match_allow_mask(
                 cur = param
                 continue
             }
-            return found_mask
+            return (found_mask, found_rid)
         }
 
         if wild != NO_NODE {
-            found_mask = found_mask | nodes[wild.to_u64()].allow_mask
+            let widx = wild.to_u64()
+            found_mask = found_mask | nodes[widx].allow_mask
+            if found_rid == NO_ROUTE && nodes[widx].route_id != NO_ROUTE {
+                found_rid = nodes[widx].route_id
+            }
         }
-        return found_mask
+        return (found_mask, found_rid)
     }
 }
 
 priv fn match_allow_mask_bt(
     nodes: [RadixNode],
+    edges: [StaticEdge],
     pool: [u8],
     start_node: u32,
     start_pos: u64,
     path: [u8],
-) -> u16 {
+) -> (u16, u32) {
     let plen = path.len()
     let cur: u32 = start_node
     let pos: u64 = start_pos
     let found_mask: u16 = 0u16
+    let found_rid: u32 = NO_ROUTE
 
     let bt: [BacktrackFrame; 24] = [
         BacktrackFrame { kind: 0u8, param_count: 0u8, node: NO_NODE, pos: 0u32 };
@@ -1189,11 +1237,18 @@ priv fn match_allow_mask_bt(
         let nidx = cur.to_u64()
         if pos == plen {
             found_mask = found_mask | nodes[nidx].allow_mask
+            if found_rid == NO_ROUTE && nodes[nidx].route_id != NO_ROUTE {
+                found_rid = nodes[nidx].route_id
+            }
         }
 
         let wild = nodes[nidx].wild_child
         if wild != NO_NODE {
-            found_mask = found_mask | nodes[wild.to_u64()].allow_mask
+            let widx = wild.to_u64()
+            found_mask = found_mask | nodes[widx].allow_mask
+            if found_rid == NO_ROUTE && nodes[widx].route_id != NO_ROUTE {
+                found_rid = nodes[widx].route_id
+            }
         }
 
         let param = nodes[nidx].param_child
@@ -1209,7 +1264,7 @@ priv fn match_allow_mask_bt(
 
         let advanced: bool = false
         if pos < plen {
-            let child = find_static_child(nodes[nidx], path[pos])
+            let child = find_static_child(nodes[nidx], edges, path[pos])
             if child != NO_NODE {
                 let cidx = child.to_u64()
                 let c_off = nodes[cidx].prefix_off.to_u64()
@@ -1241,7 +1296,7 @@ priv fn match_allow_mask_bt(
         }
 
         if !resumed {
-            break found_mask
+            break (found_mask, found_rid)
         }
     }
 }
