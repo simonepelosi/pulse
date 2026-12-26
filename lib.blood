@@ -199,6 +199,9 @@ pub struct App {
     priv global_mw_ids: Vec<u32>
     priv compiled_chains: Vec<Vec<u32>>
     priv error_handler: fn(move HttpError, move Context, bool) -> Response
+    priv not_found_handler: Option<fn(move Context) -> Response>
+    priv method_not_allowed_handler: Option<fn(move Context, move str) -> Response>
+    priv auto_head: bool
     priv debug: bool
     priv proxy_cfg: TrustedProxyConfig
 }
@@ -223,9 +226,33 @@ pub fn App.new() -> App {
         global_mw_ids: [],
         compiled_chains: [],
         error_handler: default_error_handler,
+        not_found_handler: .None,
+        method_not_allowed_handler: .None,
+        auto_head: false,
         debug: false,
         proxy_cfg: TrustedProxyConfig.default(),
     }
+}
+
+/// Enables or disables automatic `HEAD` fallback to registered `GET` routes (stripping body bytes
+/// while preserving `Content-Length` and headers per RFC 9110 §9.3.2).
+pub fn App.set_auto_head(mut app: App, enabled: bool) {
+    app.auto_head = enabled
+}
+
+/// Returns whether automatic `HEAD -> GET` fallback is enabled.
+pub fn App.is_auto_head(app: App) -> bool {
+    app.auto_head
+}
+
+/// Replaces the `404 Not Found` handler (runs inside global middleware chain).
+pub fn App.set_not_found_handler(mut app: App, handler: fn(move Context) -> Response) {
+    app.not_found_handler = .Some(handler)
+}
+
+/// Replaces the `405 Method Not Allowed` handler (receives canonical `Allow` header value).
+pub fn App.set_method_not_allowed_handler(mut app: App, handler: fn(move Context, move str) -> Response) {
+    app.method_not_allowed_handler = .Some(handler)
 }
 
 /// Enables or disables debug mode (when true, `HttpError.internal` is included in error JSON).
@@ -282,6 +309,11 @@ pub fn App.pre_remove_trailing_slash(mut app: App, cfg: TrailingSlashConfig = Tr
 /// Registers `AddTrailingSlash` pre-routing middleware.
 pub fn App.pre_add_trailing_slash(mut app: App, cfg: TrailingSlashConfig = TrailingSlashConfig.default()) {
     app.pre(PreMiddleware.AddTrailingSlash(cfg))
+}
+
+/// Registers `CleanPath` pre-routing middleware collapsing `//`, `.`, and `..` segments safely.
+pub fn App.pre_clean_path(mut app: App, cfg: CleanPathConfig = CleanPathConfig.default()) {
+    app.pre(PreMiddleware.CleanPath(cfg))
 }
 
 /// Registers rule-based `Rewrite` pre-routing middleware.
@@ -804,11 +836,25 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
     }
 
     let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let req_method = owned_req.method()
     let outcome = if !path_override.is_empty() {
         let pbytes: [u8] = path_override
-        app.router.lookup_into(owned_req.method(), pbytes, mut spans)
+        let first = app.router.lookup_into(req_method, pbytes, mut spans)
+        if app.auto_head && (req_method is http.Method.Head) && !(first is .Found { .. }) {
+            let get_hit = app.router.lookup_into(http.Method.Get, pbytes, mut spans)
+            if get_hit is .Found { .. } { get_hit } else { first }
+        } else {
+            first
+        }
     } else {
-        app.router.lookup_into(owned_req.method(), owned_req.path(), mut spans)
+        let pbytes = owned_req.path()
+        let first = app.router.lookup_into(req_method, pbytes, mut spans)
+        if app.auto_head && (req_method is http.Method.Head) && !(first is .Found { .. }) {
+            let get_hit = app.router.lookup_into(http.Method.Get, pbytes, mut spans)
+            if get_hit is .Found { .. } { get_hit } else { first }
+        } else {
+            first
+        }
     }
 
     match outcome {
@@ -940,14 +986,30 @@ priv fn App.chain_for(app: App, route_id: u32) -> [u32] from { app } {
     app.global_mw_ids.view_of()
 }
 
+priv fn strip_head_body(move resp: http.Response) -> http.Response {
+    let body_len: u64 = match resp.body {
+        .Empty => 0u64,
+        .Text(s) => s.len(),
+        .Bytes(b) => b.len(),
+        .SizedEmpty(n) => n,
+    }
+    http.Response {
+        status: resp.status,
+        content_type: resp.content_type,
+        headers: resp.headers,
+        body: if body_len > 0u64 { http.Body.SizedEmpty(body_len) } else { http.Body.Empty },
+    }
+}
+
 priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request) -> http.Response needs { Dispatch, std.Log } {
+    let is_head = owned_req.method() is http.Method.Head
     let (ctx, chain_route_id, slot_opt, allow_mask, is_405) = match app.prepare_dispatch(move owned_req) {
-        .ShortCircuit { response } => return response,
+        .ShortCircuit { response } => return if is_head { strip_head_body(move response) } else { response },
         .Matched { ctx, chain_route_id, slot_opt, allow_mask, is_405 } => (move ctx, chain_route_id, slot_opt, allow_mask, is_405),
     }
     let chain_slice = app.chain_for(chain_route_id)
 
-    if chain_slice.len() == 0u64 {
+    let raw_resp = if chain_slice.len() == 0u64 {
         match slot_opt {
             .Some(.Pure { run }) => {
                 let rid = ctx.route_id()
@@ -985,13 +1047,24 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
                 }
             },
             .None => {
-                let err = if is_405 {
-                    HttpError.method_not_allowed(format_allow_header(allow_mask))
+                if is_405 {
+                    let allow = format_allow_header(allow_mask)
+                    match app.method_not_allowed_handler {
+                        .Some(mh) => mh(move ctx, move allow).into_raw(),
+                        .None => {
+                            let err_fn = app.error_handler
+                            err_fn(HttpError.method_not_allowed(allow), move ctx, app.debug).into_raw()
+                        },
+                    }
                 } else {
-                    HttpError.not_found("not found")
+                    match app.not_found_handler {
+                        .Some(nfh) => nfh(move ctx).into_raw(),
+                        .None => {
+                            let err_fn = app.error_handler
+                            err_fn(HttpError.not_found("not found"), move ctx, app.debug).into_raw()
+                        },
+                    }
                 }
-                let err_fn = app.error_handler
-                err_fn(move err, move ctx, app.debug).into_raw()
             },
         }
     } else {
@@ -1005,11 +1078,14 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             app.openapi_cache,
             allow_mask,
             is_405,
+            app.not_found_handler,
+            app.method_not_allowed_handler,
             app.error_handler,
             app.debug,
         )
         resp.into_raw()
     }
+    if is_head && app.auto_head { strip_head_body(move raw_resp) } else { raw_resp }
 }
 
 /// Dispatches one `http.Request` with preemptive `Timeout` enforcement (`std.tasks.with_timeout`)
@@ -1018,9 +1094,10 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
 pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Response
     needs { Dispatch, std.Log, std.tasks.Tasks }
 {
+    let is_head = req.method() is http.Method.Head
     let owned_req = clone_http_request(req)
     let (ctx, chain_route_id, slot_opt, allow_mask, is_405) = match app.prepare_dispatch(move owned_req) {
-        .ShortCircuit { response } => return response,
+        .ShortCircuit { response } => return if is_head && app.auto_head { strip_head_body(move response) } else { response },
         .Matched { ctx, chain_route_id, slot_opt, allow_mask, is_405 } => (move ctx, chain_route_id, slot_opt, allow_mask, is_405),
     }
     let chain_slice = app.chain_for(chain_route_id)
@@ -1035,10 +1112,13 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         app.openapi_cache,
         allow_mask,
         is_405,
+        app.not_found_handler,
+        app.method_not_allowed_handler,
         app.error_handler,
         app.debug,
     )
-    resp.into_raw()
+    let raw = resp.into_raw()
+    if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
 }
 
 // --- pkg/http App Bridge Layers ---

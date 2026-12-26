@@ -583,6 +583,10 @@ pub fn Router.reverse(r: Router, name: str, params: [(str, str)]) -> str fails {
 
 // --- Pattern Parsing & Insertion ---
 
+priv fn is_param_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 priv fn parse_pattern(pattern: str) -> (Vec<PatternSeg>, Vec<str>) fails { RouteError } {
     let raw: [u8] = pattern
     let n = raw.len()
@@ -606,14 +610,14 @@ priv fn parse_pattern(pattern: str) -> (Vec<PatternSeg>, Vec<str>) fails { Route
             }
             let start = i + 1u64
             let j = start
-            while j < n && raw[j] != '/' {
-                if raw[j] == ':' || raw[j] == '*' {
-                    fail RouteError.InvalidParam {
-                        pattern: pattern.clone(),
-                        detail: "unexpected ':' or '*' inside parameter segment",
-                    }
-                }
+            while j < n && is_param_ident_byte(raw[j]) {
                 j += 1u64
+            }
+            if j < n && (raw[j] == ':' || raw[j] == '*') {
+                fail RouteError.InvalidParam {
+                    pattern: pattern.clone(),
+                    detail: "unexpected ':' or '*' inside parameter segment",
+                }
             }
             if j == start {
                 fail RouteError.InvalidParam {
@@ -914,6 +918,60 @@ priv fn prefix_matches(pool: [u8], off: u64, plen: u64, path: [u8], pos: u64) ->
     pool[(off + 1u64)..(off + plen)].eq(path[(pos + 1u64)..(pos + plen)])
 }
 
+/// Checks if a param node has a literal suffix child (first byte != '/', e.g. `.json` in `/files/:name.json`)
+/// matching the tail of segment `path[pos..seg_end]`. Returns `(matched_child_node, param_end_pos)` if matched.
+@inline
+priv fn match_param_suffix_child(
+    nodes: [RadixNode],
+    edges: [StaticEdge],
+    pool: [u8],
+    param_node: u32,
+    path: [u8],
+    pos: u64,
+    seg_end: u64,
+) -> Option<(u32, u64)> {
+    let pnode = nodes[param_node.to_u64()]
+    if pnode.edge0_node == NO_NODE {
+        return .None
+    }
+    // Check inline first edge
+    if pnode.edge0_byte != '/' {
+        let cid = pnode.edge0_node
+        let cidx = cid.to_u64()
+        let c_off = nodes[cidx].prefix_off.to_u64()
+        let c_len = nodes[cidx].prefix_len.to_u64()
+        if c_len > 0u64 && seg_end > pos + c_len {
+            let sfx_pos = seg_end - c_len
+            if path[sfx_pos] == pnode.edge0_byte && prefix_matches(pool, c_off, c_len, path, sfx_pos) {
+                return .Some((cid, sfx_pos))
+            }
+        }
+    }
+    // Check overflow edges
+    let elen = pnode.edge_len.to_u64()
+    if elen > 0u64 {
+        let start = pnode.edge_off.to_u64()
+        let end = start + elen
+        let i = start
+        while i < end {
+            let e = edges[i]
+            if e.first_byte != '/' {
+                let cidx = e.node.to_u64()
+                let c_off = nodes[cidx].prefix_off.to_u64()
+                let c_len = nodes[cidx].prefix_len.to_u64()
+                if c_len > 0u64 && seg_end > pos + c_len {
+                    let sfx_pos = seg_end - c_len
+                    if path[sfx_pos] == e.first_byte && prefix_matches(pool, c_off, c_len, path, sfx_pos) {
+                        return .Some((e.node, sfx_pos))
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
 /// Fast-path deterministic radix lookup with ZERO backtrack-stack allocation.
 /// Only delegates to `match_tree_bt` if a visited node offers multiple competing branch kinds
 /// (e.g. both static and `:param` children, or a `*` wildcard alongside other branches).
@@ -985,6 +1043,16 @@ priv fn match_tree(
         if param != NO_NODE {
             let end = std.bytes.find_byte(path, pos, plen, '/')
             if end > pos && pcount.to_u64() < MAX_PARAMS {
+                if match_param_suffix_child(nodes, edges, pool, param, path, pos, end) is .Some((sfx_node, param_end)) {
+                    spans[pcount.to_u64()] = ParamSpan {
+                        off: pos.to_u32(),
+                        len: (param_end - pos).to_u32(),
+                    }
+                    pcount += 1u8
+                    pos = end
+                    cur = sfx_node
+                    continue
+                }
                 spans[pcount.to_u64()] = ParamSpan {
                     off: pos.to_u32(),
                     len: (end - pos).to_u32(),
@@ -1099,6 +1167,17 @@ priv fn match_tree_bt(
             if frame.kind == BT_PARAM {
                 let end = std.bytes.find_byte(path, fpos, plen, '/')
                 if end > fpos && fpcount.to_u64() < MAX_PARAMS {
+                    if match_param_suffix_child(nodes, edges, pool, frame.node, path, fpos, end) is .Some((sfx_node, param_end)) {
+                        spans[fpcount.to_u64()] = ParamSpan {
+                            off: fpos.to_u32(),
+                            len: (param_end - fpos).to_u32(),
+                        }
+                        pcount = fpcount + 1u8
+                        pos = end
+                        cur = sfx_node
+                        resumed = true
+                        break
+                    }
                     spans[fpcount.to_u64()] = ParamSpan {
                         off: fpos.to_u32(),
                         len: (end - fpos).to_u32(),
@@ -1195,6 +1274,11 @@ priv fn match_allow_mask(
         if param != NO_NODE {
             let end = std.bytes.find_byte(path, pos, plen, '/')
             if end > pos {
+                if match_param_suffix_child(nodes, edges, pool, param, path, pos, end) is .Some((sfx_node, _)) {
+                    pos = end
+                    cur = sfx_node
+                    continue
+                }
                 pos = end
                 cur = param
                 continue
@@ -1288,8 +1372,13 @@ priv fn match_allow_mask_bt(
             let fpos = frame.pos.to_u64()
             let end = std.bytes.find_byte(path, fpos, plen, '/')
             if end > fpos {
-                pos = end
-                cur = frame.node
+                if match_param_suffix_child(nodes, edges, pool, frame.node, path, fpos, end) is .Some((sfx_node, _)) {
+                    pos = end
+                    cur = sfx_node
+                } else {
+                    pos = end
+                    cur = frame.node
+                }
                 resumed = true
                 break
             }

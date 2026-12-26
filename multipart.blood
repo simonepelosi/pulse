@@ -1,0 +1,335 @@
+namespace pulse
+
+/// Resource limits enforced while parsing `multipart/form-data` payloads (RFC 7578).
+/// Prevents memory amplification and part-count DoS against untrusted uploads.
+@derive(Copy, Eq, Show)
+pub struct MultipartConfig {
+    pub max_parts: u64 = 64u64
+    pub max_file_bytes: u64 = 10_485_760u64
+    pub max_field_bytes: u64 = 65_536u64
+    pub max_total_bytes: u64 = 16_777_216u64
+}
+
+/// Default `MultipartConfig` (64 parts, 10 MiB/file, 64 KiB/field, 16 MiB total).
+pub fn MultipartConfig.default() -> MultipartConfig {
+    MultipartConfig {}
+}
+
+/// Uploaded file extracted from a `multipart/form-data` part.
+@derive(Eq, Show)
+pub struct MultipartFile {
+    pub field_name: str
+    pub filename: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+/// Parsed `multipart/form-data` form containing text fields and uploaded files.
+@derive(Eq, Show)
+pub struct MultipartForm {
+    pub fields: Vec<(str, str)>
+    pub files: Vec<MultipartFile>
+}
+
+/// Returns the first text field matching `name`, if present.
+pub fn MultipartForm.value(f: MultipartForm, name: str) -> Option<str> {
+    for pair in f.fields {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all text field values matching `name` in wire order.
+pub fn MultipartForm.values(f: MultipartForm, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in f.fields {
+        if pair.0 == name {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
+/// Returns the first uploaded file matching form field `name`, if present.
+pub fn MultipartForm.file(f: MultipartForm, name: str) -> Option<MultipartFile> {
+    for item in f.files {
+        if item.field_name == name {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all uploaded files matching form field `name` in wire order.
+pub fn MultipartForm.files_for(f: MultipartForm, name: str) -> Vec<MultipartFile> {
+    let out: Vec<MultipartFile> = []
+    for item in f.files {
+        if item.field_name == name {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Extracts the `boundary` parameter from a `Content-Type: multipart/form-data; boundary=...` header.
+/// Fails with `415 Unsupported Media Type` if media type is not `multipart/form-data` or `400` if boundary is invalid.
+pub fn parse_multipart_boundary(content_type: str) -> str fails { HttpError } {
+    let raw: [u8] = content_type
+    let n = raw.len()
+    let semi = std.bytes.find_byte(raw, 0u64, n, ';')
+    let essence = ascii_lower_str(raw[0..semi]).trim()
+    if essence != "multipart/form-data" {
+        fail HttpError.unsupported_media_type("expected Content-Type 'multipart/form-data'")
+    }
+    let pos = semi
+    while pos < n {
+        if raw[pos] == ';' {
+            pos += 1u64
+        }
+        while pos < n && (raw[pos] == ' ' || raw[pos] == '\t') {
+            pos += 1u64
+        }
+        let next_semi = std.bytes.find_byte(raw, pos, n, ';')
+        let eq = std.bytes.find_byte(raw, pos, next_semi, '=')
+        if eq > pos && eq < next_semi {
+            let k = ascii_lower_str(raw[pos..eq]).trim()
+            if k == "boundary" {
+                let vstart = eq + 1u64
+                while vstart < next_semi && (raw[vstart] == ' ' || raw[vstart] == '\t') {
+                    vstart += 1u64
+                }
+                let vend = next_semi
+                while vend > vstart && (raw[vend - 1u64] == ' ' || raw[vend - 1u64] == '\t') {
+                    vend -= 1u64
+                }
+                if vend >= vstart + 2u64 && raw[vstart] == '"' && raw[vend - 1u64] == '"' {
+                    vstart += 1u64
+                    vend -= 1u64
+                }
+                let blen = vend - vstart
+                if blen == 0u64 || blen > 70u64 {
+                    fail HttpError.bad_request("invalid multipart boundary length")
+                }
+                for b in raw[vstart..vend] {
+                    if b < 0x20u8 || b > 0x7Eu8 {
+                        fail HttpError.bad_request("invalid control byte in multipart boundary")
+                    }
+                }
+                return std.text.from_utf8_lossy(raw[vstart..vend])
+            }
+        }
+        pos = next_semi
+    }
+    fail HttpError.bad_request("missing multipart boundary parameter")
+}
+
+priv fn find_subslice(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0u64 || start > hlen || nlen > hlen - start {
+        return .None
+    }
+    let first = needle[0]
+    let pos = start
+    let limit = hlen - nlen
+    while pos <= limit {
+        let hit = std.bytes.find_byte(hay, pos, limit + 1u64, first)
+        if hit > limit {
+            return .None
+        }
+        if hay[hit..(hit + nlen)].eq(needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn extract_disposition_param(header_val: str, target_key: str) -> Option<str> {
+    let raw: [u8] = header_val
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let semi = std.bytes.find_byte(raw, pos, n, ';')
+        let seg_start = pos
+        while seg_start < semi && (raw[seg_start] == ' ' || raw[seg_start] == '\t') {
+            seg_start += 1u64
+        }
+        let eq = std.bytes.find_byte(raw, seg_start, semi, '=')
+        if eq > seg_start && eq < semi {
+            let k = ascii_lower_str(raw[seg_start..eq]).trim()
+            if k == target_key {
+                let vstart = eq + 1u64
+                while vstart < semi && (raw[vstart] == ' ' || raw[vstart] == '\t') {
+                    vstart += 1u64
+                }
+                let vend = semi
+                while vend > vstart && (raw[vend - 1u64] == ' ' || raw[vend - 1u64] == '\t') {
+                    vend -= 1u64
+                }
+                if vend >= vstart + 2u64 && raw[vstart] == '"' && raw[vend - 1u64] == '"' {
+                    vstart += 1u64
+                    vend -= 1u64
+                }
+                return .Some(std.text.from_utf8_lossy(raw[vstart..vend]))
+            }
+        }
+        if semi >= n {
+            break
+        }
+        pos = semi + 1u64
+    }
+    .None
+}
+
+priv fn find_header_end(part: [u8]) -> Option<(u64, u64)> {
+    if find_subslice(part, 0u64, b"\r\n\r\n") is .Some(i) {
+        return .Some((i, i + 4u64))
+    }
+    if find_subslice(part, 0u64, b"\n\n") is .Some(i) {
+        return .Some((i, i + 2u64))
+    }
+    .None
+}
+
+/// Parses a `multipart/form-data` body against `boundary` enforcing all `MultipartConfig` limits.
+/// Total and trap-free against malformed boundaries, truncated parts, and oversized payloads.
+pub fn parse_multipart_body(
+    body: [u8],
+    boundary: str,
+    cfg: MultipartConfig = MultipartConfig.default(),
+) -> MultipartForm fails { HttpError } {
+    if body.len() > cfg.max_total_bytes {
+        fail HttpError.payload_too_large("multipart payload exceeds max_total_bytes")
+    }
+    let delim_str = "--$boundary"
+    let delim: [u8] = delim_str
+    let dlen = delim.len()
+
+    let .Some(first_pos) = find_subslice(body, 0u64, delim) else {
+        fail HttpError.bad_request("multipart boundary not found in body")
+    }
+
+    let fields: Vec<(str, str)> = []
+    let files: Vec<MultipartFile> = []
+    let part_count: u64 = 0u64
+    let cursor = first_pos + dlen
+
+    while cursor < body.len() {
+        // Closing boundary "--"
+        if cursor + 2u64 <= body.len() && body[cursor] == '-' && body[cursor + 1u64] == '-' {
+            break
+        }
+        // Skip line ending after boundary
+        if cursor + 2u64 <= body.len() && body[cursor] == '\r' && body[cursor + 1u64] == '\n' {
+            cursor += 2u64
+        } else if body[cursor] == '\n' {
+            cursor += 1u64
+        } else {
+            fail HttpError.bad_request("malformed multipart boundary delimiter")
+        }
+
+        let .Some(next_delim) = find_subslice(body, cursor, delim) else {
+            fail HttpError.bad_request("unterminated multipart body")
+        }
+
+        part_count += 1u64
+        if part_count > cfg.max_parts {
+            fail HttpError.payload_too_large("multipart request exceeds max_parts")
+        }
+
+        // Trim single CRLF or LF immediately preceding next boundary
+        let part_end = next_delim
+        if part_end >= cursor + 2u64 && body[part_end - 2u64] == '\r' && body[part_end - 1u64] == '\n' {
+            part_end -= 2u64
+        } else if part_end > cursor && body[part_end - 1u64] == '\n' {
+            part_end -= 1u64
+        }
+
+        let part = body[cursor..part_end]
+        let .Some((hdr_end, payload_off)) = find_header_end(part) else {
+            fail HttpError.bad_request("multipart part missing header terminator")
+        }
+
+        let disp_val = ""
+        let ctype_val = "application/octet-stream"
+        let hpos: u64 = 0u64
+        while hpos < hdr_end {
+            let lf = std.bytes.find_byte(part, hpos, hdr_end, '\n')
+            let lend = if lf > hpos && lf <= hdr_end && part[lf - 1u64] == '\r' { lf - 1u64 } else { lf }
+            if lend > hpos {
+                let colon = std.bytes.find_byte(part, hpos, lend, ':')
+                if colon > hpos && colon < lend {
+                    let hname = ascii_lower_str(part[hpos..colon]).trim()
+                    let hval = std.text.from_utf8_lossy(part[(colon + 1u64)..lend]).trim()
+                    if hname == "content-disposition" {
+                        disp_val = move hval
+                    } else if hname == "content-type" {
+                        ctype_val = move hval
+                    }
+                }
+            }
+            if lf >= hdr_end {
+                break
+            }
+            hpos = lf + 1u64
+        }
+
+        let .Some(field_name) = extract_disposition_param(disp_val, "name") else {
+            fail HttpError.bad_request("multipart part missing Content-Disposition name")
+        }
+        let payload = part[payload_off..part.len()]
+        if extract_disposition_param(disp_val, "filename") is .Some(fname) {
+            if payload.len() > cfg.max_file_bytes {
+                fail HttpError.payload_too_large("uploaded file exceeds max_file_bytes")
+            }
+            let data = Vec.with_capacity<u8>(payload.len())
+            for b in payload {
+                data.push(b)
+            }
+            files.push(MultipartFile {
+                field_name: move field_name,
+                filename: move fname,
+                content_type: move ctype_val,
+                data: move data,
+            })
+        } else {
+            if payload.len() > cfg.max_field_bytes {
+                fail HttpError.payload_too_large("multipart field exceeds max_field_bytes")
+            }
+            let val = std.text.from_utf8_lossy(payload)
+            fields.push((move field_name, move val))
+        }
+
+        cursor = next_delim + dlen
+    }
+
+    MultipartForm { fields: move fields, files: move files }
+}
+
+/// Parses the request's `multipart/form-data` body enforcing `cfg` limits (`400`/`413`/`415`).
+pub fn Context.multipart_form(
+    c: Context,
+    cfg: MultipartConfig = MultipartConfig.default(),
+) -> MultipartForm fails { HttpError } {
+    let .Some(ct) = c.content_type() else {
+        fail HttpError.unsupported_media_type("missing Content-Type header for multipart form")
+    }
+    let boundary = parse_multipart_boundary(ct)?
+    parse_multipart_body(c.body_bytes(), boundary, cfg)?
+}
+
+/// Extracts the first uploaded file for form field `name` from a `multipart/form-data` request.
+pub fn Context.form_file(
+    c: Context,
+    name: str,
+    cfg: MultipartConfig = MultipartConfig.default(),
+) -> MultipartFile fails { HttpError } {
+    let form = c.multipart_form(cfg)?
+    match form.file(name) {
+        .Some(f) => f,
+        .None => fail HttpError.bad_request("missing multipart file field '$name'"),
+    }
+}

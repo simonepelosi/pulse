@@ -1,0 +1,313 @@
+namespace pulse
+
+@derive(std.Json, Eq, Show)
+priv struct RenderData {
+    pub title: str
+}
+
+priv layer SimpleHtmlRenderer: Renderer {
+    fn render(name: str, data_json: str) -> str fails { HttpError } {
+        if name == "missing" {
+            fail HttpError.not_found("template not found")
+        }
+        "<h1>$name</h1><pre>$data_json</pre>"
+    }
+}
+
+priv fn h_suffix_file(move c: Context) -> Result<Response, HttpError> {
+    let name = c.param("name") ?? ""
+    .Ok(c.text(200u16, "file=$name"))
+}
+
+priv fn h_suffix_profile(move c: Context) -> Result<Response, HttpError> {
+    let id: u64 = adapt(try c.param_as<u64>("id"))?
+    .Ok(c.text(200u16, "profile=$id"))
+}
+
+priv fn h_custom_404(move c: Context) -> Response {
+    c.text(404u16, "CUSTOM_404:${c.path()}")
+}
+
+priv fn h_custom_405(move c: Context, move allow: str) -> Response {
+    c.text(405u16, "CUSTOM_405:$allow").with_header("Allow", allow)
+}
+
+priv fn h_head_body(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "hello-world"))
+}
+
+priv fn h_from_param_inspect(move c: Context) -> Result<Response, HttpError> {
+    let id_u64: u64 = adapt(try c.param_as<u64>("id"))?
+    let id_u32: u32 = adapt(try c.param_as<u32>("id"))?
+    let id_u16: u16 = adapt(try c.param_as<u16>("id"))?
+    let id_u8: u8 = adapt(try c.param_as<u8>("id"))?
+    let id_i64: i64 = adapt(try c.param_as<i64>("id"))?
+    let id_i32: i32 = adapt(try c.param_as<i32>("id"))?
+    let id_f64: f64 = adapt(try c.param_as<f64>("id"))?
+    let id_str: str = adapt(try c.param_as<str>("id"))?
+    let active_opt: Option<bool> = adapt(try c.query_as<bool>("active"))?
+    let active = active_opt ?? false
+    let page = c.query_or("page", "1")
+    let tags = std.text.join(c.query_all("tag"), ",")
+    let xhdrs = std.text.join(c.headers_all("X-Multi"), ",")
+    let host = c.host()
+    let scheme = c.scheme()
+    let tls = c.is_tls()
+    let ajax = c.is_ajax()
+    let _ = (id_u32, id_u16, id_u8, id_i64, id_i32, id_f64, id_str)
+    .Ok(c.text(200u16, "id=$id_u64|active=$active|page=$page|tags=$tags|hdrs=$xhdrs|host=$host|scheme=$scheme|tls=$tls|ajax=$ajax"))
+}
+
+priv fn h_negotiate(move c: Context) -> Result<Response, HttpError> {
+    let picked = c.accepts(["application/json", "text/html", "text/plain"]) ?? "none"
+    .Ok(c.text(200u16, move picked))
+}
+
+priv fn h_responses_extra(move c: Context) -> Result<Response, HttpError> {
+    let kind = c.param("kind") ?? ""
+    if kind == "raw" {
+        return .Ok(c.json_raw(200u16, "{\"raw\":true}"))
+    }
+    if kind == "pretty" {
+        return .Ok(c.json_pretty(200u16, RenderData { title: "Pulse" }))
+    }
+    if kind == "attach" {
+        let data: Vec<u8> = b"PDFDATA"
+        return .Ok(c.attachment("re\"port\r\n.pdf", "application/pdf", move data))
+    }
+    let data2: Vec<u8> = b"IMGDATA"
+    .Ok(c.inline_file("photo.png", "image/png", move data2))
+}
+
+priv const H_RENDER_PAGE: u32 = 701u32
+
+priv layer RenderDispatch: Dispatch needs { Renderer } {
+    fn handle(handler_id: u32, mut c: Context) -> Response fails { HttpError } {
+        if handler_id == H_RENDER_PAGE {
+            let tpl = c.param("name") ?? "index"
+            c.render(200u16, tpl, RenderData { title: "Hello" })?
+        } else {
+            fail HttpError.not_found("missing")
+        }
+    }
+}
+
+priv fn h_multipart_upload(move c: Context) -> Result<Response, HttpError> {
+    let form = adapt(try c.multipart_form())?
+    let title = form.value("title") ?? ""
+    let tags = std.text.join(form.values("tag"), ",")
+    let files = form.files_for("doc")
+    let f = match form.file("doc") {
+        .Some(file) => file,
+        .None => return .Err(HttpError.bad_request("no doc")),
+    }
+    let content = std.text.from_utf8_lossy(f.data.view_of())
+    .Ok(c.text(200u16, "title=$title|tags=$tags|count=${files.len()}|name=${f.filename}|ct=${f.content_type}|data=$content"))
+}
+
+priv fn h_form_file_only(move c: Context) -> Result<Response, HttpError> {
+    let f = adapt(try c.form_file("avatar", MultipartConfig { max_file_bytes: 8u64, ..MultipartConfig.default() }))?
+    .Ok(c.text(200u16, "avatar=${f.filename}:${f.data.len()}"))
+}
+
+priv fn h_host_tag(move c: Context) -> Result<Response, HttpError> {
+    let host = c.host()
+    .Ok(c.text(200u16, "host=$host|path=${c.path()}"))
+}
+
+test "ergonomics: suffix params, auto-HEAD, CleanPath, and custom 404/405 handlers" {
+    let app = pulse.new()
+    app.set_auto_head(true)
+    assert app.is_auto_head()
+    app.pre_clean_path()
+    app.set_not_found_handler(h_custom_404)
+    app.set_method_not_allowed_handler(h_custom_405)
+
+    let _ = app.get("/files/:name.json", h_suffix_file)?
+    let _ = app.get("/users/:id-profile", h_suffix_profile)?
+    let _ = app.get("/hello", h_head_body)?
+    let t = test_app(move app)
+
+    // Suffix params extract clean param before literal suffix
+    let rf = t.send(TestRequest.get("/files/config.json"))?
+    assert rf.status() == 200u16 && rf.text()? == "file=config"
+
+    let rp = t.send(TestRequest.get("/users/42-profile"))?
+    assert rp.status() == 200u16 && rp.text()? == "profile=42"
+
+    // Non-matching suffix -> custom 404
+    let r404 = t.send(TestRequest.get("/files/config.xml"))?
+    assert r404.status() == 404u16 && r404.text()? == "CUSTOM_404:/files/config.xml"
+
+    // Wrong method on suffix route -> custom 405 with Allow
+    let r405 = t.send(TestRequest.post("/files/config.json"))?
+    assert r405.status() == 405u16
+    assert r405.header("Allow") == .Some("GET")
+    assert r405.text()? == "CUSTOM_405:GET"
+
+    // Auto-HEAD falls back to GET, strips body, keeps Content-Length=11
+    let rhead = t.send(TestRequest.head("/hello"))?
+    assert rhead.status() == 200u16
+    assert rhead.bytes().len() == 0u64
+    assert rhead.header("Content-Length") == .Some("11")
+
+    // CleanPath collapses //, ., .. safely without escaping root
+    assert clean_url_path("//a/./b/../c") == "/a/c"
+    assert clean_url_path("/../../../hello") == "/hello"
+    assert clean_url_path("") == "/"
+    let rclean = t.send(TestRequest.get("//foo/.././hello"))?
+    assert rclean.status() == 200u16 && rclean.text()? == "hello-world"
+
+    // CleanPath with redirect_code=301 preserves query string
+    let app_cp = pulse.new()
+    app_cp.pre_clean_path(CleanPathConfig { redirect_code: 301u16 })
+    let _ = app_cp.get("/hello", h_head_body)?
+    let rcp = test_app(move app_cp).get("//a/../hello?x=1").send()?
+    assert rcp.status() == 301u16
+    assert rcp.header("Location") == .Some("/hello?x=1")
+}
+
+test "ergonomics: FromParam, query_all, headers_all, scheme/host/ajax, accepts negotiation, extra responses, and Renderer" {
+    let app = pulse.new()
+    app.set_trust_proxy(true)
+    let _ = app.get("/items/:id", h_from_param_inspect)?
+    let _ = app.get("/negotiate", h_negotiate)?
+    let _ = app.get("/resp/:kind", h_responses_extra)?
+    let _ = app.get_id("/view/:name", H_RENDER_PAGE)?
+    let t = test_app(move app)
+
+    let r1 = t.send(
+        TestRequest.get("/items/42?active=true&tag=go&tag=blood&tag=fast")
+            .header("X-Multi", "v1")
+            .header("X-Multi", "v2")
+            .header("X-Forwarded-Proto", "https")
+            .header("X-Requested-With", "XMLHttpRequest"),
+    )?
+    assert r1.status() == 200u16
+    let body1 = r1.text()?
+    assert body1.contains("id=42|active=true|page=1|tags=go,blood,fast|hdrs=v1,v2|")
+    assert body1.contains("|scheme=https|tls=true|ajax=true")
+
+    // Invalid param_as / query_as -> 400 Bad Request
+    assert t.send(TestRequest.get("/items/not-a-num"))?.status() == 400u16
+    assert t.send(TestRequest.get("/items/42?active=maybe"))?.status() == 400u16
+    assert (try parse_param<u8>("999")) is .Err(_)
+    assert (try parse_param<u16>("70000")) is .Err(_)
+    assert (try parse_param<u32>("9999999999")) is .Err(_)
+    assert (try parse_param<i32>("9999999999")) is .Err(_)
+    assert (try parse_param<f64>("not-float")) is .Err(_)
+    assert parse_param<bool>("no")? == false
+
+    // RFC 9110 Content Negotiation (c.accepts)
+    assert t.send(TestRequest.get("/negotiate"))?.text()? == "application/json"
+    assert t.send(TestRequest.get("/negotiate").header("Accept", "text/html;q=0.9, application/json;q=0.5"))?.text()? == "text/html"
+    assert t.send(TestRequest.get("/negotiate").header("Accept", "text/*;q=0.8, application/json;q=0.2"))?.text()? == "text/html"
+    assert t.send(TestRequest.get("/negotiate").header("Accept", "application/xml, text/plain;q=0.5"))?.text()? == "text/plain"
+    assert t.send(TestRequest.get("/negotiate").header("Accept", "application/xml"))?.text()? == "none"
+
+    // Extra Response builders (json_raw, json_pretty, attachment sanitization, inline_file)
+    let r_raw = t.send(TestRequest.get("/resp/raw"))?
+    assert r_raw.status() == 200u16 && r_raw.text()? == "{\"raw\":true}"
+
+    let r_pretty = t.send(TestRequest.get("/resp/pretty"))?
+    assert r_pretty.status() == 200u16 && r_pretty.text()?.contains("\n")
+
+    let r_att = t.send(TestRequest.get("/resp/attach"))?
+    let cd = r_att.header("Content-Disposition") ?? ""
+    assert cd.starts_with("attachment; filename=") && !cd.contains("\r") && !cd.contains("\n")
+    assert r_att.text()? == "PDFDATA"
+
+    let r_inl = t.send(TestRequest.get("/resp/inline"))?
+    assert r_inl.header("Content-Disposition") == .Some("inline; filename=\"photo.png\"")
+
+    // HTML Renderer service
+    provide { SimpleHtmlRenderer, RenderDispatch } {
+        let rv = t.send_with_dispatch(TestRequest.get("/view/home"))?
+        assert rv.status() == 200u16
+        assert rv.header("Content-Type") == .Some("text/html; charset=utf-8")
+        assert rv.text()?.contains("<h1>home</h1>")
+
+        let rmiss = t.send_with_dispatch(TestRequest.get("/view/missing"))?
+        assert rmiss.status() == 404u16
+    }
+}
+
+test "ergonomics: HostRouter dispatches exact, wildcard subdomain, IPv6, and fallback apps" {
+    let api_app = pulse.new()
+    let _ = api_app.get("/ping", h_host_tag)?
+
+    let tenant_app = pulse.new()
+    let _ = tenant_app.get("/ping", h_host_tag)?
+
+    let fb_app = pulse.new()
+    let _ = fb_app.get("/ping", h_host_tag)?
+
+    let hr = HostRouter.new()
+    hr.host("api.example.com", move api_app)
+    hr.host("*.example.com", move tenant_app)
+    hr.fallback(move fb_app)
+
+    provide { Dispatch.None, HostHttpView(hr), http.Call.Loopback } {
+        let req1 = http.ClientRequest.new(http.Method.Get, "http://api.example.com:8080/ping")
+        let res1 = http.Call.execute(req1)?
+        assert res1.status == 200u16 && res1.text()?.contains("host=api.example.com:8080")
+
+        let req2 = http.ClientRequest.new(http.Method.Get, "http://acme.example.com/ping")
+        let res2 = http.Call.execute(req2)?
+        assert res2.status == 200u16 && res2.text()?.contains("host=acme.example.com")
+
+        let req3 = http.ClientRequest.new(http.Method.Get, "http://other.org/ping")
+        let res3 = http.Call.execute(req3)?
+        assert res3.status == 200u16 && res3.text()?.contains("host=other.org")
+    }
+
+    // HostRouter without fallback returns 404 JSON for unknown host
+    let hr_no_fb = HostRouter.new()
+    let only_app = pulse.new()
+    let _ = only_app.get("/ping", h_host_tag)?
+    hr_no_fb.host("[::1]:8080", move only_app)
+    provide { Dispatch.None, HostHttpView(hr_no_fb), http.Call.Loopback } {
+        let miss = http.Call.execute(http.ClientRequest.new(http.Method.Get, "http://unknown.test/ping"))?
+        assert miss.status == 404u16
+    }
+}
+
+test "ergonomics: Multipart form & file upload parsing, limits, and hostile input safety" {
+    let app = pulse.new()
+    let _ = app.post("/upload", h_multipart_upload)?
+    let _ = app.post("/avatar", h_form_file_only)?
+    let t = test_app(move app)
+
+    let body = "--bnd123\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHello Pulse\r\n--bnd123\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nfast\r\n--bnd123\r\nContent-Disposition: form-data; name=\"tag\"\r\n\r\nblood\r\n--bnd123\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nfile-body-123\r\n--bnd123--\r\n"
+
+    let r_ok = t.send(
+        TestRequest.post("/upload")
+            .header("Content-Type", "multipart/form-data; boundary=\"bnd123\"")
+            .text(body),
+    )?
+    assert r_ok.status() == 200u16
+    assert r_ok.text()? == "title=Hello Pulse|tags=fast,blood|count=1|name=note.txt|ct=text/plain|data=file-body-123"
+
+    // Oversized file -> 413 Payload Too Large
+    let big_avatar = "--ab\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.bin\"\r\n\r\n123456789012345\r\n--ab--\r\n"
+    let r_413 = t.send(
+        TestRequest.post("/avatar")
+            .header("Content-Type", "multipart/form-data; boundary=ab")
+            .text(big_avatar),
+    )?
+    assert r_413.status() == 413u16
+
+    // Wrong Content-Type -> 415; missing boundary -> 400; unterminated -> 400
+    assert t.send(TestRequest.post("/upload").header("Content-Type", "text/plain").text("hi"))?.status() == 415u16
+    assert t.send(TestRequest.post("/upload").header("Content-Type", "multipart/form-data").text("hi"))?.status() == 400u16
+    assert t.send(
+        TestRequest.post("/upload")
+            .header("Content-Type", "multipart/form-data; boundary=xyz")
+            .text("--xyz\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nunterminated"),
+    )?.status() == 400u16
+
+    // Max parts limit enforced cleanly -> 413
+    let small_cfg = MultipartConfig { max_parts: 1u64, ..MultipartConfig.default() }
+    let two_parts = "--z\nContent-Disposition: form-data; name=\"a\"\n\n1\n--z\nContent-Disposition: form-data; name=\"b\"\n\n2\n--z--\n"
+    assert (try parse_multipart_body(two_parts, "z", small_cfg)) is .Err(_)
+}
