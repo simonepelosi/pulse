@@ -1,0 +1,412 @@
+namespace pulse
+
+// ============================================================================
+// Phase 5 Verification Tests: Opt-In Zero-Overhead OpenAPI 3.1 & Swagger UI
+// ============================================================================
+
+/// Mailing address attached to a user profile.
+@derive(std.Json, pulse.ToSchema)
+priv struct OaAddress {
+    /// Street line
+    pub street: str
+    /// City name
+    pub city: str
+    pub zip: Option<str> = .None
+}
+
+/// Application access role.
+@derive(std.Json, pulse.ToSchema, Copy)
+priv enum OaRole {
+    Admin
+    Member
+    Guest
+}
+
+/// Notification channel union.
+@derive(pulse.ToSchema)
+priv enum OaChannel {
+    Email { to: str }
+    Webhook { url: str, retries: u8 = 3u8 }
+    Silent
+}
+
+/// User creation payload.
+@derive(std.Json, pulse.ToSchema)
+priv struct OaCreateUser {
+    /// Display name
+    pub name: str
+    /// Primary email
+    pub email: str
+    pub role: OaRole
+    pub address: OaAddress
+    pub tags: Vec<str> = []
+    pub bio: Option<str> = .None
+    pub active: bool = true
+    priv internal_secret: str = ""
+}
+
+/// User resource returned by the API.
+@derive(std.Json, pulse.ToSchema)
+priv struct OaUser {
+    pub id: u64
+    pub name: str
+    pub role: OaRole
+    pub labels: std.Map<str, str> = std.Map.new()
+}
+
+priv fn oa_list_users(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "[]").with_content_type("application/json"))
+}
+
+priv fn oa_create_user(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(201u16, "{\"id\":1}").with_content_type("application/json"))
+}
+
+priv fn oa_show_user(move c: Context) -> Result<Response, HttpError> {
+    let id = c.param("id") ?? "0"
+    .Ok(Response.text(200u16, "{\"id\":$id}").with_content_type("application/json"))
+}
+
+priv fn oa_delete_user(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.no_content())
+}
+
+priv fn oa_health(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "ok"))
+}
+
+priv fn oa_files(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "file"))
+}
+
+priv fn must_get(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } {
+    match n.get(key) {
+        .Some(child) => child,
+        .None => {
+            assert(false)
+            n
+        },
+    }
+}
+
+priv fn must_at(n: std.json.DocNode, idx: u64) -> std.json.DocNode from { n } {
+    match n.at(idx) {
+        .Some(child) => child,
+        .None => {
+            assert(false)
+            n
+        },
+    }
+}
+
+test "phase5 derive ToSchema on nested structs, enums, and built-ins" {
+    let create_schema = OaCreateUser.to_schema_json()
+    let d = std.json.Doc.parse(create_schema)?
+    let root = d.root()
+    assert(must_get(root, "type").as_str() == .Some("object"))
+    assert(must_get(root, "description").as_str() == .Some("User creation payload."))
+
+    let props = must_get(root, "properties")
+    assert(must_get(must_get(props, "name"), "type").as_str() == .Some("string"))
+    assert(must_get(must_get(props, "name"), "description").as_str() == .Some("Display name"))
+    assert(must_get(must_get(props, "email"), "description").as_str() == .Some("Primary email"))
+    assert(must_get(must_get(props, "role"), "type").as_str() == .Some("string"))
+    assert(must_get(must_get(props, "role"), "enum").len() == 3u64)
+
+    // Nested struct OaAddress
+    let addr = must_get(props, "address")
+    assert(must_get(addr, "type").as_str() == .Some("object"))
+    assert(must_get(must_get(must_get(addr, "properties"), "street"), "description").as_str() == .Some("Street line"))
+    assert(must_get(must_get(must_get(addr, "properties"), "zip"), "anyOf").len() == 2u64)
+    assert(must_get(addr, "required").len() == 2u64)
+
+    // Vec<str> and Option<str>
+    assert(must_get(must_get(props, "tags"), "type").as_str() == .Some("array"))
+    assert(must_get(must_get(must_get(props, "tags"), "items"), "type").as_str() == .Some("string"))
+    assert(must_get(must_get(props, "bio"), "anyOf").len() == 2u64)
+
+    // Private field must NOT be emitted
+    assert(props.get("internal_secret") is .None)
+
+    // Required array includes ONLY non-Option, non-defaulted public fields
+    let req = must_get(root, "required")
+    assert(req.len() == 4u64)
+    assert(must_at(req, 0u64).as_str() == .Some("name"))
+    assert(must_at(req, 1u64).as_str() == .Some("email"))
+    assert(must_at(req, 2u64).as_str() == .Some("role"))
+    assert(must_at(req, 3u64).as_str() == .Some("address"))
+
+    // Unit-only enum derivation
+    let rd = std.json.Doc.parse(OaRole.to_schema_json())?
+    let rroot = rd.root()
+    assert(must_get(rroot, "type").as_str() == .Some("string"))
+    let en = must_get(rroot, "enum")
+    assert(must_at(en, 0u64).as_str() == .Some("Admin"))
+    assert(must_at(en, 1u64).as_str() == .Some("Member"))
+    assert(must_at(en, 2u64).as_str() == .Some("Guest"))
+
+    // Tagged payload enum derivation (oneOf)
+    let cd = std.json.Doc.parse(OaChannel.to_schema_json())?
+    let one_of = must_get(cd.root(), "oneOf")
+    assert(one_of.len() == 3u64)
+    assert(must_get(must_at(one_of, 0u64), "title").as_str() == .Some("Email"))
+    assert(must_at(must_get(must_at(one_of, 0u64), "required"), 0u64).as_str() == .Some("to"))
+    assert(must_get(must_at(one_of, 1u64), "title").as_str() == .Some("Webhook"))
+    assert(must_get(must_at(one_of, 1u64), "required").len() == 1u64)
+    assert(must_get(must_at(one_of, 2u64), "const").as_str() == .Some("Silent"))
+
+    // Built-in Map<str, str> & u64
+    let ud = std.json.Doc.parse(OaUser.to_schema_json())?
+    let uprops = must_get(ud.root(), "properties")
+    assert(must_get(must_get(uprops, "id"), "type").as_str() == .Some("integer"))
+    assert(must_get(must_get(uprops, "id"), "format").as_str() == .Some("int64"))
+    assert(must_get(must_get(uprops, "labels"), "type").as_str() == .Some("object"))
+    assert(must_get(must_get(must_get(uprops, "labels"), "additionalProperties"), "type").as_str() == .Some("string"))
+}
+
+test "phase5 manual Schema builders and modifiers" {
+    let email_schema = Schema.string()
+        .format("email")
+        .min_length(5u64)
+        .max_length(254u64)
+        .description("User contact email")
+
+    let page_schema = Schema.integer().minimum(1).maximum(100)
+
+    let obj = Schema.object_builder()
+        .description("Search filter")
+        .required_prop("email", email_schema)
+        .prop("page", page_schema)
+        .prop("status", Schema.string().enum_values(["open", "closed"]).nullable())
+        .build()
+
+    let d = std.json.Doc.parse(obj.to_json())?
+    let root = d.root()
+    assert(must_get(root, "type").as_str() == .Some("object"))
+    assert(must_get(root, "description").as_str() == .Some("Search filter"))
+    let props = must_get(root, "properties")
+    assert(must_get(must_get(props, "email"), "format").as_str() == .Some("email"))
+    assert(must_get(must_get(props, "email"), "minLength").as_u64() == .Some(5u64))
+    assert(must_get(must_get(props, "page"), "minimum").as_i64() == .Some(1))
+    assert(must_get(must_get(props, "page"), "maximum").as_i64() == .Some(100))
+    assert(must_get(must_get(props, "status"), "anyOf").len() == 2u64)
+    let req = must_get(root, "required")
+    assert(req.len() == 1u64)
+    assert(must_at(req, 0u64).as_str() == .Some("email"))
+}
+
+test "phase5 OpenAPI 3.1 spec generation, Swagger UI, Scalar UI, and zero-overhead router" {
+    assert(pattern_to_openapi_path("/api/v1/users/:id/posts/:post_id") == "/api/v1/users/{id}/posts/{post_id}")
+    assert(pattern_to_openapi_path("/files/*") == "/files/{wildcard}")
+
+    let app = App.new()
+    let _ = app.use_request_id()
+    let _ = app.use_cors(CorsConfig {
+        allow_origins: ["https://docs.example.com"],
+        ..CorsConfig.default()
+    })
+
+    let health_id = app.get("/health", oa_health)?
+    app.doc(health_id, RouteDoc.new().hidden())
+
+    let files_id = app.get("/files/*", oa_files)?
+    app.doc(files_id, RouteDoc.new().summary("Serve static files").tag("Assets"))
+
+    // Grouped routes inheriting tag + security
+    let ids = app.group("/api/v1") { mut api =>
+        api.tag("v1")
+        api.group("/users") { mut users =>
+            users.tag("Users")
+            users.security("ApiKeyAuth")
+            let _ = users.get("", oa_list_users)
+            users.name_last("users.list")
+            let _ = users.post("", oa_create_user)
+            users.name_last("users.create")
+            let _ = users.get("/:id", oa_show_user)
+            users.name_last("users.show")
+            let _ = users.delete("/:id", oa_delete_user)
+            users.name_last("users.delete")
+        }
+    }?
+
+    assert(ids.len() == 4u64)
+    let list_rid = ids[0]
+    let create_rid = ids[1]
+    let show_rid = ids[2]
+    let delete_rid = ids[3]
+
+    app.doc(
+        list_rid,
+        RouteDoc.new()
+            .summary("List users")
+            .description("Returns paginated users")
+            .query_param("limit", "Page size", false, Schema.integer().minimum(1).maximum(100))
+            .response<Vec<OaUser>>(200u16, "List of users"),
+    )
+    app.doc(
+        create_rid,
+        RouteDoc.new()
+            .summary("Create a user")
+            .request_body<OaCreateUser>("New user payload")
+            .response<OaUser>(201u16, "User created")
+            .response_schema(422u16, "Validation failed", Schema.object()),
+    )
+    app.doc(
+        show_rid,
+        RouteDoc.new()
+            .summary("Get user by ID")
+            .tag("Users")
+            .security("BearerAuth")
+            .response<OaUser>(200u16, "User found"),
+    )
+    app.doc(
+        delete_rid,
+        RouteDoc.new()
+            .summary("Delete user")
+            .deprecated()
+            .path_param("id", "Numeric user ID", Schema.integer().minimum(1))
+            .response_empty(204u16, "Deleted"),
+    )
+
+    let mount_res = try app.mount_openapi(OpenApiConfig {
+        title: "Pulse Users API",
+        version: "1.2.0",
+        description: "Blood-native high-performance REST API",
+        spec_path: "/openapi.json",
+        docs_path: "/docs",
+        ui: DocsUi.Swagger,
+        servers: [OpenApiServer { url: "https://api.example.com", description: "Production" }],
+        security_schemes: [
+            ("BearerAuth", SecurityScheme.Bearer { bearer_format: "JWT", description: "JWT token" }),
+            ("ApiKeyAuth", SecurityScheme.ApiKey { name: "X-API-Key", location: ApiKeyLocation.Header, description: "Service API key" }),
+            ("BasicAuth", SecurityScheme.Basic { description: "HTTP Basic" }),
+        ],
+    })
+    assert(mount_res is .Ok(_))
+
+    // Verify router hot path still does 0 buffer copies on normal routes after mounting OpenAPI
+    let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let path_bytes: [u8] = "/api/v1/users/42"
+    let copies_before = std.perf.buffer_copies()
+    for _ in 0u64..1000u64 {
+        let out = app.router.lookup_into(http.Method.Get, path_bytes, mut spans)
+        assert(out is .Found { .. })
+    }
+    let copies_after = std.perf.buffer_copies()
+    assert(copies_after == copies_before)
+
+    let client = test_app(move app)
+
+    // 1. Fetch /openapi.json via Loopback (verifying CORS + RequestID also run on spec endpoint)
+    let spec_res = client.send(
+        TestRequest.get("/openapi.json").header("Origin", "https://docs.example.com"),
+    )?
+    assert(spec_res.status() == 200u16)
+    assert(spec_res.header("Content-Type") == .Some("application/json; charset=utf-8"))
+    assert(spec_res.header("Access-Control-Allow-Origin") == .Some("https://docs.example.com"))
+    assert(spec_res.header("X-Request-ID") is .Some(_))
+
+    let d = std.json.Doc.parse(spec_res.text()?)?
+    let root = d.root()
+    assert(must_get(root, "openapi").as_str() == .Some("3.1.0"))
+    assert(must_get(must_get(root, "info"), "title").as_str() == .Some("Pulse Users API"))
+    assert(must_get(must_get(root, "info"), "version").as_str() == .Some("1.2.0"))
+    assert(must_get(must_at(must_get(root, "servers"), 0u64), "url").as_str() == .Some("https://api.example.com"))
+
+    // Hidden route, /openapi.json, and /docs must NOT appear in `paths`
+    let paths = must_get(root, "paths")
+    assert(paths.get("/health") is .None)
+    assert(paths.get("/openapi.json") is .None)
+    assert(paths.get("/docs") is .None)
+
+    // /api/v1/users has both GET and POST with inherited tags ("v1", "Users") and security ("ApiKeyAuth")
+    let users_item = must_get(paths, "/api/v1/users")
+    let users_get = must_get(users_item, "get")
+    assert(must_get(users_get, "summary").as_str() == .Some("List users"))
+    assert(must_get(users_get, "operationId").as_str() == .Some("users.list"))
+    let utags = must_get(users_get, "tags")
+    assert(utags.len() == 2u64)
+    assert(must_at(utags, 0u64).as_str() == .Some("v1"))
+    assert(must_at(utags, 1u64).as_str() == .Some("Users"))
+    let qparam = must_at(must_get(users_get, "parameters"), 0u64)
+    assert(must_get(qparam, "name").as_str() == .Some("limit"))
+    assert(must_get(qparam, "in").as_str() == .Some("query"))
+    let r200 = must_get(must_get(users_get, "responses"), "200")
+    assert(must_get(must_get(must_get(must_get(r200, "content"), "application/json"), "schema"), "type").as_str() == .Some("array"))
+
+    let users_post = must_get(users_item, "post")
+    let rb = must_get(users_post, "requestBody")
+    assert(must_get(rb, "required").as_bool() == .Some(true))
+    assert(must_get(must_get(must_get(must_get(rb, "content"), "application/json"), "schema"), "type").as_str() == .Some("object"))
+    assert(must_get(must_get(must_get(users_post, "responses"), "201"), "description").as_str() == .Some("User created"))
+
+    // /api/v1/users/{id} GET has auto-extracted path param `id` + deduplicated tag "Users" + 2 security schemes
+    let by_id = must_get(paths, "/api/v1/users/{id}")
+    let user_get = must_get(by_id, "get")
+    assert(must_get(user_get, "tags").len() == 2u64)
+    assert(must_get(user_get, "security").len() == 2u64)
+    let gparams = must_get(user_get, "parameters")
+    assert(gparams.len() == 1u64)
+    let id_p = must_at(gparams, 0u64)
+    assert(must_get(id_p, "name").as_str() == .Some("id"))
+    assert(must_get(id_p, "in").as_str() == .Some("path"))
+    assert(must_get(id_p, "required").as_bool() == .Some(true))
+    assert(must_get(must_get(id_p, "schema"), "type").as_str() == .Some("string"))
+
+    // /api/v1/users/{id} DELETE has deprecated=true and custom integer override for path param `id`
+    let user_del = must_get(by_id, "delete")
+    assert(must_get(user_del, "deprecated").as_bool() == .Some(true))
+    let dparams = must_get(user_del, "parameters")
+    assert(dparams.len() == 1u64)
+    assert(must_get(must_get(must_at(dparams, 0u64), "schema"), "type").as_str() == .Some("integer"))
+    assert(must_get(must_get(must_get(user_del, "responses"), "204"), "description").as_str() == .Some("Deleted"))
+
+    // Wildcard route auto-extracts `wildcard` path parameter
+    let files_get = must_get(must_get(paths, "/files/{wildcard}"), "get")
+    let wp = must_at(must_get(files_get, "parameters"), 0u64)
+    assert(must_get(wp, "name").as_str() == .Some("wildcard"))
+    assert(must_get(wp, "in").as_str() == .Some("path"))
+
+    // Security schemes in components.securitySchemes
+    let schemes = must_get(must_get(root, "components"), "securitySchemes")
+    assert(must_get(must_get(schemes, "BearerAuth"), "type").as_str() == .Some("http"))
+    assert(must_get(must_get(schemes, "BearerAuth"), "scheme").as_str() == .Some("bearer"))
+    assert(must_get(must_get(schemes, "BearerAuth"), "bearerFormat").as_str() == .Some("JWT"))
+    assert(must_get(must_get(schemes, "ApiKeyAuth"), "type").as_str() == .Some("apiKey"))
+    assert(must_get(must_get(schemes, "ApiKeyAuth"), "name").as_str() == .Some("X-API-Key"))
+    assert(must_get(must_get(schemes, "ApiKeyAuth"), "in").as_str() == .Some("header"))
+    assert(must_get(must_get(schemes, "BasicAuth"), "scheme").as_str() == .Some("basic"))
+
+    // 2. Fetch /docs (Swagger UI)
+    let docs_res = client.send(TestRequest.get("/docs"))?
+    assert(docs_res.status() == 200u16)
+    assert(docs_res.header("Content-Type") == .Some("text/html; charset=utf-8"))
+    let html = docs_res.text()?
+    assert(html.contains("SwaggerUIBundle"))
+    assert(html.contains("\"/openapi.json\""))
+    assert(html.contains("Pulse Users API"))
+
+    // 3. Normal route continues working cleanly
+    let show_res = client.send(TestRequest.get("/api/v1/users/99"))?
+    assert(show_res.status() == 200u16)
+    assert(show_res.text()? == "{\"id\":99}")
+
+    // 4. Verify Scalar UI mode on a second app (and XSS escaping of title)
+    let app2 = App.new()
+    let _ = app2.get("/ping", oa_health)?
+    app2.mount_openapi(OpenApiConfig {
+        title: "Scalar <API>",
+        version: "0.1.0",
+        spec_path: "/spec.json",
+        docs_path: "/reference",
+        ui: DocsUi.Scalar,
+    })?
+    let client2 = test_app(move app2)
+    let ref_res = client2.send(TestRequest.get("/reference"))?
+    assert(ref_res.status() == 200u16)
+    assert(ref_res.header("Content-Type") == .Some("text/html; charset=utf-8"))
+    let scalar_html = ref_res.text()?
+    assert(scalar_html.contains("@scalar/api-reference"))
+    assert(scalar_html.contains("data-url=\"/spec.json\""))
+    assert(scalar_html.contains("Scalar &lt;API&gt;"))
+}

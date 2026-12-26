@@ -1,0 +1,1585 @@
+namespace pulse
+
+// ============================================================================
+// Opt-In Zero-Overhead OpenAPI 3.1 & Swagger UI / Scalar (`openapi.blood`)
+//
+// RFC-001 Pillar 1 & Pillar 5:
+// - Zero hot-path cost: all route documentation metadata and cached OpenAPI
+//   payloads live strictly outside `RadixNode` and router dispatch tables.
+// - Pre-serialized once inside `App.mount_openapi(cfg)` so serving `/openapi.json`
+//   and `/docs` does zero runtime reflection or schema serialization.
+// - Supports BOTH compile-time `@derive(pulse.ToSchema)` (via Blood's native
+//   `@deriver` system) AND composable manual `Schema` builders.
+// ============================================================================
+
+priv const ASSET_OPENAPI_SPEC: u8 = 0u8
+priv const ASSET_OPENAPI_DOCS: u8 = 1u8
+
+/// Appends one JSON Schema property entry into `out` (`"name":<schema>`),
+/// injecting `"description"` when `doc` is non-empty and prepending `,` when `comma` is true.
+/// Used by `@derive(pulse.ToSchema)` generated code and manual schema builders.
+pub fn schema_push_field(mut out: std.bytes.Bytes, name: str, schema_json: str, doc: str, comma: bool) {
+    if comma {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    if doc.is_empty() {
+        out.push_str(schema_json)
+    } else {
+        push_schema_with_desc(mut out, schema_json, doc)
+    }
+}
+
+/// Injects `"description":"..."` into a JSON Schema object string (`{...}`) without re-parsing.
+priv fn push_schema_with_desc(mut out: std.bytes.Bytes, schema_json: str, doc: str) {
+    let raw: [u8] = schema_json
+    let n = raw.len()
+    if n >= 2u64 && raw[0] == '{' && raw[n - 1u64] == '}' {
+        // Check if object is empty `{}` vs populated `{...}`
+        let inner = std.text.from_utf8_slice(raw[0..(n - 1u64)]) ?? "{"
+        out.push_str(inner)
+        if n > 2u64 {
+            out.push_byte(',')
+        }
+        out.push_str("\"description\":")
+        std.json.push_str(mut out, doc)
+        out.push_byte('}')
+    } else {
+        out.push_str(schema_json)
+    }
+}
+
+/// Compile-time `@deriver` trait producing an OpenAPI 3.1 / JSON Schema 2020-12 JSON string.
+///
+/// Supports:
+/// - `@derive(pulse.ToSchema)` on structs (recursive nested types, `///` doc comments as
+///   `"description"`, automatic exclusion of `Option<T>` and defaulted fields from `"required"`,
+///   omission of `priv` fields).
+/// - `@derive(pulse.ToSchema)` on enums (unit-only enums -> `{"type":"string","enum":[...]}`,
+///   payload enums -> `{"oneOf":[...]}`).
+/// - `@derive(pulse.ToSchema)` on refined types (delegates to the base type).
+@deriver(
+    derive_to_schema,
+    uses: [
+        std.bytes.Bytes,
+        std.bytes.Bytes.new,
+        std.bytes.Bytes.push_str,
+        std.bytes.Bytes.into_str_lossy,
+        pulse.schema_push_field,
+    ],
+)
+pub trait ToSchema {
+    fn to_schema_json() -> str
+}
+
+// --- Compile-Time `@deriver` Implementation ---
+
+priv fn meta_is_option_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if ty.id >= s.types.len() {
+        return false
+    }
+    match s.types[ty.id] {
+        .Named { def, .. } => {
+            if def.id < s.defs.len() {
+                let info = s.defs[def.id]
+                info.name == "Option" || info.generic_path == "std.Option" || info.path == "std.Option"
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn meta_is_required_field(s: std.meta.Schema, f: std.meta.Field) -> bool {
+    if meta_is_option_ty(s, f.ty) {
+        return false
+    }
+    f.default is std.meta.Default.Required
+}
+
+priv fn meta_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call {
+            callee,
+            type_args: [],
+            has_member: false,
+            member: "",
+            args: args.clone(),
+        },
+    )
+}
+
+priv fn meta_arg_read(e: std.meta.Expr) -> std.meta.CallArg {
+    std.meta.CallArg { convention: std.meta.Convention.Read, value: e }
+}
+
+priv fn meta_arg_inout(e: std.meta.Expr) -> std.meta.CallArg {
+    std.meta.CallArg { convention: std.meta.Convention.Inout, value: e }
+}
+
+priv fn meta_arg_move(e: std.meta.Expr) -> std.meta.CallArg {
+    std.meta.CallArg { convention: std.meta.Convention.Move, value: e }
+}
+
+priv fn meta_str(mut b: std.meta.Builder, value: str) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Str { value: value.clone() })
+}
+
+priv fn meta_bool(mut b: std.meta.Builder, value: bool) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Bool { value })
+}
+
+priv fn meta_local(mut b: std.meta.Builder, name: str) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Local { name: name.clone() })
+}
+
+priv fn meta_push_str(
+    mut b: std.meta.Builder,
+    push_str_def: std.meta.Def,
+    lit: str,
+) -> std.meta.Expr {
+    let loc = meta_local(mut b, "out")
+    let sv = meta_str(mut b, lit)
+    meta_call(mut b, push_str_def, [meta_arg_inout(loc), meta_arg_read(sv)])
+}
+
+/// Compile-time deriver function invoked by `@derive(pulse.ToSchema)`.
+pub fn derive_to_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    if s.target.id >= s.defs.len() || s.uses.len() < 5u64 {
+        return std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "ToSchema deriver internal schema metadata missing",
+        }
+    }
+
+    let bytes_ty_def = s.uses[0]
+    let bytes_new_def = s.uses[1]
+    let push_str_def = s.uses[2]
+    let into_str_def = s.uses[3]
+    let push_field_def = s.uses[4]
+
+    let info = s.defs[s.target.id]
+    let b = std.meta.builder(s)
+    let bytes_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: bytes_ty_def, args: [] })
+
+    match info.shape {
+        .Struct { fields, .. } => {
+            let stmts: Vec<std.meta.Expr> = []
+            let header = std.bytes.Bytes.new()
+            header.push_str("{\"type\":\"object\"")
+            if !info.doc.is_empty() {
+                header.push_str(",\"description\":")
+                std.json.push_str(mut header, info.doc)
+            }
+            header.push_str(",\"properties\":{")
+            stmts.push(meta_push_str(mut b, push_str_def, header.into_str_lossy()))
+
+            let req_names: Vec<str> = []
+            let emitted_any = false
+            for f in fields {
+                if f.private {
+                    continue
+                }
+                let f_schema = std.meta.trait_call_typed(
+                    mut b,
+                    s.trait_def,
+                    "to_schema_json",
+                    [f.ty],
+                    [],
+                )
+                let loc = meta_local(mut b, "out")
+                let fname = meta_str(mut b, f.name)
+                let fdoc = meta_str(mut b, f.doc)
+                let fcomma = meta_bool(mut b, emitted_any)
+                stmts.push(meta_call(
+                    mut b,
+                    push_field_def,
+                    [
+                        meta_arg_inout(loc),
+                        meta_arg_read(fname),
+                        meta_arg_read(f_schema),
+                        meta_arg_read(fdoc),
+                        meta_arg_read(fcomma),
+                    ],
+                ))
+                emitted_any = true
+                if meta_is_required_field(s, f) {
+                    req_names.push(f.name.clone())
+                }
+            }
+
+            let footer = std.bytes.Bytes.new()
+            footer.push_byte('}')
+            if !req_names.is_empty() {
+                footer.push_str(",\"required\":[")
+                for i in 0u64..req_names.len() {
+                    if i > 0u64 {
+                        footer.push_byte(',')
+                    }
+                    std.json.push_str(mut footer, req_names[i])
+                }
+                footer.push_byte(']')
+            }
+            footer.push_byte('}')
+            stmts.push(meta_push_str(mut b, push_str_def, footer.into_str_lossy()))
+
+            let out_move = meta_local(mut b, "out")
+            let tail = meta_call(mut b, into_str_def, [meta_arg_move(out_move)])
+            let blk = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+            let init = meta_call(mut b, bytes_new_def, [])
+            let body = std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.Let {
+                    ty: bytes_ty,
+                    value: init,
+                    name: "out",
+                    body: blk,
+                },
+            )
+            std.meta.emit(
+                b,
+                [std.meta.ImplFn { name: "to_schema_json", overflow: std.meta.OverflowMode.Default, body }],
+            )
+        },
+        .Enum { variants, .. } => {
+            // Check whether every visible variant has zero fields (string enum) or payload variants (oneOf)
+            let all_unit = for v in variants {
+                if !v.private && !v.fields.is_empty() {
+                    break false
+                }
+            } else {
+                true
+            }
+
+            if all_unit {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str("{\"type\":\"string\"")
+                if !info.doc.is_empty() {
+                    buf.push_str(",\"description\":")
+                    std.json.push_str(mut buf, info.doc)
+                }
+                buf.push_str(",\"enum\":[")
+                let first = true
+                for v in variants {
+                    if v.private {
+                        continue
+                    }
+                    if !first {
+                        buf.push_byte(',')
+                    }
+                    std.json.push_str(mut buf, v.name)
+                    first = false
+                }
+                buf.push_str("]}")
+                let body = meta_str(mut b, buf.into_str_lossy())
+                std.meta.emit(
+                    b,
+                    [std.meta.ImplFn { name: "to_schema_json", overflow: std.meta.OverflowMode.Default, body }],
+                )
+            } else {
+                let stmts: Vec<std.meta.Expr> = []
+                let hdr = std.bytes.Bytes.new()
+                hdr.push_str("{\"oneOf\":[")
+                stmts.push(meta_push_str(mut b, push_str_def, hdr.into_str_lossy()))
+
+                let first_var = true
+                for v in variants {
+                    if v.private {
+                        continue
+                    }
+                    let vhdr = std.bytes.Bytes.new()
+                    if !first_var {
+                        vhdr.push_byte(',')
+                    }
+                    first_var = false
+                    if v.fields.is_empty() {
+                        vhdr.push_str("{\"type\":\"string\",\"const\":")
+                        std.json.push_str(mut vhdr, v.name)
+                        if !v.doc.is_empty() {
+                            vhdr.push_str(",\"description\":")
+                            std.json.push_str(mut vhdr, v.doc)
+                        }
+                        vhdr.push_byte('}')
+                        stmts.push(meta_push_str(mut b, push_str_def, vhdr.into_str_lossy()))
+                    } else {
+                        vhdr.push_str("{\"type\":\"object\",\"title\":")
+                        std.json.push_str(mut vhdr, v.name)
+                        if !v.doc.is_empty() {
+                            vhdr.push_str(",\"description\":")
+                            std.json.push_str(mut vhdr, v.doc)
+                        }
+                        vhdr.push_str(",\"properties\":{")
+                        stmts.push(meta_push_str(mut b, push_str_def, vhdr.into_str_lossy()))
+
+                        let vreq: Vec<str> = []
+                        let vf_any = false
+                        for f in v.fields {
+                            if f.private {
+                                continue
+                            }
+                            let f_schema = std.meta.trait_call_typed(
+                                mut b,
+                                s.trait_def,
+                                "to_schema_json",
+                                [f.ty],
+                                [],
+                            )
+                            let loc = meta_local(mut b, "out")
+                            let fname = meta_str(mut b, f.name)
+                            let fdoc = meta_str(mut b, f.doc)
+                            let fcomma = meta_bool(mut b, vf_any)
+                            stmts.push(meta_call(
+                                mut b,
+                                push_field_def,
+                                [
+                                    meta_arg_inout(loc),
+                                    meta_arg_read(fname),
+                                    meta_arg_read(f_schema),
+                                    meta_arg_read(fdoc),
+                                    meta_arg_read(fcomma),
+                                ],
+                            ))
+                            vf_any = true
+                            if meta_is_required_field(s, f) {
+                                vreq.push(f.name.clone())
+                            }
+                        }
+
+                        let vfoot = std.bytes.Bytes.new()
+                        vfoot.push_byte('}')
+                        if !vreq.is_empty() {
+                            vfoot.push_str(",\"required\":[")
+                            for i in 0u64..vreq.len() {
+                                if i > 0u64 {
+                                    vfoot.push_byte(',')
+                                }
+                                std.json.push_str(mut vfoot, vreq[i])
+                            }
+                            vfoot.push_byte(']')
+                        }
+                        vfoot.push_byte('}')
+                        stmts.push(meta_push_str(mut b, push_str_def, vfoot.into_str_lossy()))
+                    }
+                }
+
+                let ftr = std.bytes.Bytes.new()
+                ftr.push_byte(']')
+                if !info.doc.is_empty() {
+                    ftr.push_str(",\"description\":")
+                    std.json.push_str(mut ftr, info.doc)
+                }
+                ftr.push_byte('}')
+                stmts.push(meta_push_str(mut b, push_str_def, ftr.into_str_lossy()))
+
+                let out_move = meta_local(mut b, "out")
+                let tail = meta_call(mut b, into_str_def, [meta_arg_move(out_move)])
+                let blk = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+                let init = meta_call(mut b, bytes_new_def, [])
+                let body = std.meta.push_expr(
+                    mut b,
+                    std.meta.ExprNode.Let {
+                        ty: bytes_ty,
+                        value: init,
+                        name: "out",
+                        body: blk,
+                    },
+                )
+                std.meta.emit(
+                    b,
+                    [std.meta.ImplFn { name: "to_schema_json", overflow: std.meta.OverflowMode.Default, body }],
+                )
+            }
+        },
+        .Refined { refined } => {
+            let body = std.meta.trait_call_typed(
+                mut b,
+                s.trait_def,
+                "to_schema_json",
+                [refined.base],
+                [],
+            )
+            std.meta.emit(
+                b,
+                [std.meta.ImplFn { name: "to_schema_json", overflow: std.meta.OverflowMode.Default, body }],
+            )
+        },
+        _ => std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "ToSchema can only be derived on structs, enums, or refined types",
+        },
+    }
+}
+
+// --- Built-In `ToSchema` Implementations ---
+
+impl ToSchema for bool {
+    fn to_schema_json() -> str {
+        "{\"type\":\"boolean\"}"
+    }
+}
+
+impl ToSchema for u8 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"minimum\":0,\"maximum\":255}"
+    }
+}
+
+impl ToSchema for u16 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535}"
+    }
+}
+
+impl ToSchema for u32 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"format\":\"int32\",\"minimum\":0}"
+    }
+}
+
+impl ToSchema for u64 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"format\":\"int64\",\"minimum\":0}"
+    }
+}
+
+impl ToSchema for i8 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"minimum\":-128,\"maximum\":127}"
+    }
+}
+
+impl ToSchema for i16 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"minimum\":-32768,\"maximum\":32767}"
+    }
+}
+
+impl ToSchema for i32 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"format\":\"int32\"}"
+    }
+}
+
+impl ToSchema for i64 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"integer\",\"format\":\"int64\"}"
+    }
+}
+
+impl ToSchema for f32 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"number\",\"format\":\"float\"}"
+    }
+}
+
+impl ToSchema for f64 {
+    fn to_schema_json() -> str {
+        "{\"type\":\"number\",\"format\":\"double\"}"
+    }
+}
+
+impl ToSchema for str {
+    fn to_schema_json() -> str {
+        "{\"type\":\"string\"}"
+    }
+}
+
+impl ToSchema for () {
+    fn to_schema_json() -> str {
+        "{\"type\":\"null\"}"
+    }
+}
+
+impl<T: ToSchema> ToSchema for Vec<T> {
+    fn to_schema_json() -> str {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"array\",\"items\":")
+        out.push_str(T.to_schema_json())
+        out.push_byte('}')
+        out.into_str_lossy()
+    }
+}
+
+impl<T: ToSchema> ToSchema for Option<T> {
+    fn to_schema_json() -> str {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"anyOf\":[")
+        out.push_str(T.to_schema_json())
+        out.push_str(",{\"type\":\"null\"}]}")
+        out.into_str_lossy()
+    }
+}
+
+impl<T: ToSchema> ToSchema for std.Map<str, T> {
+    fn to_schema_json() -> str {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"object\",\"additionalProperties\":")
+        out.push_str(T.to_schema_json())
+        out.push_byte('}')
+        out.into_str_lossy()
+    }
+}
+
+// --- Composable Manual `Schema` Builder ---
+
+/// Composable JSON Schema 2020-12 / OpenAPI 3.1 schema builder for custom formats,
+/// constraints, external types, or handwritten schemas alongside `@derive(pulse.ToSchema)`.
+pub struct Schema {
+    priv json: str
+}
+
+/// Wraps any pre-formatted JSON Schema string.
+pub fn Schema.raw(json: str) -> Schema {
+    Schema { json: json.clone() }
+}
+
+/// Builds a `Schema` from any type implementing `ToSchema`.
+pub fn Schema.from_type<T: ToSchema>() -> Schema {
+    Schema { json: T.to_schema_json() }
+}
+
+/// String schema (`{"type":"string"}`).
+pub fn Schema.string() -> Schema {
+    Schema { json: "{\"type\":\"string\"}" }
+}
+
+/// Integer schema (`{"type":"integer"}`).
+pub fn Schema.integer() -> Schema {
+    Schema { json: "{\"type\":\"integer\"}" }
+}
+
+/// Floating-point number schema (`{"type":"number"}`).
+pub fn Schema.number() -> Schema {
+    Schema { json: "{\"type\":\"number\"}" }
+}
+
+/// Boolean schema (`{"type":"boolean"}`).
+pub fn Schema.boolean() -> Schema {
+    Schema { json: "{\"type\":\"boolean\"}" }
+}
+
+/// Null schema (`{"type":"null"}`).
+pub fn Schema.null() -> Schema {
+    Schema { json: "{\"type\":\"null\"}" }
+}
+
+/// Array schema (`{"type":"array","items":...}`).
+pub fn Schema.array(item: Schema) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"array\",\"items\":")
+    out.push_str(item.json)
+    out.push_byte('}')
+    Schema { json: out.into_str_lossy() }
+}
+
+/// Empty object schema (`{"type":"object"}`). Chain `.prop(...)` or `.required_prop(...)` to add fields.
+pub fn Schema.object() -> Schema {
+    Schema { json: "{\"type\":\"object\"}" }
+}
+
+/// Creates a `oneOf` union schema.
+pub fn Schema.one_of(variants: Vec<Schema>) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"oneOf\":[")
+    for i in 0u64..variants.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(variants[i].json)
+    }
+    out.push_str("]}")
+    Schema { json: out.into_str_lossy() }
+}
+
+/// Creates an `anyOf` union schema.
+pub fn Schema.any_of(variants: Vec<Schema>) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"anyOf\":[")
+    for i in 0u64..variants.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str(variants[i].json)
+    }
+    out.push_str("]}")
+    Schema { json: out.into_str_lossy() }
+}
+
+/// Returns the OpenAPI 3.1 JSON Schema string.
+pub fn Schema.to_json(s: Schema) -> str {
+    s.json.clone()
+}
+
+/// Wraps `s` as nullable in OpenAPI 3.1 (`{"anyOf":[<s.json>,{"type":"null"}]}`).
+pub fn Schema.nullable(s: Schema) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"anyOf\":[")
+    out.push_str(s.json)
+    out.push_str(",{\"type\":\"null\"}]}")
+    Schema { json: out.into_str_lossy() }
+}
+
+priv fn Schema.with_kv_raw(s: Schema, key: str, raw_val: str) -> Schema {
+    let raw: [u8] = s.json
+    let n = raw.len()
+    if n >= 2u64 && raw[0] == '{' && raw[n - 1u64] == '}' {
+        let out = std.bytes.Bytes.with_capacity(n + key.len() + raw_val.len() + 8u64)
+        let prefix = std.text.from_utf8_slice(raw[0..(n - 1u64)]) ?? "{"
+        out.push_str(prefix)
+        if n > 2u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        out.push_str(raw_val)
+        out.push_byte('}')
+        Schema { json: out.into_str_lossy() }
+    } else {
+        s
+    }
+}
+
+/// Attaches a JSON Schema `"format"` (e.g. `"email"`, `"uuid"`, `"date-time"`).
+pub fn Schema.format(s: Schema, fmt: str) -> Schema {
+    let v = std.bytes.Bytes.new()
+    std.json.push_str(mut v, fmt)
+    s.with_kv_raw("format", v.into_str_lossy())
+}
+
+/// Attaches a human-readable `"description"`.
+pub fn Schema.description(s: Schema, desc: str) -> Schema {
+    let v = std.bytes.Bytes.new()
+    std.json.push_str(mut v, desc)
+    s.with_kv_raw("description", v.into_str_lossy())
+}
+
+/// Attaches a raw JSON `"example"` value (e.g. `"\"alice@example.com\""` or `"42"`).
+pub fn Schema.example_json(s: Schema, example_raw: str) -> Schema {
+    s.with_kv_raw("example", example_raw)
+}
+
+/// Attaches string `"enum"` allowed values.
+pub fn Schema.enum_values(s: Schema, values: Vec<str>) -> Schema {
+    let v = std.bytes.Bytes.new()
+    v.push_byte('[')
+    for i in 0u64..values.len() {
+        if i > 0u64 {
+            v.push_byte(',')
+        }
+        std.json.push_str(mut v, values[i])
+    }
+    v.push_byte(']')
+    s.with_kv_raw("enum", v.into_str_lossy())
+}
+
+/// Attaches `"minimum"` constraint.
+pub fn Schema.minimum(s: Schema, min_val: i64) -> Schema {
+    s.with_kv_raw("minimum", std.text.show(min_val))
+}
+
+/// Attaches `"maximum"` constraint.
+pub fn Schema.maximum(s: Schema, max_val: i64) -> Schema {
+    s.with_kv_raw("maximum", std.text.show(max_val))
+}
+
+/// Attaches `"minLength"` constraint.
+pub fn Schema.min_length(s: Schema, min_len: u64) -> Schema {
+    s.with_kv_raw("minLength", std.text.show(min_len))
+}
+
+/// Attaches `"maxLength"` constraint.
+pub fn Schema.max_length(s: Schema, max_len: u64) -> Schema {
+    s.with_kv_raw("maxLength", std.text.show(max_len))
+}
+
+/// Attaches `"additionalProperties"` schema to an object schema.
+pub fn Schema.additional_properties(s: Schema, value_schema: Schema) -> Schema {
+    s.with_kv_raw("additionalProperties", value_schema.json)
+}
+
+/// Builder for manual object schemas with named optional and required properties.
+pub struct ObjectSchemaBuilder {
+    priv desc: str = ""
+    priv props: Vec<(str, str)> = []
+    priv required: Vec<str> = []
+}
+
+/// Starts a structured object schema builder.
+pub fn Schema.object_builder() -> ObjectSchemaBuilder {
+    ObjectSchemaBuilder {}
+}
+
+/// Sets the object schema `"description"`.
+pub fn ObjectSchemaBuilder.description(move b: ObjectSchemaBuilder, desc: str) -> ObjectSchemaBuilder {
+    ObjectSchemaBuilder { desc: desc.clone(), ..b }
+}
+
+/// Adds an optional property to the object schema.
+pub fn ObjectSchemaBuilder.prop(move b: ObjectSchemaBuilder, name: str, schema: Schema) -> ObjectSchemaBuilder {
+    b.props.push((name.clone(), schema.json.clone()))
+    move b
+}
+
+/// Adds a required property to the object schema.
+pub fn ObjectSchemaBuilder.required_prop(move b: ObjectSchemaBuilder, name: str, schema: Schema) -> ObjectSchemaBuilder {
+    b.props.push((name.clone(), schema.json.clone()))
+    b.required.push(name.clone())
+    move b
+}
+
+/// Finalizes the object schema into a `Schema`.
+pub fn ObjectSchemaBuilder.build(b: ObjectSchemaBuilder) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"object\"")
+    if !b.desc.is_empty() {
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, b.desc)
+    }
+    out.push_str(",\"properties\":{")
+    for i in 0u64..b.props.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, b.props[i].0)
+        out.push_byte(':')
+        out.push_str(b.props[i].1)
+    }
+    out.push_byte('}')
+    if !b.required.is_empty() {
+        out.push_str(",\"required\":[")
+        for i in 0u64..b.required.len() {
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, b.required[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    Schema { json: out.into_str_lossy() }
+}
+
+// --- Route OpenAPI Metadata Models & Fluent Builders ---
+
+/// OpenAPI parameter location (`in`).
+@derive(Eq, Show, Copy)
+pub enum ParamIn {
+    Path
+    Query
+    Header
+    Cookie
+}
+
+priv fn ParamIn.as_str(loc: ParamIn) -> str {
+    match loc {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+/// OpenAPI operation parameter specification.
+pub struct ParamDoc {
+    pub name: str
+    pub location: ParamIn
+    pub description: str = ""
+    pub required: bool = false
+    pub schema_json: str = "{\"type\":\"string\"}"
+}
+
+/// OpenAPI `requestBody` specification.
+pub struct RequestBodyDoc {
+    pub content_type: str = "application/json"
+    pub description: str = ""
+    pub required: bool = true
+    pub schema_json: str
+}
+
+/// OpenAPI response specification for a status code.
+pub struct ResponseDoc {
+    pub status: u16
+    pub description: str
+    pub content_type: str = "application/json"
+    pub schema_json: Option<str> = .None
+}
+
+/// Opt-in OpenAPI operation metadata attached to a registered route (stored strictly outside the router).
+pub struct RouteDoc {
+    pub summary: str = ""
+    pub description: str = ""
+    pub operation_id: str = ""
+    pub tags: Vec<str> = []
+    pub deprecated: bool = false
+    pub request_body: Option<RequestBodyDoc> = .None
+    pub responses: Vec<ResponseDoc> = []
+    pub parameters: Vec<ParamDoc> = []
+    pub security: Vec<str> = []
+    pub hidden: bool = false
+}
+
+/// Creates an empty `RouteDoc` builder.
+pub fn RouteDoc.new() -> RouteDoc {
+    RouteDoc {}
+}
+
+/// Sets the operation `summary`.
+pub fn RouteDoc.summary(move d: RouteDoc, summary: str) -> RouteDoc {
+    RouteDoc { summary: summary.clone(), ..d }
+}
+
+/// Sets the operation `description`.
+pub fn RouteDoc.description(move d: RouteDoc, description: str) -> RouteDoc {
+    RouteDoc { description: description.clone(), ..d }
+}
+
+/// Sets the operation `operationId`.
+pub fn RouteDoc.operation_id(move d: RouteDoc, op_id: str) -> RouteDoc {
+    RouteDoc { operation_id: op_id.clone(), ..d }
+}
+
+/// Adds an OpenAPI tag to the operation.
+pub fn RouteDoc.tag(move d: RouteDoc, tag_name: str) -> RouteDoc {
+    if !d.tags.contains(tag_name) {
+        d.tags.push(tag_name.clone())
+    }
+    move d
+}
+
+/// Marks the operation as deprecated.
+pub fn RouteDoc.deprecated(move d: RouteDoc) -> RouteDoc {
+    RouteDoc { deprecated: true, ..d }
+}
+
+/// Excludes this route from the generated OpenAPI specification.
+pub fn RouteDoc.hidden(move d: RouteDoc) -> RouteDoc {
+    RouteDoc { hidden: true, ..d }
+}
+
+/// Attaches a typed JSON `requestBody` derived from `T: ToSchema`.
+pub fn RouteDoc.request_body<T: ToSchema>(
+    move d: RouteDoc,
+    description: str = "",
+    required: bool = true,
+) -> RouteDoc {
+    RouteDoc {
+        request_body: .Some(RequestBodyDoc {
+            content_type: "application/json",
+            description: description.clone(),
+            required,
+            schema_json: T.to_schema_json(),
+        }),
+        ..d
+    }
+}
+
+/// Attaches a custom `Schema` `requestBody`.
+pub fn RouteDoc.request_body_schema(
+    move d: RouteDoc,
+    schema: Schema,
+    description: str = "",
+    required: bool = true,
+    content_type: str = "application/json",
+) -> RouteDoc {
+    RouteDoc {
+        request_body: .Some(RequestBodyDoc {
+            content_type: content_type.clone(),
+            description: description.clone(),
+            required,
+            schema_json: schema.json.clone(),
+        }),
+        ..d
+    }
+}
+
+/// Appends a typed JSON response for `status` derived from `T: ToSchema`.
+pub fn RouteDoc.response<T: ToSchema>(move d: RouteDoc, status: u16, description: str) -> RouteDoc {
+    d.responses.push(ResponseDoc {
+        status,
+        description: description.clone(),
+        content_type: "application/json",
+        schema_json: .Some(T.to_schema_json()),
+    })
+    move d
+}
+
+/// Appends a custom `Schema` response for `status`.
+pub fn RouteDoc.response_schema(
+    move d: RouteDoc,
+    status: u16,
+    description: str,
+    schema: Schema,
+    content_type: str = "application/json",
+) -> RouteDoc {
+    d.responses.push(ResponseDoc {
+        status,
+        description: description.clone(),
+        content_type: content_type.clone(),
+        schema_json: .Some(schema.json.clone()),
+    })
+    move d
+}
+
+/// Appends a bodiless response (e.g. `204 No Content`) for `status`.
+pub fn RouteDoc.response_empty(move d: RouteDoc, status: u16, description: str) -> RouteDoc {
+    d.responses.push(ResponseDoc {
+        status,
+        description: description.clone(),
+        content_type: "application/json",
+        schema_json: .None,
+    })
+    move d
+}
+
+/// Appends a documented query parameter.
+pub fn RouteDoc.query_param(
+    move d: RouteDoc,
+    name: str,
+    description: str = "",
+    required: bool = false,
+    schema: Schema = Schema.string(),
+) -> RouteDoc {
+    d.parameters.push(ParamDoc {
+        name: name.clone(),
+        location: ParamIn.Query,
+        description: description.clone(),
+        required,
+        schema_json: schema.json.clone(),
+    })
+    move d
+}
+
+/// Appends a documented header parameter.
+pub fn RouteDoc.header_param(
+    move d: RouteDoc,
+    name: str,
+    description: str = "",
+    required: bool = false,
+    schema: Schema = Schema.string(),
+) -> RouteDoc {
+    d.parameters.push(ParamDoc {
+        name: name.clone(),
+        location: ParamIn.Header,
+        description: description.clone(),
+        required,
+        schema_json: schema.json.clone(),
+    })
+    move d
+}
+
+/// Overrides the auto-extracted path parameter schema or description for `name`.
+pub fn RouteDoc.path_param(
+    move d: RouteDoc,
+    name: str,
+    description: str = "",
+    schema: Schema = Schema.string(),
+) -> RouteDoc {
+    d.parameters.push(ParamDoc {
+        name: name.clone(),
+        location: ParamIn.Path,
+        description: description.clone(),
+        required: true,
+        schema_json: schema.json.clone(),
+    })
+    move d
+}
+
+/// Attaches a security scheme name (matching a key in `OpenApiConfig.security_schemes`).
+pub fn RouteDoc.security(move d: RouteDoc, scheme: str) -> RouteDoc {
+    if !d.security.contains(scheme) {
+        d.security.push(scheme.clone())
+    }
+    move d
+}
+
+// --- OpenAPI Security Schemes, Servers, UI & Config ---
+
+/// OpenAPI `apiKey` parameter location.
+@derive(Eq, Show, Copy)
+pub enum ApiKeyLocation {
+    Header
+    Query
+    Cookie
+}
+
+priv fn ApiKeyLocation.as_str(loc: ApiKeyLocation) -> str {
+    match loc {
+        .Header => "header",
+        .Query => "query",
+        .Cookie => "cookie",
+    }
+}
+
+/// OpenAPI 3.1 `components.securitySchemes` definitions.
+pub enum SecurityScheme {
+    Bearer { bearer_format: str = "JWT", description: str = "" }
+    ApiKey { name: str, location: ApiKeyLocation = ApiKeyLocation.Header, description: str = "" }
+    Basic { description: str = "" }
+}
+
+/// Interactive API documentation UI served at `OpenApiConfig.docs_path`.
+@derive(Eq, Show, Copy)
+pub enum DocsUi {
+    /// Swagger UI 5 HTML page wired to `spec_path`.
+    Swagger
+    /// Scalar API Reference HTML page wired to `spec_path`.
+    Scalar
+    /// Serve only `spec_path` JSON with no interactive HTML page.
+    None
+}
+
+/// OpenAPI server entry (`servers[]`).
+pub struct OpenApiServer {
+    pub url: str
+    pub description: str = ""
+}
+
+/// Configuration for `App.mount_openapi(cfg)` and `App.build_openapi_json(cfg)`.
+pub struct OpenApiConfig {
+    pub title: str = "pulse API"
+    pub version: str = "0.1.0"
+    pub description: str = ""
+    pub spec_path: str = "/openapi.json"
+    pub docs_path: str = "/docs"
+    pub ui: DocsUi = DocsUi.Swagger
+    pub servers: Vec<OpenApiServer> = []
+    pub security_schemes: Vec<(str, SecurityScheme)> = []
+}
+
+/// Pre-serialized, immutable OpenAPI cache stored on `App` outside the router.
+priv struct OpenApiCache {
+    spec_path: str
+    docs_path: str
+    spec_json: str
+    docs_html: str
+}
+
+// --- Path Pattern Conversion & Parameter Auto-Extraction ---
+
+/// Converts a `pulse` route pattern (`/users/:id/files/*`) into an OpenAPI 3.1 path
+/// template (`/users/{id}/files/{wildcard}`).
+pub fn pattern_to_openapi_path(pattern: str) -> str {
+    let raw: [u8] = pattern
+    let n = raw.len()
+    if n == 0u64 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == ':' && (i == 0u64 || raw[i - 1u64] == '/') {
+            i += 1u64
+            let start = i
+            while i < n && raw[i] != '/' {
+                i += 1u64
+            }
+            out.push_byte('{')
+            if i > start {
+                let name = std.text.from_utf8_slice(raw[start..i]) ?? "param"
+                out.push_str(name)
+            } else {
+                out.push_str("param")
+            }
+            out.push_byte('}')
+        } else if b == '*' && (i == 0u64 || raw[i - 1u64] == '/') {
+            i += 1u64
+            let start = i
+            while i < n && raw[i] != '/' {
+                i += 1u64
+            }
+            out.push_byte('{')
+            if i > start {
+                let wname = std.text.from_utf8_slice(raw[start..i]) ?? "wildcard"
+                out.push_str(wname)
+            } else {
+                out.push_str("wildcard")
+            }
+            out.push_byte('}')
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Extracts all path parameter names (`:name` and `*`) from a `pulse` route pattern in order.
+pub fn extract_path_params(pattern: str) -> Vec<str> {
+    let raw: [u8] = pattern
+    let n = raw.len()
+    let params: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == ':' && (i == 0u64 || raw[i - 1u64] == '/') {
+            i += 1u64
+            let start = i
+            while i < n && raw[i] != '/' {
+                i += 1u64
+            }
+            if i > start {
+                let name = std.text.from_utf8_slice(raw[start..i]) ?? "param"
+                params.push(name.clone())
+            }
+        } else if b == '*' && (i == 0u64 || raw[i - 1u64] == '/') {
+            i += 1u64
+            let start = i
+            while i < n && raw[i] != '/' {
+                i += 1u64
+            }
+            if i > start {
+                let wname = std.text.from_utf8_slice(raw[start..i]) ?? "wildcard"
+                params.push(wname.clone())
+            } else {
+                params.push("wildcard")
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    params
+}
+
+priv fn openapi_method_key(m: http.Method) -> Option<str> {
+    match m {
+        .Get => .Some("get"),
+        .Post => .Some("post"),
+        .Put => .Some("put"),
+        .Patch => .Some("patch"),
+        .Delete => .Some("delete"),
+        .Head => .Some("head"),
+        .Options => .Some("options"),
+        .Trace => .Some("trace"),
+        _ => .None,
+    }
+}
+
+priv fn push_unique_strs(mut dst: Vec<str>, src: [str]) {
+    for item in src {
+        if !dst.contains(item) {
+            dst.push(item.clone())
+        }
+    }
+}
+
+priv fn has_custom_path_param(params: [ParamDoc], name: str) -> bool {
+    for p in params {
+        if p.location is .Path && p.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_operation_json(
+    mut out: std.bytes.Bytes,
+    info: RouteInfo,
+    doc_opt: Option<RouteDoc>,
+) {
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => RouteDoc.new(),
+    }
+
+    out.push_byte('{')
+    let wrote = false
+
+    // Merged tags (group tags first, then route-specific tags, deduplicated)
+    let tags: Vec<str> = []
+    push_unique_strs(mut tags, info.tags.view_of())
+    push_unique_strs(mut tags, doc.tags.view_of())
+    if !tags.is_empty() {
+        out.push_str("\"tags\":[")
+        for i in 0u64..tags.len() {
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            std.json.push_str(mut out, tags[i])
+        }
+        out.push_byte(']')
+        wrote = true
+    }
+
+    if !doc.summary.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"summary\":")
+        std.json.push_str(mut out, doc.summary)
+        wrote = true
+    }
+
+    if !doc.description.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"description\":")
+        std.json.push_str(mut out, doc.description)
+        wrote = true
+    }
+
+    let op_id = if !doc.operation_id.is_empty() {
+        doc.operation_id.clone()
+    } else if !info.name.is_empty() {
+        info.name.clone()
+    } else {
+        ""
+    }
+    if !op_id.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"operationId\":")
+        std.json.push_str(mut out, op_id)
+        wrote = true
+    }
+
+    if doc.deprecated {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"deprecated\":true")
+        wrote = true
+    }
+
+    // Parameters: auto-extracted path params (unless overridden) + explicit RouteDoc params
+    let auto_path_params = extract_path_params(info.pattern)
+    let total_params = doc.parameters.len()
+    let extra_auto: Vec<str> = []
+    for pname in auto_path_params {
+        if !has_custom_path_param(doc.parameters.view_of(), pname) {
+            extra_auto.push(pname.clone())
+        }
+    }
+    if total_params > 0u64 || !extra_auto.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"parameters\":[")
+        let pfirst = true
+        for pname in extra_auto {
+            if !pfirst { out.push_byte(',') }
+            pfirst = false
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, pname)
+            out.push_str(",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}")
+        }
+        for p in doc.parameters {
+            if !pfirst { out.push_byte(',') }
+            pfirst = false
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, p.name)
+            out.push_str(",\"in\":")
+            std.json.push_str(mut out, p.location.as_str())
+            if !p.description.is_empty() {
+                out.push_str(",\"description\":")
+                std.json.push_str(mut out, p.description)
+            }
+            out.push_str(",\"required\":")
+            out.push_str(if p.required || (p.location is .Path) { "true" } else { "false" })
+            out.push_str(",\"schema\":")
+            out.push_str(p.schema_json)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        wrote = true
+    }
+
+    // Request body
+    if doc.request_body is .Some(rb) {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"requestBody\":{")
+        if !rb.description.is_empty() {
+            out.push_str("\"description\":")
+            std.json.push_str(mut out, rb.description)
+            out.push_byte(',')
+        }
+        out.push_str("\"required\":")
+        out.push_str(if rb.required { "true" } else { "false" })
+        out.push_str(",\"content\":{")
+        std.json.push_str(mut out, rb.content_type)
+        out.push_str(":{\"schema\":")
+        out.push_str(rb.schema_json)
+        out.push_str("}}}")
+        wrote = true
+    }
+
+    // Security (merged group security + route security)
+    let sec: Vec<str> = []
+    push_unique_strs(mut sec, info.security.view_of())
+    push_unique_strs(mut sec, doc.security.view_of())
+    if !sec.is_empty() {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"security\":[")
+        for i in 0u64..sec.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_byte('{')
+            std.json.push_str(mut out, sec[i])
+            out.push_str(":[]}")
+        }
+        out.push_byte(']')
+        wrote = true
+    }
+
+    // Responses (OpenAPI 3.1 requires `responses` on every operation; default to 200 OK if unspecified)
+    if wrote { out.push_byte(',') }
+    out.push_str("\"responses\":{")
+    if doc.responses.is_empty() {
+        out.push_str("\"200\":{\"description\":\"OK\"}")
+    } else {
+        for i in 0u64..doc.responses.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let r = doc.responses[i]
+            let code_str = std.text.show(r.status)
+            std.json.push_str(mut out, code_str)
+            out.push_str(":{\"description\":")
+            std.json.push_str(mut out, r.description)
+            if r.schema_json is .Some(sj) {
+                out.push_str(",\"content\":{")
+                std.json.push_str(mut out, r.content_type)
+                out.push_str(":{\"schema\":")
+                out.push_str(sj)
+                out.push_str("}}")
+            }
+            out.push_byte('}')
+        }
+    }
+    out.push_str("}}")
+}
+
+priv fn push_security_scheme_json(mut out: std.bytes.Bytes, scheme: SecurityScheme) {
+    match scheme {
+        .Bearer { bearer_format, description } => {
+            out.push_str("{\"type\":\"http\",\"scheme\":\"bearer\"")
+            if !bearer_format.is_empty() {
+                out.push_str(",\"bearerFormat\":")
+                std.json.push_str(mut out, bearer_format)
+            }
+            if !description.is_empty() {
+                out.push_str(",\"description\":")
+                std.json.push_str(mut out, description)
+            }
+            out.push_byte('}')
+        },
+        .ApiKey { name, location, description } => {
+            out.push_str("{\"type\":\"apiKey\",\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_str(",\"in\":")
+            std.json.push_str(mut out, location.as_str())
+            if !description.is_empty() {
+                out.push_str(",\"description\":")
+                std.json.push_str(mut out, description)
+            }
+            out.push_byte('}')
+        },
+        .Basic { description } => {
+            out.push_str("{\"type\":\"http\",\"scheme\":\"basic\"")
+            if !description.is_empty() {
+                out.push_str(",\"description\":")
+                std.json.push_str(mut out, description)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Serializes the full OpenAPI 3.1.0 JSON document for `routes` and their side-table `route_docs`.
+/// Intended to be called once during `App.mount_openapi(cfg)` so serving `/openapi.json` is O(1).
+pub fn build_openapi_document(
+    routes: [RouteInfo],
+    route_docs: [Option<RouteDoc>],
+    cfg: OpenApiConfig,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":")
+    std.json.push_str(mut out, cfg.title)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, cfg.version)
+    if !cfg.description.is_empty() {
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, cfg.description)
+    }
+    out.push_byte('}')
+
+    if !cfg.servers.is_empty() {
+        out.push_str(",\"servers\":[")
+        for i in 0u64..cfg.servers.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str("{\"url\":")
+            std.json.push_str(mut out, cfg.servers[i].url)
+            if !cfg.servers[i].description.is_empty() {
+                out.push_str(",\"description\":")
+                std.json.push_str(mut out, cfg.servers[i].description)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    // Group visible route indices by OpenAPI path template while preserving registration order
+    let path_keys: Vec<str> = []
+    let path_groups: Vec<Vec<u64>> = []
+    for i in 0u64..routes.len() {
+        let info = routes[i]
+        if info.pattern == cfg.spec_path || info.pattern == cfg.docs_path {
+            continue
+        }
+        if openapi_method_key(info.method) is .None {
+            continue
+        }
+        if i < route_docs.len() {
+            if route_docs[i] is .Some(d) {
+                if d.hidden {
+                    continue
+                }
+            }
+        }
+        let oa_path = pattern_to_openapi_path(info.pattern)
+        let found: Option<u64> = .None
+        for k in 0u64..path_keys.len() {
+            if path_keys[k] == oa_path {
+                found = .Some(k)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => {
+                path_groups[idx].push(i)
+            },
+            .None => {
+                path_keys.push(move oa_path)
+                path_groups.push([i])
+            },
+        }
+    }
+
+    out.push_str(",\"paths\":{")
+    for p in 0u64..path_keys.len() {
+        if p > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, path_keys[p])
+        out.push_str(":{")
+        let grp = path_groups[p]
+        let first_op = true
+        for j in 0u64..grp.len() {
+            let ridx = grp[j]
+            let info = routes[ridx]
+            if openapi_method_key(info.method) is .Some(mkey) {
+                if !first_op { out.push_byte(',') }
+                first_op = false
+                std.json.push_str(mut out, mkey)
+                out.push_byte(':')
+                let doc_opt: Option<RouteDoc> = if ridx < route_docs.len() { route_docs[ridx] } else { .None }
+                push_operation_json(mut out, info, doc_opt)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+
+    if !cfg.security_schemes.is_empty() {
+        out.push_str(",\"components\":{\"securitySchemes\":{")
+        for i in 0u64..cfg.security_schemes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            std.json.push_str(mut out, cfg.security_schemes[i].0)
+            out.push_byte(':')
+            push_security_scheme_json(mut out, cfg.security_schemes[i].1)
+        }
+        out.push_str("}}")
+    }
+
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// --- Swagger UI & Scalar HTML Renderers (XSS-safe HTML/JSON escaping) ---
+
+priv fn html_escape(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for b in raw {
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Renders a clean Swagger UI 5 HTML page wired to `spec_path`.
+pub fn render_swagger_ui_html(title: str, spec_path: str) -> str {
+    let safe_title = html_escape(title)
+    let spec_js = std.bytes.Bytes.new()
+    std.json.push_str(mut spec_js, spec_path)
+    let spec_lit = spec_js.into_str_lossy()
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n")
+    out.push_str("  <meta charset=\"utf-8\">\n")
+    out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push_str("  <title>")
+    out.push_str(safe_title)
+    out.push_str(" — Swagger UI</title>\n")
+    out.push_str("  <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\">\n")
+    out.push_str("  <style>html,body{margin:0;padding:0;background:#fafafa}</style>\n")
+    out.push_str("</head>\n<body>\n")
+    out.push_str("  <div id=\"swagger-ui\"></div>\n")
+    out.push_str("  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n")
+    out.push_str("  <script>\n")
+    out.push_str("    window.onload = function() {\n")
+    out.push_str("      SwaggerUIBundle({ url: ")
+    out.push_str(spec_lit)
+    out.push_str(", dom_id: '#swagger-ui', deepLinking: true, presets: [SwaggerUIBundle.presets.apis] });\n")
+    out.push_str("    };\n")
+    out.push_str("  </script>\n")
+    out.push_str("</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+/// Renders a clean Scalar API Reference HTML page wired to `spec_path`.
+pub fn render_scalar_html(title: str, spec_path: str) -> str {
+    let safe_title = html_escape(title)
+    let safe_url = html_escape(spec_path)
+
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n")
+    out.push_str("  <meta charset=\"utf-8\">\n")
+    out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push_str("  <title>")
+    out.push_str(safe_title)
+    out.push_str(" — API Reference</title>\n")
+    out.push_str("</head>\n<body>\n")
+    out.push_str("  <script id=\"api-reference\" data-url=\"")
+    out.push_str(safe_url)
+    out.push_str("\"></script>\n")
+    out.push_str("  <script src=\"https://cdn.jsdelivr.net/npm/@scalar/api-reference\"></script>\n")
+    out.push_str("</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+/// Serves a pre-cached OpenAPI spec JSON or Swagger/Scalar HTML page in O(1).
+priv fn serve_openapi_asset(cache: Option<OpenApiCache>, kind: u8) -> Result<Response, HttpError> {
+    match cache {
+        .Some(c) => {
+            if kind == ASSET_OPENAPI_SPEC {
+                .Ok(
+                    Response.text(200u16, c.spec_json.clone())
+                        .with_content_type("application/json; charset=utf-8")
+                        .with_header("Cache-Control", "public, max-age=60"),
+                )
+            } else {
+                .Ok(
+                    Response.html(200u16, c.docs_html.clone())
+                        .with_header("Cache-Control", "public, max-age=60"),
+                )
+            }
+        },
+        .None => .Err(HttpError.not_found("openapi not mounted")),
+    }
+}
