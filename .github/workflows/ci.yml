@@ -45,8 +45,11 @@ jobs:
       - name: Run Blood style & pub-doc check
         run: python3 scripts/style-check.py
 
-      - name: Fetch locked dependencies (blood pkg fetch --frozen)
-        run: blood pkg fetch --frozen
+      - name: Fetch & verify locked dependencies (package.lock immutable)
+        run: |
+          blood pkg fetch
+          blood pkg fetch --frozen
+          git diff --exit-code package.lock
 
       - name: Typecheck & ownership verification (blood check)
         run: blood check
@@ -111,8 +114,11 @@ jobs:
       - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
         run: bash scripts/install-blood.sh
 
-      - name: Fetch locked dependencies (blood pkg fetch --frozen)
-        run: blood pkg fetch --frozen
+      - name: Fetch & verify locked dependencies (package.lock immutable)
+        run: |
+          blood pkg fetch
+          blood pkg fetch --frozen
+          git diff --exit-code package.lock
 
       - name: Run full uncached test suite (${{ matrix.label }})
         env:
@@ -150,8 +156,11 @@ jobs:
       - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
         run: bash scripts/install-blood.sh
 
-      - name: Fetch locked dependencies (blood pkg fetch --frozen)
-        run: blood pkg fetch --frozen
+      - name: Fetch & verify locked dependencies (package.lock immutable)
+        run: |
+          blood pkg fetch
+          blood pkg fetch --frozen
+          git diff --exit-code package.lock
 
       - name: Run test suite under --${{ matrix.sanitizer }}
         env:

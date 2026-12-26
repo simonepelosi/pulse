@@ -51,8 +51,8 @@ Every PR and push to `main` must pass all GitHub Actions gates (`.github/workflo
 bash scripts/security-audit.sh
 python3 scripts/style-check.py
 
-# 2. Verify locked deps, typecheck, soundness lint & reachability coverage gate (>= 80%, 0 dead priv)
-blood pkg fetch --frozen
+# 2. Fetch & verify locked deps, typecheck, soundness lint & reachability coverage gate (>= 80%, 0 dead priv)
+blood pkg fetch && blood pkg fetch --frozen
 blood check
 blood lint
 python3 scripts/coverage-gate.py --min-symbol-coverage 80.0
