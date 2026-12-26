@@ -1,0 +1,195 @@
+namespace pulse
+
+/// Constant-time string comparison delegating directly to `std.crypto.ct_eq`.
+/// Safe against timing side-channels when verifying passwords, API keys, and bearer tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
+/// Configuration for HTTP Basic Authentication middleware (`RFC 7617`).
+pub struct BasicAuthConfig {
+    pub realm: str = "Restricted"
+    pub validator: Option<fn(str, str) -> bool> = .None
+    pub expected_user: str = ""
+    pub expected_pass: str = ""
+    pub context_key: str = "auth_user"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `BasicAuthConfig` (rejects all requests until a validator or credentials are configured).
+pub fn BasicAuthConfig.default() -> BasicAuthConfig {
+    BasicAuthConfig {}
+}
+
+/// Builds a `BasicAuthConfig` checking static `(user, pass)` in constant time (`std.crypto.ct_eq`).
+pub fn BasicAuthConfig.with_credentials(user: str, pass: str, realm: str = "Restricted") -> BasicAuthConfig {
+    BasicAuthConfig {
+        realm: realm.clone(),
+        expected_user: user.clone(),
+        expected_pass: pass.clone(),
+    }
+}
+
+/// Builds a `BasicAuthConfig` with a custom credential validator callback.
+pub fn BasicAuthConfig.with_validator(
+    validator: fn(str, str) -> bool,
+    realm: str = "Restricted",
+) -> BasicAuthConfig {
+    BasicAuthConfig {
+        realm: realm.clone(),
+        validator: .Some(validator),
+    }
+}
+
+priv fn basic_auth_challenge(realm: str) -> str {
+    let clean = realm.replace("\"", "")
+    "Basic realm=\"$clean\""
+}
+
+/// Validates HTTP Basic Authentication and stores the authenticated username in `Context`.
+pub fn basic_auth_check(cfg: BasicAuthConfig, mut c: Context) fails { HttpError } {
+    let challenge = basic_auth_challenge(cfg.realm)
+    let .Some(auth) = c.header("Authorization") else {
+        fail HttpError.unauthorized("missing authorization header").with_www_authenticate(challenge)
+    }
+    let raw: [u8] = auth
+    if raw.len() < 7u64 {
+        fail HttpError.unauthorized("invalid authorization header").with_www_authenticate(challenge)
+    }
+    let scheme = std.text.from_utf8_lossy(raw[0..6])
+    if !eq_ascii_icase(scheme, "Basic ") {
+        fail HttpError.unauthorized("unsupported authorization scheme").with_www_authenticate(challenge)
+    }
+    let b64 = std.text.from_utf8_lossy(raw[6..raw.len()]).trim()
+    let decoded_bytes = try {
+        std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail HttpError.unauthorized("malformed basic credentials")
+            .with_www_authenticate(challenge),
+    }
+    let decoded = try {
+        std.text.from_utf8_slice(decoded_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail HttpError.unauthorized("non-UTF-8 basic credentials")
+            .with_www_authenticate(challenge),
+    }
+    let dbytes: [u8] = decoded
+    let colon = std.bytes.find_byte(dbytes, 0u64, dbytes.len(), ':')
+    if colon >= dbytes.len() {
+        fail HttpError.unauthorized("malformed basic credentials").with_www_authenticate(challenge)
+    }
+    let user = std.text.from_utf8_lossy(dbytes[0..colon])
+    let pass = std.text.from_utf8_lossy(dbytes[(colon + 1u64)..dbytes.len()])
+
+    let valid = match cfg.validator {
+        .Some(vfn) => vfn(user, pass),
+        .None => !cfg.expected_user.is_empty()
+            && constant_time_eq(user, cfg.expected_user)
+            && constant_time_eq(pass, cfg.expected_pass),
+    }
+    if !valid {
+        fail HttpError.unauthorized("invalid credentials").with_www_authenticate(challenge)
+    }
+    if !cfg.context_key.is_empty() {
+        c.set(cfg.context_key, user)
+    }
+}
+
+/// Where `KeyAuth` extracts the API key / bearer token from the incoming request.
+@derive(Eq, Show)
+pub enum KeyLookup {
+    /// Read from header `name`, optionally stripping `prefix` (e.g. `Header { name: "Authorization", prefix: "Bearer " }`).
+    Header { name: str, prefix: str = "" }
+    /// Read from URL query parameter `name`.
+    Query { name: str }
+    /// Read from request cookie `name`.
+    Cookie { name: str }
+}
+
+/// Configuration for `KeyAuth` middleware (header, query, or cookie lookup + constant-time validation).
+pub struct KeyAuthConfig {
+    pub lookup: KeyLookup = KeyLookup.Header { name: "X-API-Key", prefix: "" }
+    pub validator: Option<fn(str) -> bool> = .None
+    pub expected_key: str = ""
+    pub auth_scheme: str = "ApiKey"
+    pub context_key: str = "auth_key"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `KeyAuthConfig` (looks up `X-API-Key` header; fails closed until key/validator is set).
+pub fn KeyAuthConfig.default() -> KeyAuthConfig {
+    KeyAuthConfig {}
+}
+
+/// Builds a `KeyAuthConfig` comparing against `expected_key` in constant time (`std.crypto.ct_eq`).
+pub fn KeyAuthConfig.with_key(
+    expected_key: str,
+    lookup: KeyLookup = KeyLookup.Header { name: "X-API-Key", prefix: "" },
+) -> KeyAuthConfig {
+    KeyAuthConfig {
+        lookup: lookup.clone(),
+        expected_key: expected_key.clone(),
+    }
+}
+
+/// Builds a `KeyAuthConfig` using a custom validator function.
+pub fn KeyAuthConfig.with_validator(
+    validator: fn(str) -> bool,
+    lookup: KeyLookup = KeyLookup.Header { name: "X-API-Key", prefix: "" },
+) -> KeyAuthConfig {
+    KeyAuthConfig {
+        lookup: lookup.clone(),
+        validator: .Some(validator),
+    }
+}
+
+priv fn extract_key(lookup: KeyLookup, c: Context) -> Option<str> {
+    match lookup {
+        .Header { name, prefix } => {
+            let .Some(val) = c.header(name) else { return .None }
+            if prefix.is_empty() {
+                let trimmed = val.trim()
+                if trimmed.is_empty() { .None } else { .Some(trimmed) }
+            } else {
+                let vb: [u8] = val
+                let pb: [u8] = prefix
+                if vb.len() <= pb.len() {
+                    return .None
+                }
+                let head = std.text.from_utf8_lossy(vb[0..pb.len()])
+                if !eq_ascii_icase(head, prefix) {
+                    return .None
+                }
+                let rest = std.text.from_utf8_lossy(vb[pb.len()..vb.len()]).trim()
+                if rest.is_empty() { .None } else { .Some(rest) }
+            }
+        },
+        .Query { name } => match c.query(name) {
+            .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+            .None => .None,
+        },
+        .Cookie { name } => match c.cookie(name) {
+            .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+            .None => .None,
+        },
+    }
+}
+
+/// Validates API key / token authentication and records the key in `Context` metadata.
+pub fn key_auth_check(cfg: KeyAuthConfig, mut c: Context) fails { HttpError } {
+    let .Some(key) = extract_key(cfg.lookup, c) else {
+        fail HttpError.unauthorized("missing API key").with_www_authenticate(cfg.auth_scheme)
+    }
+    let valid = match cfg.validator {
+        .Some(vfn) => vfn(key),
+        .None => !cfg.expected_key.is_empty() && constant_time_eq(key, cfg.expected_key),
+    }
+    if !valid {
+        fail HttpError.unauthorized("invalid API key").with_www_authenticate(cfg.auth_scheme)
+    }
+    if !cfg.context_key.is_empty() {
+        c.set(cfg.context_key, key)
+    }
+}

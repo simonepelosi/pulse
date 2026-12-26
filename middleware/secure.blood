@@ -1,0 +1,45 @@
+namespace pulse
+
+/// Configuration for `Secure` HTTP security response headers middleware.
+pub struct SecureConfig {
+    pub x_content_type_options: str = "nosniff"
+    pub x_frame_options: str = "SAMEORIGIN"
+    pub referrer_policy: str = "strict-origin-when-cross-origin"
+    pub content_security_policy: str = ""
+    pub hsts_max_age: u64 = 0u64
+    pub hsts_include_subdomains: bool = false
+    pub hsts_preload: bool = false
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `SecureConfig` (`nosniff`, `SAMEORIGIN`, `strict-origin-when-cross-origin`, no CSP/HSTS until opted in).
+pub fn SecureConfig.default() -> SecureConfig {
+    SecureConfig {}
+}
+
+/// Applies configured security headers to `res` without overwriting empty/disabled fields.
+pub fn secure_apply(cfg: SecureConfig, move res: Response) -> Response {
+    if !cfg.x_content_type_options.is_empty() {
+        res = res.with_header("X-Content-Type-Options", cfg.x_content_type_options)
+    }
+    if !cfg.x_frame_options.is_empty() {
+        res = res.with_header("X-Frame-Options", cfg.x_frame_options)
+    }
+    if !cfg.referrer_policy.is_empty() {
+        res = res.with_header("Referrer-Policy", cfg.referrer_policy)
+    }
+    if !cfg.content_security_policy.is_empty() {
+        res = res.with_header("Content-Security-Policy", cfg.content_security_policy)
+    }
+    if cfg.hsts_max_age > 0u64 {
+        let hsts = "max-age=${cfg.hsts_max_age}"
+        if cfg.hsts_include_subdomains {
+            hsts.push("; includeSubDomains")
+        }
+        if cfg.hsts_preload {
+            hsts.push("; preload")
+        }
+        res = res.with_header("Strict-Transport-Security", hsts)
+    }
+    res
+}

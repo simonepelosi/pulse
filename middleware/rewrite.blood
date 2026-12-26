@@ -1,0 +1,148 @@
+namespace pulse
+
+/// Configuration for `RemoveTrailingSlash` and `AddTrailingSlash` pre-routing middleware.
+///
+/// When `redirect_code` is non-zero (e.g. `301` or `308`), responds immediately with an HTTP
+/// redirect preserving any `?query` string; when `0` (default), rewrites the path in-place
+/// before radix router lookup.
+@derive(Copy)
+pub struct TrailingSlashConfig {
+    pub redirect_code: u16 = 0u16
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `TrailingSlashConfig` (in-place path rewrite, no redirect, no skipper).
+pub fn TrailingSlashConfig.default() -> TrailingSlashConfig {
+    TrailingSlashConfig {}
+}
+
+/// Rule mapping `from` (exact path or trailing-wildcard prefix like `"/old/*"`) to `to`
+/// (exact path or substitution using `"$1"` or `"*"` for the captured wildcard tail).
+@derive(Eq, Show)
+pub struct RewriteRule {
+    pub from: str
+    pub to: str
+}
+
+/// Configuration for rule-based `Rewrite` pre-routing middleware.
+pub struct RewriteConfig {
+    pub rules: Vec<RewriteRule> = []
+    pub redirect_code: u16 = 0u16
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default empty `RewriteConfig`.
+pub fn RewriteConfig.default() -> RewriteConfig {
+    RewriteConfig {}
+}
+
+/// Appends a rewrite rule to `cfg`.
+pub fn RewriteConfig.with_rule(move cfg: RewriteConfig, from: str, to: str) -> RewriteConfig {
+    cfg.rules.push(RewriteRule { from: from.clone(), to: to.clone() })
+    cfg
+}
+
+priv fn append_query_if_present(move path: str, c: Context) -> str {
+    let q = c.raw_query()
+    if q.is_empty() {
+        path
+    } else {
+        "$path?$q"
+    }
+}
+
+/// Applies `RemoveTrailingSlash` to `c` (preserves root `"/"`).
+pub fn apply_remove_trailing_slash(cfg: TrailingSlashConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) {
+        return PreOutcome.Continue
+    }
+    let p = c.path()
+    let raw: [u8] = p
+    let n = raw.len()
+    if n <= 1u64 || raw[n - 1u64] != '/' {
+        return PreOutcome.Continue
+    }
+    let end = n
+    while end > 1u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let rewritten = std.text.from_utf8_lossy(raw[0..end])
+    if cfg.redirect_code >= 300u16 && cfg.redirect_code < 400u16 {
+        let loc = append_query_if_present(move rewritten, c)
+        PreOutcome.Respond { response: Response.redirect(cfg.redirect_code, loc) }
+    } else {
+        PreOutcome.Rewrite { path: move rewritten }
+    }
+}
+
+/// Applies `AddTrailingSlash` to `c`.
+pub fn apply_add_trailing_slash(cfg: TrailingSlashConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) {
+        return PreOutcome.Continue
+    }
+    let p = c.path()
+    let raw: [u8] = p
+    let n = raw.len()
+    if n > 0u64 && raw[n - 1u64] == '/' {
+        return PreOutcome.Continue
+    }
+    let rewritten = "$p/"
+    if cfg.redirect_code >= 300u16 && cfg.redirect_code < 400u16 {
+        let loc = append_query_if_present(move rewritten, c)
+        PreOutcome.Respond { response: Response.redirect(cfg.redirect_code, loc) }
+    } else {
+        PreOutcome.Rewrite { path: move rewritten }
+    }
+}
+
+priv fn match_rewrite_rule(rule: RewriteRule, path: str) -> Option<str> {
+    let fraw: [u8] = rule.from
+    let flen = fraw.len()
+    if flen == 0u64 {
+        return .None
+    }
+    // Wildcard prefix rule: "/old/*" -> captures everything after "/old/"
+    if fraw[flen - 1u64] == '*' {
+        let prefix = fraw[0..(flen - 1u64)]
+        let praw: [u8] = path
+        if praw.len() < prefix.len() {
+            return .None
+        }
+        if !prefix.eq(praw[0..prefix.len()]) {
+            return .None
+        }
+        let tail = std.text.from_utf8_lossy(praw[prefix.len()..praw.len()])
+        if rule.to.contains("$1") {
+            return .Some(rule.to.replace("$1", tail))
+        }
+        if rule.to.ends_with("*") {
+            let traw: [u8] = rule.to
+            let base = std.text.from_utf8_lossy(traw[0..(traw.len() - 1u64)])
+            return .Some("$base$tail")
+        }
+        return .Some(rule.to.clone())
+    }
+    if path == rule.from {
+        .Some(rule.to.clone())
+    } else {
+        .None
+    }
+}
+
+/// Applies the first matching rule in `RewriteConfig` to `c`.
+pub fn apply_rewrite(cfg: RewriteConfig, c: Context) -> PreOutcome {
+    if should_skip(cfg.skipper, c) {
+        return PreOutcome.Continue
+    }
+    let p = c.path()
+    for rule in cfg.rules {
+        if match_rewrite_rule(rule, p) is .Some(rewritten) {
+            if cfg.redirect_code >= 300u16 && cfg.redirect_code < 400u16 {
+                let loc = append_query_if_present(move rewritten, c)
+                return PreOutcome.Respond { response: Response.redirect(cfg.redirect_code, loc) }
+            }
+            return PreOutcome.Rewrite { path: move rewritten }
+        }
+    }
+    PreOutcome.Continue
+}

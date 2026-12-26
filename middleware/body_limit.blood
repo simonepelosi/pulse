@@ -1,0 +1,40 @@
+namespace pulse
+
+/// Configuration for `BodyLimit` middleware rejecting oversized payloads with `413 Payload Too Large`.
+///
+/// Checks both `Content-Length` from the parsed `http.RequestHead` and actual buffered `body_bytes().len()`.
+/// For transport-level rejection before buffering on live sockets, pair with `app.serve_config()` /
+/// `http.Config { max_body }`.
+@derive(Copy)
+pub struct BodyLimitConfig {
+    pub max_bytes: u64 = 1_048_576u64
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `BodyLimitConfig` (1 MiB).
+pub fn BodyLimitConfig.default() -> BodyLimitConfig {
+    BodyLimitConfig {}
+}
+
+/// Constructs a `BodyLimitConfig` with exact byte limit `n`.
+pub fn BodyLimitConfig.bytes(n: u64) -> BodyLimitConfig {
+    BodyLimitConfig { max_bytes: n }
+}
+
+/// Constructs a `BodyLimitConfig` with `n` KiB limit.
+pub fn BodyLimitConfig.kib(n: u64) -> BodyLimitConfig {
+    BodyLimitConfig { max_bytes: n * 1024u64 }
+}
+
+/// Constructs a `BodyLimitConfig` with `n` MiB limit.
+pub fn BodyLimitConfig.mib(n: u64) -> BodyLimitConfig {
+    BodyLimitConfig { max_bytes: n * 1_048_576u64 }
+}
+
+/// Enforces `cfg.max_bytes` against both declared `Content-Length` and actual body length.
+pub fn body_limit_check(cfg: BodyLimitConfig, c: Context) fails { HttpError } {
+    let head = c.raw_head()
+    if (!head.chunked && head.content_length > cfg.max_bytes) || c.body_bytes().len() > cfg.max_bytes {
+        fail HttpError.payload_too_large("request body exceeds limit of ${cfg.max_bytes} bytes")
+    }
+}

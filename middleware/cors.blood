@@ -1,0 +1,142 @@
+namespace pulse
+
+/// Configuration for `CORS` middleware (exact, wildcard, subdomain wildcard, and predicate origins).
+pub struct CorsConfig {
+    pub allow_origins: Vec<str> = ["*"]
+    pub allow_origin_func: Option<fn(str) -> bool> = .None
+    pub allow_methods: Vec<str> = ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE"]
+    pub allow_headers: Vec<str> = []
+    pub expose_headers: Vec<str> = []
+    pub allow_credentials: bool = false
+    pub max_age: u64 = 0u64
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `CorsConfig` (`*` origins, standard methods, no credentials).
+pub fn CorsConfig.default() -> CorsConfig {
+    CorsConfig {}
+}
+
+/// Evaluates whether `origin` is permitted by `cfg` (exact, `*`, `scheme://*.domain`, or predicate).
+pub fn cors_origin_allowed(cfg: CorsConfig, origin: str) -> (bool, bool) {
+    if origin.is_empty() {
+        return (false, false)
+    }
+    if cfg.allow_origin_func is .Some(pred) {
+        if pred(origin) {
+            return (true, false)
+        }
+    }
+    for pat in cfg.allow_origins {
+        if pat == "*" {
+            return (true, true)
+        }
+        if pat == origin {
+            return (true, false)
+        }
+        if match_origin_wildcard(pat, origin) {
+            return (true, false)
+        }
+    }
+    (false, false)
+}
+
+/// Matches a subdomain wildcard pattern such as `"https://*.example.com"` safely without regex.
+priv fn match_origin_wildcard(pattern: str, origin: str) -> bool {
+    let pb: [u8] = pattern
+    let star = std.bytes.find_byte(pb, 0u64, pb.len(), '*')
+    if star >= pb.len() {
+        return false
+    }
+    let ob: [u8] = origin
+    let prefix = pb[0..star]
+    let suffix = pb[(star + 1u64)..pb.len()]
+    if ob.len() < prefix.len() + suffix.len() {
+        return false
+    }
+    if !prefix.eq(ob[0..prefix.len()]) {
+        return false
+    }
+    if !suffix.eq(ob[(ob.len() - suffix.len())..ob.len()]) {
+        return false
+    }
+    // Reject `/` or `@` inside the wildcard host segment to prevent origin spoofing.
+    let mid = ob[prefix.len()..(ob.len() - suffix.len())]
+    if mid.len() == 0u64 {
+        return false
+    }
+    for b in mid {
+        if b == '/' || b == '@' || b == ' ' || b == '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cors_resolve_allow_origin(cfg: CorsConfig, origin: str, is_wildcard: bool) -> str {
+    // RFC Fetch spec forbids `Access-Control-Allow-Origin: *` when credentials are enabled;
+    // reflect the concrete origin instead.
+    if is_wildcard && !cfg.allow_credentials {
+        "*"
+    } else {
+        origin.clone()
+    }
+}
+
+/// Handles automatic `OPTIONS` preflight when `Origin` + `Access-Control-Request-Method` are present.
+/// Returns `.Some(Response)` to short-circuit preflight, or `.None` to continue to the route handler.
+pub fn cors_preflight_check(cfg: CorsConfig, c: Context) -> Option<Response> {
+    if !(c.method() is http.Method.Options) {
+        return .None
+    }
+    let .Some(origin) = c.header("Origin") else { return .None }
+    let .Some(_req_method) = c.header("Access-Control-Request-Method") else { return .None }
+
+    let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
+    let resp = Response.no_content(204u16)
+        .with_header("Vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+    if !allowed {
+        return .Some(move resp)
+    }
+
+    let allow_orig = cors_resolve_allow_origin(cfg, origin, is_wild)
+    resp = resp.with_header("Access-Control-Allow-Origin", allow_orig)
+    if cfg.allow_credentials {
+        resp = resp.with_header("Access-Control-Allow-Credentials", "true")
+    }
+    if !cfg.allow_methods.is_empty() {
+        resp = resp.with_header("Access-Control-Allow-Methods", std.text.join(cfg.allow_methods, ", "))
+    }
+    if !cfg.allow_headers.is_empty() {
+        resp = resp.with_header("Access-Control-Allow-Headers", std.text.join(cfg.allow_headers, ", "))
+    } else if c.header("Access-Control-Request-Headers") is .Some(req_hdrs) {
+        if !req_hdrs.is_empty() {
+            resp = resp.with_header("Access-Control-Allow-Headers", req_hdrs)
+        }
+    }
+    if cfg.max_age > 0u64 {
+        let s: str = ""
+        std.text.push_u64(mut s, cfg.max_age)
+        resp = resp.with_header("Access-Control-Max-Age", s)
+    }
+    .Some(move resp)
+}
+
+/// Applies CORS headers onto a non-preflight response.
+pub fn cors_apply_response(cfg: CorsConfig, origin_opt: Option<str>, move res: Response) -> Response {
+    res = res.with_header("Vary", "Origin")
+    let .Some(origin) = origin_opt else { return res }
+    let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
+    if !allowed {
+        return res
+    }
+    let allow_orig = cors_resolve_allow_origin(cfg, origin, is_wild)
+    res = res.with_header("Access-Control-Allow-Origin", allow_orig)
+    if cfg.allow_credentials {
+        res = res.with_header("Access-Control-Allow-Credentials", "true")
+    }
+    if !cfg.expose_headers.is_empty() {
+        res = res.with_header("Access-Control-Expose-Headers", std.text.join(cfg.expose_headers, ", "))
+    }
+    res
+}

@@ -1,0 +1,53 @@
+namespace pulse
+
+/// Configuration for `Timeout` middleware returning `504 Gateway Timeout` when a handler exceeds its deadline.
+///
+/// - Under `App.handle_request` (no `std.tasks.Tasks` required), enforces elapsed deadline after completion.
+/// - Under `App.handle_request_with_tasks` / `PulseHttpTasks` / `run_with_timeout` (`needs { std.tasks.Tasks }`),
+///   enforces true preemptive cancellation via Blood's native `with_timeout(std.time.millis(timeout_ms))`.
+pub struct TimeoutConfig {
+    pub timeout_ms: i64 = 5000
+    pub message: str = "request timed out"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `TimeoutConfig` (5000 ms).
+pub fn TimeoutConfig.default() -> TimeoutConfig {
+    TimeoutConfig {}
+}
+
+/// Builds a `TimeoutConfig` with custom millisecond deadline.
+pub fn TimeoutConfig.millis(ms: i64, message: str = "request timed out") -> TimeoutConfig {
+    TimeoutConfig {
+        timeout_ms: ms,
+        message: message.clone(),
+    }
+}
+
+/// Runs an inline handler block under Blood's native `with_timeout` concurrency primitive,
+/// translating `std.tasks.Timeout` into `504 Gateway Timeout` (`HttpError.gateway_timeout`).
+pub fn run_with_timeout(
+    cfg: TimeoutConfig,
+    body: () -> Result<Response, HttpError> from {},
+) -> Result<Response, HttpError> needs { std.tasks.Tasks } {
+    if cfg.timeout_ms <= 0 {
+        return .Err(HttpError.gateway_timeout(cfg.message))
+    }
+    try {
+        with_timeout(std.time.millis(cfg.timeout_ms)) {
+            body()
+        }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(HttpError.gateway_timeout(cfg.message)),
+    }
+}
+
+/// Checks whether elapsed time since `start_ns` exceeded `cfg.timeout_ms`.
+pub fn timeout_exceeded(cfg: TimeoutConfig, start_ns: u64) -> bool {
+    if cfg.timeout_ms <= 0 {
+        return true
+    }
+    let now = std.perf.now_ns()
+    let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+    elapsed > cfg.timeout_ms.to_u64() * 1_000_000u64
+}

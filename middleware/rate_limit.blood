@@ -1,0 +1,267 @@
+namespace pulse
+
+/// Result of a single token-bucket rate-limit check.
+@derive(Copy, Eq, Show)
+pub enum RateLimitDecision {
+    Allowed { remaining: u64, limit: u64 }
+    Denied { retry_after_secs: u64, limit: u64 }
+}
+
+// (Parallel `tags` and `states` arrays in RateLimitTable replace AtomicBucketSlot)
+
+priv const TOKENS_MASK: u64 = 0x00FF_FFFFu64
+priv const MAX_BURST_TOKENS: u64 = 16_000u64
+priv const MILLI_PER_TOKEN: u64 = 1000u64
+priv const PROBE_LIMIT: u64 = 4u64
+priv const DEFAULT_SIP_KEY_BYTES: [u8; 16] = [
+    0x70u8, 0x75u8, 0x6Cu8, 0x73u8, 0x65u8, 0x2Du8, 0x72u8, 0x61u8,
+    0x74u8, 0x65u8, 0x2Du8, 0x6Cu8, 0x69u8, 0x6Du8, 0x69u8, 0x74u8,
+]
+
+/// Pure value configuration for `RateLimiter` middleware.
+///
+/// Keyed with SipHash-1-3 (`std.crypto.SipKey`) for HashDoS resistance against untrusted IPs/keys.
+pub struct RateLimitConfig {
+    pub rate_per_sec: u64 = 10u64
+    pub burst: u64 = 20u64
+    pub slot_count: u64 = 256u64
+    pub key_extractor: Option<fn(Context) -> str> = .None
+    pub skipper: Option<fn(Context) -> bool> = .None
+    priv hash_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes(DEFAULT_SIP_KEY_BYTES)
+    priv table_idx: u32 = 0u32
+}
+
+/// Default `RateLimitConfig` (10 req/s, burst 20, 256 SipHash-keyed lock-free slots, IP key extractor).
+pub fn RateLimitConfig.default() -> RateLimitConfig {
+    RateLimitConfig.new(10u64, 20u64)
+}
+
+/// Builds a `RateLimitConfig` with `rate_per_sec`, `burst`, and bounded `slot_count`.
+pub fn RateLimitConfig.new(
+    rate_per_sec: u64,
+    burst: u64,
+    slot_count: u64 = 256u64,
+) -> RateLimitConfig {
+    let eff_rate = if rate_per_sec == 0u64 { 1u64 } else { rate_per_sec }
+    let eff_burst = if burst == 0u64 {
+        1u64
+    } else if burst > MAX_BURST_TOKENS {
+        MAX_BURST_TOKENS
+    } else {
+        burst
+    }
+    let eff_slots = if slot_count < 8u64 { 8u64 } else { slot_count }
+    RateLimitConfig {
+        rate_per_sec: eff_rate,
+        burst: eff_burst,
+        slot_count: eff_slots,
+        hash_key: std.crypto.SipKey.from_bytes(DEFAULT_SIP_KEY_BYTES),
+    }
+}
+
+/// Replaces the SipHash key with an OS-random key (`needs { std.sys.Random }`) for production HashDoS protection.
+pub fn RateLimitConfig.with_random_key(move cfg: RateLimitConfig) -> RateLimitConfig
+    needs { std.sys.Random }
+    fails { std.os.Errno }
+{
+    let k = std.crypto.SipKey.random()?
+    RateLimitConfig { hash_key: move k, ..cfg }
+}
+
+/// Sets a custom key extractor function (defaults to `c.real_ip()`).
+pub fn RateLimitConfig.with_key_extractor(
+    move cfg: RateLimitConfig,
+    extractor: fn(Context) -> str,
+) -> RateLimitConfig {
+    RateLimitConfig { key_extractor: .Some(extractor), ..cfg }
+}
+
+/// Sets a skipper predicate.
+pub fn RateLimitConfig.with_skipper(
+    move cfg: RateLimitConfig,
+    skipper: fn(Context) -> bool,
+) -> RateLimitConfig {
+    RateLimitConfig { skipper: .Some(skipper), ..cfg }
+}
+
+/// Affine lock-free token-bucket table owned by `App` (or standalone `RateLimitTable` in unit tests).
+/// Parallel `tags` and `states` arrays pack 8 tag hashes per cache line for fast probing and
+/// zero-copy lock-free 64-bit CAS updates.
+pub struct RateLimitTable {
+    priv epoch_ns: u64
+    priv tags: Vec<std.sync.Atomic<u64>>
+    priv states: Vec<std.sync.Atomic<u64>>
+}
+
+/// Allocates a new `RateLimitTable` sized for `cfg.slot_count`.
+pub fn RateLimitTable.new(cfg: RateLimitConfig) -> RateLimitTable {
+    let eff = if cfg.slot_count < 8u64 { 8u64 } else { cfg.slot_count }
+    let tags = Vec.with_capacity<std.sync.Atomic<u64>>(eff)
+    let states = Vec.with_capacity<std.sync.Atomic<u64>>(eff)
+    for _ in 0u64..eff {
+        tags.push(std.sync.Atomic.new<u64>(0u64))
+        states.push(std.sync.Atomic.new<u64>(0u64))
+    }
+    RateLimitTable {
+        epoch_ns: std.perf.now_ns(),
+        tags: move tags,
+        states: move states,
+    }
+}
+
+@inline
+priv fn pack_bucket(ts_ms: u64, tokens_milli: u64) -> u64 {
+    ((ts_ms & 0x00FF_FFFF_FFFFu64) << 24u64) | (tokens_milli & TOKENS_MASK)
+}
+
+@inline
+priv fn unpack_ts_ms(packed: u64) -> u64 {
+    packed >> 24u64
+}
+
+@inline
+priv fn unpack_tokens_milli(packed: u64) -> u64 {
+    packed & TOKENS_MASK
+}
+
+/// Evaluates token-bucket admission for `key` at explicit monotonic timestamp `now_ns`.
+/// Fully deterministic, lock-free, and zero-copy via `get_view`.
+pub fn RateLimitTable.check_at(
+    table: RateLimitTable,
+    cfg: RateLimitConfig,
+    key: str,
+    now_ns: u64,
+) -> RateLimitDecision {
+    let tags = table.tags.view_of()
+    let states = table.states.view_of()
+    let n = tags.len()
+    let eff_burst = if cfg.burst == 0u64 {
+        1u64
+    } else if cfg.burst > MAX_BURST_TOKENS {
+        MAX_BURST_TOKENS
+    } else {
+        cfg.burst
+    }
+    if n == 0u64 || states.len() != n {
+        return RateLimitDecision.Allowed { remaining: eff_burst, limit: eff_burst }
+    }
+    let raw_key: [u8] = key
+    let raw_hash = cfg.hash_key.hash13(raw_key)
+    let tag = if raw_hash == 0u64 { 1u64 } else { raw_hash }
+    let base = tag % n
+
+    let now_ms = if now_ns >= table.epoch_ns {
+        (now_ns - table.epoch_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+    let cap_milli = eff_burst * MILLI_PER_TOKEN
+    let rate = if cfg.rate_per_sec == 0u64 { 1u64 } else { cfg.rate_per_sec }
+
+    let target_idx = base
+    let found_existing = false
+    let oldest_ts: u64 = std.u64.MAX
+    let oldest_idx = base
+    let probe_count = if n < PROBE_LIMIT { n } else { PROBE_LIMIT }
+
+    for step in 0u64..probe_count {
+        let idx = (base + step) % n
+        let cur_tag = tags[idx].load(std.sync.Ordering.Acquire)
+        if cur_tag == tag {
+            target_idx = idx
+            found_existing = true
+            break
+        }
+        if cur_tag == 0u64 {
+            target_idx = idx
+            break
+        }
+        let st = states[idx].load(std.sync.Ordering.Relaxed)
+        let ts = unpack_ts_ms(st)
+        if ts < oldest_ts {
+            oldest_ts = ts
+            oldest_idx = idx
+        }
+        target_idx = oldest_idx
+    }
+
+    if !found_existing {
+        let initial_rem = if cap_milli >= MILLI_PER_TOKEN { cap_milli - MILLI_PER_TOKEN } else { 0u64 }
+        states[target_idx].store(pack_bucket(now_ms, initial_rem), std.sync.Ordering.Release)
+        tags[target_idx].store(tag, std.sync.Ordering.Release)
+        return RateLimitDecision.Allowed {
+            remaining: initial_rem / MILLI_PER_TOKEN,
+            limit: eff_burst,
+        }
+    }
+
+    for _ in 0u64..16u64 {
+        let cur = states[target_idx].load(std.sync.Ordering.Acquire)
+        let last_ms = unpack_ts_ms(cur)
+        let prev_milli = unpack_tokens_milli(cur)
+        let elapsed_ms = if now_ms >= last_ms { now_ms - last_ms } else { 0u64 }
+        let clamped_ms = if elapsed_ms > 1_000_000u64 { 1_000_000u64 } else { elapsed_ms }
+        let added = clamped_ms * rate
+        let avail = if prev_milli + added > cap_milli { cap_milli } else { prev_milli + added }
+
+        if avail >= MILLI_PER_TOKEN {
+            let next_milli = avail - MILLI_PER_TOKEN
+            let next_packed = pack_bucket(now_ms, next_milli)
+            let (_, swapped) = states[target_idx].compare_exchange(
+                cur,
+                next_packed,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if swapped {
+                return RateLimitDecision.Allowed {
+                    remaining: next_milli / MILLI_PER_TOKEN,
+                    limit: eff_burst,
+                }
+            }
+        } else {
+            let deficit = MILLI_PER_TOKEN - avail
+            let wait_ms = (deficit + rate - 1u64) / rate
+            let retry_secs = (wait_ms + 999u64) / 1000u64
+            let eff_retry = if retry_secs == 0u64 { 1u64 } else { retry_secs }
+            return RateLimitDecision.Denied {
+                retry_after_secs: eff_retry,
+                limit: eff_burst,
+            }
+        }
+    }
+
+    RateLimitDecision.Denied { retry_after_secs: 1u64, limit: eff_burst }
+}
+
+/// Checks rate limit for request `c` against `tables[cfg.table_idx]` using `std.perf.now_ns()`.
+pub fn rate_limit_check(
+    cfg: RateLimitConfig,
+    tables: [RateLimitTable],
+    c: Context,
+) -> RateLimitDecision {
+    let idx = cfg.table_idx.to_u64()
+    if idx >= tables.len() {
+        return RateLimitDecision.Allowed { remaining: cfg.burst, limit: cfg.burst }
+    }
+    let key = match cfg.key_extractor {
+        .Some(extract) => extract(c).clone(),
+        .None => c.real_ip(),
+    }
+    tables[idx].check_at(cfg, key, std.perf.now_ns())
+}
+
+/// Applies `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers to an allowed response.
+pub fn rate_limit_apply_headers(dec: RateLimitDecision, move res: Response) -> Response {
+    match dec {
+        .Allowed { remaining, limit } => {
+            let s_lim: str = ""
+            std.text.push_u64(mut s_lim, limit)
+            let s_rem: str = ""
+            std.text.push_u64(mut s_rem, remaining)
+            res.with_header("X-RateLimit-Limit", s_lim)
+                .with_header("X-RateLimit-Remaining", s_rem)
+        },
+        .Denied { .. } => res,
+    }
+}

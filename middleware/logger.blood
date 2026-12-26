@@ -1,0 +1,80 @@
+namespace pulse
+
+/// Structured HTTP request log record captured by `Logger` middleware.
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub method: str
+    pub path: str
+    pub status: u16
+    pub latency_ns: u64
+    pub request_id: str
+    pub remote_ip: str
+    pub error_code: str
+}
+
+/// Configuration for low-overhead structured `Logger` middleware.
+pub struct LoggerConfig {
+    /// Optional pure sink callback invoked on every completed request.
+    pub on_log: Option<fn(LogEntry) -> ()> = .None
+    /// Emit structured fields through `std.Log` when running with `std.Log` enabled.
+    pub emit_std_log: bool = true
+    /// `std.Log` target name.
+    pub target: str = "pulse.http"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `LoggerConfig`.
+pub fn LoggerConfig.default() -> LoggerConfig {
+    LoggerConfig {}
+}
+
+/// Emits a `LogEntry` to Blood's native `std.Log` service with zero-allocation borrowed fields.
+pub fn emit_log_entry(entry: LogEntry, target: str = "pulse.http") needs { std.Log } {
+    let fields: [std.log.Field; 7] = [
+        std.log.Field.Str("method", entry.method),
+        std.log.Field.Str("path", entry.path),
+        std.log.Field.Uint("status", entry.status.to_u64()),
+        std.log.Field.Uint("latency_ns", entry.latency_ns),
+        std.log.Field.Str("request_id", entry.request_id),
+        std.log.Field.Str("remote_ip", entry.remote_ip),
+        std.log.Field.Str("error_code", entry.error_code),
+    ]
+    let level = if entry.status >= 500u16 {
+        std.log.Level.Error
+    } else if entry.status >= 400u16 {
+        std.log.Level.Warn
+    } else {
+        std.log.Level.Info
+    }
+    std.Log.log(level, target, "http request", fields)
+}
+
+/// Finalizes and dispatches a `LogEntry` to `cfg.on_log` and (if enabled) `std.Log`.
+pub fn logger_finish(
+    cfg: LoggerConfig,
+    method: http.Method,
+    path: str,
+    remote_ip: str,
+    request_id: str,
+    start_ns: u64,
+    status: u16,
+    error_code: str,
+) needs { std.Log } {
+    let now = std.perf.now_ns()
+    let latency = if now >= start_ns { now - start_ns } else { 0u64 }
+    let entry = LogEntry {
+        method: method_name(method),
+        path: path.clone(),
+        status,
+        latency_ns: latency,
+        request_id: request_id.clone(),
+        remote_ip: remote_ip.clone(),
+        error_code: error_code.clone(),
+    }
+    if cfg.emit_std_log {
+        emit_log_entry(entry, cfg.target)
+    }
+    if cfg.on_log is .Some(sink) {
+        sink(entry)
+    }
+}

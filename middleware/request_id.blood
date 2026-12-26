@@ -1,0 +1,81 @@
+namespace pulse
+
+/// Configuration for `RequestID` middleware.
+///
+/// Propagates a sanitized incoming header when present, or generates a unique lock-free
+/// monotonic ID using an `App`-owned `Atomic<u64>` counter + `std.perf.now_ns()` (or
+/// optional custom `generator`). Stores the ID in `Context` (`c.request_id()` / `c.get("request_id")`)
+/// and echoes it in the response header.
+pub struct RequestIdConfig {
+    pub header_name: str = "X-Request-ID"
+    pub generator: Option<fn() -> str> = .None
+    pub skipper: Option<fn(Context) -> bool> = .None
+    priv counter_idx: u32 = 0u32
+}
+
+/// Default `RequestIdConfig` (`X-Request-ID`, built-in monotonic hex generator, no skipper).
+pub fn RequestIdConfig.default() -> RequestIdConfig {
+    RequestIdConfig {}
+}
+
+/// Validates incoming request ID to reject empty, oversized (>128B), or control-byte values.
+priv fn is_safe_request_id(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    for b in raw {
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_seq_request_id(seq: u64) -> str {
+    let ts = std.perf.now_ns()
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("req-")
+    out.push_hex(ts, 12u64, std.enc.Case.Lower)
+    out.push_byte('-')
+    out.push_hex(seq, 4u64, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+/// Resolves or generates the request ID using `counters[cfg.counter_idx]` and stores it in `mut c`.
+pub fn request_id_before(
+    cfg: RequestIdConfig,
+    counters: [std.sync.Atomic<u64>],
+    mut c: Context,
+) -> str {
+    if c.header(cfg.header_name) is .Some(incoming) {
+        if is_safe_request_id(incoming) {
+            c.set_request_id(incoming)
+            return incoming
+        }
+    }
+    let id = match cfg.generator {
+        .Some(gen) => gen(),
+        .None => {
+            let idx = cfg.counter_idx.to_u64()
+            let seq = if idx < counters.len() {
+                counters[idx].fetch_add(1u64, std.sync.Ordering.Relaxed)
+            } else {
+                1u64
+            }
+            format_seq_request_id(seq)
+        },
+    }
+    c.set_request_id(id)
+    id
+}
+
+/// Echoes the resolved request ID onto `res` under `cfg.header_name`.
+pub fn request_id_after(cfg: RequestIdConfig, id: str, move res: Response) -> Response {
+    if id.is_empty() {
+        res
+    } else {
+        res.with_header(cfg.header_name, id)
+    }
+}
