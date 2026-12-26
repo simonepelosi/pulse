@@ -1,0 +1,123 @@
+# Strict pre-commit & pre-push quality/security gate for pulse.
+# Install locally:
+#   pre-commit install --install-hooks --hook-type pre-commit --hook-type pre-push
+# Run everything manually:
+#   pre-commit run --all-files --hook-stage manual
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
+fail_fast: false
+
+repos:
+  # --- Hygiene, safety & file integrity ---
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: detect-private-key
+      - id: no-commit-to-branch
+        args: [--branch, production]
+
+  # --- Secret scanning (Gitleaks) ---
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # --- GitHub Actions linting & security auditing ---
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint
+
+  - repo: https://github.com/woodruffw/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # v1.33.1
+    hooks:
+      - id: zizmor
+        args: [--persona=pedantic]
+
+  # --- Shell, Python & YAML linters ---
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: 8dc88d495a00d8777322d609d3bbeb32fe16bfda # v0.12.0.1
+    hooks:
+      - id: shellcheck
+        args: [--severity=warning]
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339 # v0.17.8
+    hooks:
+      - id: ruff-check
+        args: [--fix, --exit-non-zero-on-fix]
+      - id: ruff-format
+        args: [--check]
+
+  - repo: https://github.com/adrienverge/yamllint
+    rev: cba56bcde1fdd01c1deb3f945e69764c291a6530 # v1.38.0
+    hooks:
+      - id: yamllint
+        args: [-c, .yamllint.yml, --strict]
+
+  # --- Pulse Blood compiler, linter, security policy & coverage gates ---
+  - repo: local
+    hooks:
+      - id: pulse-style-check
+        name: pulse style & pub-doc check (.blood)
+        entry: python3 scripts/style-check.py
+        language: system
+        files: '\.blood$'
+        pass_filenames: true
+
+      - id: pulse-security-audit
+        name: pulse static security audit (no Unsafe/FFI/panics, pinned SHAs)
+        entry: bash scripts/security-audit.sh
+        language: system
+        pass_filenames: false
+
+      - id: blood-check
+        name: blood check (typecheck & ownership)
+        entry: bash -c 'PATH="$HOME/.blood/bin:$PATH" blood check'
+        language: system
+        files: '\.blood$'
+        pass_filenames: false
+
+      - id: blood-lint
+        name: blood lint (soundness, style & performance)
+        entry: bash -c 'PATH="$HOME/.blood/bin:$PATH" blood lint'
+        language: system
+        files: '\.blood$'
+        pass_filenames: false
+
+      - id: pulse-coverage-gate
+        name: pulse dead-private & symbol coverage gate (>=80%)
+        entry: bash -c 'PATH="$HOME/.blood/bin:$PATH" python3 scripts/coverage-gate.py --min-symbol-coverage 80.0'
+        language: system
+        files: '\.blood$'
+        pass_filenames: false
+
+      - id: blood-test
+        name: blood test (uncached full suite on pre-push)
+        entry: bash -c 'PATH="$HOME/.blood/bin:$PATH" BLOOD_NO_VERDICT_CACHE=1 blood test'
+        language: system
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      - id: blood-test-sanitizers
+        name: blood test --asan & --ubsan (pre-push)
+        entry: >-
+          bash -c 'PATH="$HOME/.blood/bin:$PATH"
+          BLOOD_NO_VERDICT_CACHE=1 blood test --asan &&
+          BLOOD_NO_VERDICT_CACHE=1 blood test --ubsan'
+        language: system
+        pass_filenames: false
+        stages: [pre-push, manual]

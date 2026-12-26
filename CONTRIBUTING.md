@@ -21,24 +21,48 @@ Every contribution must honor all five pillars documented in [`docs/rfc-001.md`]
 ## Local Development Setup
 
 ### Prerequisites
-- **Blood `v0.0.23`** (`blood --version` should report `blood 0.0.23`).
+- **Blood `v0.0.23`** (`blood --version` should report `blood 0.0.23`; or install deterministically via `bash scripts/install-blood.sh`).
+- **`pre-commit`** (`brew install pre-commit` or `pipx install pre-commit`).
+
+### Local Git Hooks (Required)
+
+Install both `pre-commit` and `pre-push` hooks before committing:
+
+```bash
+pre-commit install --install-hooks --hook-type pre-commit --hook-type pre-push
+```
+
+- **`pre-commit`** runs hygiene checks, Gitleaks secret scanning, `actionlint`, `zizmor --persona=pedantic`, `shellcheck`, `ruff`, `yamllint`, `scripts/style-check.py` (LF, whitespace, `///` doc comments on all `pub` items), `scripts/security-audit.sh`, `blood check`, `blood lint`, and `scripts/coverage-gate.py` (0 dead private defs, >=80% symbol reachability).
+- **`pre-push`** runs the full uncached `blood test` suite plus `--asan` and `--ubsan`.
+
+Run the entire hook suite on demand:
+
+```bash
+pre-commit run --all-files
+pre-commit run --all-files --hook-stage pre-push
+```
 
 ### Verification Gate
 
-Run the full quality gate before opening a pull request — all four checks must pass cleanly:
+Every PR and push to `main` must pass all GitHub Actions gates (`.github/workflows/ci.yml`, `security.yml`, `scorecard.yml`):
 
 ```bash
-# 1. Typecheck & ownership verification
-blood check
+# 1. Static security policy & style checks
+bash scripts/security-audit.sh
+python3 scripts/style-check.py
 
-# 2. Full test suite (unit, integration, loopback, OpenAPI, example app)
-blood test
+# 2. Typecheck, soundness lint & reachability coverage gate (>= 80%, 0 dead priv)
+blood check --frozen
+blood lint --frozen
+python3 scripts/coverage-gate.py --min-symbol-coverage 80.0
 
-# 3. Soundness, performance & style linter (must report 0 lint findings)
-blood lint
-
-# 4. Verify zero Unsafe / FFI in core
-! grep -rn "std\.Unsafe\|allow_ffi" --include="*.blood" .
+# 3. Full uncached tests across dev, release, guard pages & sanitizers
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --release
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --guard
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --asan
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --ubsan
+BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --tsan
 ```
 
 ---

@@ -1,0 +1,17 @@
+title = "pulse gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures and documentation placeholder keys only"
+paths = [
+    '''package\.lock$''',
+]
+regexes = [
+    '''demo-secret-key''',
+    '''tok-999''',
+    '''s3cr3t''',
+    '''qkey-1''',
+    '''ckey-7''',
+]

@@ -1,0 +1,185 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions: {}
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_NO_VERDICT_CACHE: "1"
+
+jobs:
+  lint-and-static:
+    name: Static Analysis, Style & Policy Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-v${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: bash scripts/install-blood.sh
+
+      - name: Run pulse static security policy audit
+        run: bash scripts/security-audit.sh
+
+      - name: Run Blood style & pub-doc check
+        run: python3 scripts/style-check.py
+
+      - name: Typecheck & ownership verification (blood check --frozen)
+        run: blood check --frozen
+
+      - name: Soundness, performance & style lint (blood lint --frozen)
+        run: blood lint --frozen
+
+      - name: Dead-private & symbol reachability coverage gate (>= 80%)
+        run: |
+          python3 scripts/coverage-gate.py \
+            --min-symbol-coverage 80.0 \
+            --max-dead-private 0 \
+            --report coverage-report.json
+
+      - name: Upload coverage report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pulse-coverage-report
+          path: coverage-report.json
+          retention-days: 30
+          if-no-files-found: error
+
+  test-matrix:
+    name: Tests (${{ matrix.label }})
+    needs: [lint-and-static]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-dev
+            os: ubuntu-24.04
+            flags: ""
+          - label: linux-release
+            os: ubuntu-24.04
+            flags: "--release"
+          - label: linux-guard
+            os: ubuntu-24.04
+            flags: "--guard"
+          - label: linux-guard-underflow
+            os: ubuntu-24.04
+            flags: "--guard=underflow"
+          - label: macos-arm64-release
+            os: macos-15
+            flags: "--release"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-v${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: bash scripts/install-blood.sh
+
+      - name: Run full uncached test suite (${{ matrix.label }})
+        env:
+          TEST_FLAGS: ${{ matrix.flags }}
+        run: |
+          if [[ -n "${TEST_FLAGS}" ]]; then
+            blood test --frozen "${TEST_FLAGS}"
+          else
+            blood test --frozen
+          fi
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.sanitizer }})
+    needs: [lint-and-static]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, ubsan, tsan]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-v${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: bash scripts/install-blood.sh
+
+      - name: Run test suite under --${{ matrix.sanitizer }}
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
+        run: blood test --frozen "--${SANITIZER}"
+
+  meta-linters:
+    name: Shell, Python, YAML & Workflow Linters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck on scripts/*.sh
+        run: shellcheck --severity=warning scripts/*.sh
+
+      - name: Python lint & format check (ruff)
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check ruff==0.17.8 yamllint==1.38.0
+          ruff check scripts/
+          ruff format --check scripts/
+          yamllint -c .yamllint.yml --strict .github/ .pre-commit-config.yaml .yamllint.yml
+
+      - name: Actionlint (checksum-verified)
+        run: |
+          ACTIONLINT_VER="1.7.12"
+          EXPECTED="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "${TMP}"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VER}/actionlint_${ACTIONLINT_VER}_linux_amd64.tar.gz" \
+            -o "${TMP}/actionlint.tar.gz"
+          echo "${EXPECTED}  ${TMP}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP}/actionlint.tar.gz" -C "${TMP}" actionlint
+          "${TMP}/actionlint" -color

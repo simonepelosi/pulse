@@ -130,6 +130,7 @@ pub struct MatchedParams {
     pub count: u8
 }
 
+/// Constructs an empty `MatchedParams` with zero captured path parameter spans.
 pub fn MatchedParams.empty() -> MatchedParams {
     MatchedParams {
         spans: [ParamSpan { off: 0u32, len: 0u32 }; 16],
