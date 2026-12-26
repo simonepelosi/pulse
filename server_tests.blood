@@ -1,0 +1,169 @@
+namespace pulse
+
+priv fn h_srv_ok(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "exchange-ok:${c.path()}"))
+}
+
+priv fn on_srv_startup(port: u16) {
+    let _ = port
+}
+
+priv fn on_srv_shutdown() {}
+
+priv layer ChunkedPullStream: LiveStream {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn resolve(_meta: http.RequestMeta, mut req: http.Request) -> Option<http.Outcome> {
+        let p = std.text.from_utf8_lossy(req.path())
+        if p == "/stream" {
+            sent.store(0u64, std.sync.Ordering.Relaxed)
+            let head = http.ResponseHead.new(200u16)
+            return .Some(http.Outcome.Pull { head: move head, flight: http.FlightId.new(1u64) })
+        }
+        .None
+    }
+
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let n = sent.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if n == 0u64 {
+            out.push_str("chunk-1|")
+            http.PullStep.More
+        } else if n == 1u64 {
+            out.push_str("chunk-2")
+            http.PullStep.More
+        } else {
+            http.PullStep.Done
+        }
+    }
+}
+
+test "server: PulseExchange bridges regular routes and LiveStream chunked Outcome.Pull via call_exchange" {
+    let app = pulse.new()
+    let _ = app.use_request_id()
+    let _ = app.get("/api/ping", h_srv_ok)?
+
+    provide { Dispatch.None, std.Log.Null, ChunkedPullStream, PulseExchangeView(app) } {
+        // 1. Regular route goes through pulse router + middleware
+        let r_reg = http.call_exchange(http.TestReq.get("/api/ping"))
+        assert r_reg.status == 200u16
+        assert r_reg.body_text()? == "exchange-ok:/api/ping"
+        assert r_reg.header("X-Request-ID") is .Some(_)
+
+        // 2. Live streaming route returns true chunked Outcome.Pull
+        let r_pull = http.call_exchange(http.TestReq.get("/stream"))
+        assert r_pull.status == 200u16
+        assert r_pull.body_text()? == "chunk-1|chunk-2"
+    }
+}
+
+test "server: TCP lifecycle hooks and graceful SIGTERM drain" {
+    let app = pulse.new()
+    let _ = app.use_body_limit(BodyLimitConfig.kib(64u64))
+    let _ = app.get("/health", h_srv_ok)?
+
+    let scfg = app.to_server_config("127.0.0.1:0", false, 50u64)?
+    assert scfg.config.max_body == 65_536u64 && scfg.drain_ms == 50u64
+
+    let lifecycle = ServerLifecycle {
+        on_startup: .Some(on_srv_startup),
+        on_shutdown: .Some(on_srv_shutdown),
+    }
+
+    provide {
+        Dispatch.None,
+        std.Log.Null,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+    } {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let opts = http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 20u64 }
+        app.start_with_lifecycle_on_signals("127.0.0.1:0", watcher, opts, false, lifecycle)?
+    }
+
+    // Exchange-backed TCP server (enables LiveStream Pull/SSE/WebSocket/Pipe over TCP)
+    let app_ex = pulse.new()
+    let _ = app_ex.get("/health", h_srv_ok)?
+    provide {
+        Dispatch.None,
+        std.Log.Null,
+        LiveStream.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+    } {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let opts = http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 20u64 }
+        app_ex.start_exchange_on_signals("127.0.0.1:0", watcher, opts, false, lifecycle)?
+    }
+}
+
+test "server: Unix domain socket server with graceful SIGTERM drain" {
+    let lifecycle = ServerLifecycle {
+        on_startup: .Some(on_srv_startup),
+        on_shutdown: .Some(on_srv_shutdown),
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "pu")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = "${dir.path()}/p.sock"
+        let app_unix = pulse.new()
+        let _ = app_unix.get("/health", h_srv_ok)?
+
+        provide {
+            Dispatch.None,
+            std.Log.Null,
+            std.sys.Signals.Test,
+        } {
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            defer std.sys.SignalWatcher.close(move watcher)?
+            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            let opts = http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 20u64 }
+            app_unix.start_unix_on_signals(sock_path, watcher, opts, lifecycle)?
+        }
+    }
+}
+
+test "server: start_sharded_until ergonomic multi-core helper" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new<bool>(true)
+        let sh_cfg = ShardedConfig { addr: "127.0.0.1:0", shards: 2u64, idle_poll_ms: 5u64 }
+        start_sharded_until(sh_cfg, stop, |_shard_id| {
+            let a = pulse.new()
+            let _ = try a.get("/ok", h_srv_ok)
+            a.into_handler()
+        })?
+    }
+}
+
+test "server: TLS PEM and file loaders reject invalid or missing PEM cleanly" {
+    let _ = ServerLifecycle.default()
+    let _ = ShardedConfig.default()
+    let bad_tls = try tls_server_from_pem(b"not-a-cert", b"not-a-key")
+    assert match move bad_tls {
+        .Err(_) => true,
+        .Ok(srv) => {
+            srv.close()
+            false
+        },
+    }
+    provide { std.sys.Host } {
+        let missing_tls: Option<tls.TlsServer> = try tls_server_from_files("/nonexistent/pulse-cert.pem", "/nonexistent/pulse-key.pem")
+        assert match move missing_tls {
+            .None => true,
+            .Some(srv) => {
+                srv.close()
+                false
+            },
+        }
+    }
+}

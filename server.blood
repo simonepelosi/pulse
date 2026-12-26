@@ -1,0 +1,460 @@
+namespace pulse
+
+/// Optional startup/shutdown lifecycle callbacks for `pulse` production servers.
+@derive(Copy)
+pub struct ServerLifecycle {
+    /// Invoked after the listening socket is bound, receiving the effective bound port (`0` for Unix sockets).
+    pub on_startup: Option<fn(u16) -> ()> = .None
+    /// Invoked after the server finishes graceful drain and exits.
+    pub on_shutdown: Option<fn() -> ()> = .None
+}
+
+/// Default no-op `ServerLifecycle`.
+pub fn ServerLifecycle.default() -> ServerLifecycle {
+    ServerLifecycle {}
+}
+
+/// Configuration for `pulse.start_sharded_until` shared-nothing multi-core serving.
+pub struct ShardedConfig {
+    pub addr: str = ":8080"
+    pub shards: u64 = 4u64
+    pub idle_poll_ms: u64 = 25u64
+}
+
+/// Default `ShardedConfig` (`:8080`, 4 shards, 25 ms idle poll).
+pub fn ShardedConfig.default() -> ShardedConfig {
+    ShardedConfig {}
+}
+
+/// Effect-polymorphic live streaming hook layered beneath `PulseExchange` (`http.Exchange`).
+///
+/// Return `.Some(http.Outcome)` from `resolve` to handle a request as a true non-buffered
+/// `Outcome.Pull` chunked stream, `Outcome.Sse` live hub stream, `Outcome.Upgrade` WebSocket
+/// handoff, or `Outcome.Pipe` zero-copy upstream splice; return `.None` to dispatch normally
+/// through `pulse.App`'s radix router, middleware pipeline, and handlers.
+pub service LiveStream default LiveStream.None {
+    /// Inspects `req` before normal `pulse.App` dispatch; return `.Some(outcome)` to handle live.
+    fn resolve(meta: http.RequestMeta, mut req: http.Request) -> Option<http.Outcome> {
+        .None
+    }
+
+    /// Produces the next response chunk for an active `http.Outcome.Pull` stream.
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        http.PullStep.Done
+    }
+
+    /// Receives a detached connection after a `101 Switching Protocols` WebSocket upgrade flushes.
+    fn on_upgrade(
+        meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        .Some(move detached)
+    }
+
+    /// Invoked when a live stream or reply finishes on the reactor loop.
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {}
+}
+
+/// Default no-op `LiveStream` layer delegating every request to `pulse.App`.
+pub layer LiveStream.None: LiveStream {}
+
+/// Owning `http.Exchange` layer bridging `pulse.App` onto `pkg/http`'s Rung 2 `http.BoundServer`
+/// (enabling TLS 1.3, live `Pull`/SSE/WebSocket streaming, and `PipeLane`).
+pub layer PulseExchange(move app: App): http.Exchange needs { Dispatch, std.Log, LiveStream } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if LiveStream.resolve(meta, mut req) is .Some(live) {
+            return move live
+        }
+        http.Outcome.Reply(app.handle_request_with_log(mut req))
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        LiveStream.pull(meta, flight, mut out)
+    }
+
+    fn on_upgrade(
+        meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        LiveStream.on_upgrade(meta, flight, move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        LiveStream.on_close(meta, reason)
+    }
+}
+
+/// Borrowing `http.Exchange` layer over `view App` (ideal for zero-clone `http.call_exchange` tests).
+pub layer PulseExchangeView(app: view App): http.Exchange needs { Dispatch, std.Log, LiveStream } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if LiveStream.resolve(meta, mut req) is .Some(live) {
+            return move live
+        }
+        http.Outcome.Reply(app.handle_request_with_log(mut req))
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        LiveStream.pull(meta, flight, mut out)
+    }
+
+    fn on_upgrade(
+        meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        LiveStream.on_upgrade(meta, flight, move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        LiveStream.on_close(meta, reason)
+    }
+}
+
+/// Builds a `http.ServerConfig` for `http.BoundServer` inheriting `app`'s strictest global `BodyLimit`.
+pub fn App.to_server_config(
+    app: App,
+    addr: str,
+    reuseport: bool = false,
+    drain_ms: u64 = 5000u64,
+) -> http.ServerConfig fails { AddrError } {
+    let (ip, port) = parse_listen_addr(addr)?
+    let opts = app.serve_options()
+    http.ServerConfig {
+        addr: ip,
+        port,
+        reuseport,
+        config: opts.config,
+        max_conns: opts.max_conns,
+        tick_ms: opts.tick_ms,
+        drain_ms,
+    }
+}
+
+/// Starts `app` bound to `addr` (IPv4 or IPv6) with `std.Log`, graceful signal drain, and
+/// `ServerLifecycle` startup/shutdown hooks.
+pub fn App.start_with_lifecycle_on_signals(
+    move app: App,
+    addr: str,
+    signals: std.sys.SignalWatcher,
+    options: http.ServeOptions = http.ServeOptions {},
+    reuseport: bool = false,
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs { Dispatch, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, reuseport)?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) ?? 0u16
+    if lifecycle.on_startup is .Some(cb) {
+        cb(bound_port)
+    }
+    defer {
+        if lifecycle.on_shutdown is .Some(cb) {
+            cb()
+        }
+    }
+    provide { PulseHttpLog(move app) } {
+        http.serve_on_signals(listener, signals, merged) { _ms => http.TickAction.Continue }?
+    }
+}
+
+/// Starts `app` bound to `addr` with automatic `SIGINT`/`SIGTERM` watching, `std.Log`, and lifecycle hooks.
+pub fn App.start_with_lifecycle(
+    move app: App,
+    addr: str,
+    options: http.ServeOptions = http.ServeOptions {},
+    reuseport: bool = false,
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs { Dispatch, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_with_lifecycle_on_signals(addr, watcher, options, reuseport, lifecycle)?
+}
+
+/// Starts `app` on `addr` using `PulseExchange` (`http.Exchange`) + `LiveStream` on the reactor
+/// loop, enabling non-buffered `Outcome.Pull` streaming, live `Outcome.Sse` hubs, `Outcome.Upgrade`
+/// WebSockets, and `Outcome.Pipe` zero-copy upstream splicing with graceful signal drain.
+pub fn App.start_exchange_on_signals(
+    move app: App,
+    addr: str,
+    signals: std.sys.SignalWatcher,
+    options: http.ServeOptions = http.ServeOptions {},
+    reuseport: bool = false,
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs {
+        Dispatch,
+        std.Log,
+        LiveStream,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Signals,
+    }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, reuseport)?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) ?? 0u16
+    if lifecycle.on_startup is .Some(cb) {
+        cb(bound_port)
+    }
+    defer {
+        if lifecycle.on_shutdown is .Some(cb) {
+            cb()
+        }
+    }
+    provide { PulseExchange(move app) } {
+        let router = http.compile_exchange()?
+        let session = http.ExchangeSession.new()
+        defer http.ExchangeSession.close(move session)
+        let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, merged)?
+        defer {
+            reactor.release_pipe_lane()
+            cycle.close(mut reactor)
+            reactor.close_sockets(transport)
+        }
+        while !reactor.is_drained() {
+            let now = cycle.begin(mut reactor, mut transport, signals)?
+            http.Reactor.dispatch_exchange_sockets(mut reactor, transport, router, session, now)?
+            cycle.end(mut reactor, mut transport, now, http.TickAction.Continue)
+        }
+    }
+}
+
+/// Starts `app` on `addr` using `PulseExchange` (`LiveStream` streaming, SSE, WebSocket, Pipe)
+/// with automatic `SIGINT`/`SIGTERM` watching.
+pub fn App.start_exchange(
+    move app: App,
+    addr: str,
+    options: http.ServeOptions = http.ServeOptions {},
+    reuseport: bool = false,
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs {
+        Dispatch,
+        std.Log,
+        LiveStream,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Signals,
+    }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_exchange_on_signals(addr, watcher, options, reuseport, lifecycle)?
+}
+
+/// Starts `app` listening on a Unix domain socket (`socket_path`, e.g. `"/tmp/pulse.sock"`) with
+/// graceful signal drain, `std.Log`, and lifecycle hooks.
+pub fn App.start_unix_on_signals(
+    move app: App,
+    socket_path: str,
+    signals: std.sys.SignalWatcher,
+    options: http.ServeOptions = http.ServeOptions {},
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs { Dispatch, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let merged = app.serve_options(options)
+    let listener = std.sys.Unix.listen(socket_path, 128)?
+    defer std.sys.Net.close_quiet(move listener)
+    if lifecycle.on_startup is .Some(cb) {
+        cb(0u16)
+    }
+    defer {
+        if lifecycle.on_shutdown is .Some(cb) {
+            cb()
+        }
+    }
+    provide { PulseHttpLog(move app) } {
+        http.serve_on_signals(listener, signals, merged) { _ms => http.TickAction.Continue }?
+    }
+}
+
+/// Starts `app` on a Unix domain socket with automatic `SIGINT`/`SIGTERM` signal watching.
+pub fn App.start_unix(
+    move app: App,
+    socket_path: str,
+    options: http.ServeOptions = http.ServeOptions {},
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs { Dispatch, std.Log, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_unix_on_signals(socket_path, watcher, options, lifecycle)?
+}
+
+/// Builds a `tls.TlsServer` (ALPN `["http/1.1"]`, fallback identity 0) directly from PEM certificate
+/// chain and private key bytes.
+pub fn tls_server_from_pem(
+    cert_pem: [u8],
+    key_pem: [u8],
+    move names: Vec<str> = ["localhost"],
+) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let id = tls.ServerIdentity.from_pem(cert_pem, key_pem, move names)?
+    let cfg = tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: ["http/1.1"],
+    }
+    tls.TlsServer.from_config(move cfg)?
+}
+
+/// Loads PEM certificate chain and private key files from disk (`needs { std.sys.Fs }`) and
+/// builds a `tls.TlsServer` ready for `app.start_tls(...)` (Echo `StartTLS` ergonomics).
+pub fn tls_server_from_files(
+    cert_path: str,
+    key_path: str,
+    move names: Vec<str> = ["localhost"],
+) -> tls.TlsServer
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, tls.ServerConfigError }
+{
+    let cert_bytes = std.sys.Fs.read(cert_path)?
+    let key_bytes = std.sys.Fs.read(key_path)?
+    tls_server_from_pem(cert_bytes.view_of(), key_bytes.view_of(), move names)?
+}
+
+/// Starts `app` over TLS 1.3 (`tls.TlsServer`) using `pkg/http`'s `http.BoundServer.run_tls_on_signals`
+/// with graceful signal drain, `LiveStream` support, and lifecycle hooks.
+pub fn App.start_tls_on_signals(
+    move app: App,
+    addr: str,
+    move tls_server: tls.TlsServer,
+    signals: std.sys.SignalWatcher,
+    reuseport: bool = false,
+    drain_ms: u64 = 5000u64,
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs {
+        Dispatch,
+        std.Log,
+        LiveStream,
+        http.Ticker,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Signals,
+    }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let cfg = try {
+        app.to_server_config(addr, reuseport, drain_ms)?
+    } catch {
+        e => {
+            tls_server.close()
+            fail e
+        },
+    }
+    let (bound, handle) = try {
+        http.BoundServer.bind(move cfg)?
+    } catch {
+        e => {
+            tls_server.close()
+            fail e
+        },
+    }
+    let bound_port = bound.port()
+    handle.release()
+    if lifecycle.on_startup is .Some(cb) {
+        cb(bound_port)
+    }
+    defer {
+        if lifecycle.on_shutdown is .Some(cb) {
+            cb()
+        }
+    }
+    provide { PulseExchange(move app) } {
+        bound.run_tls_on_signals(move tls_server, signals)?
+    }
+}
+
+/// Starts `app` over TLS 1.3 bound to `addr` with automatic `SIGINT`/`SIGTERM` signal watching.
+pub fn App.start_tls(
+    move app: App,
+    addr: str,
+    move tls_server: tls.TlsServer,
+    reuseport: bool = false,
+    drain_ms: u64 = 5000u64,
+    lifecycle: ServerLifecycle = ServerLifecycle.default(),
+)
+    needs {
+        Dispatch,
+        std.Log,
+        LiveStream,
+        http.Ticker,
+        http.SseHub,
+        http.WorkerLane,
+        http.PipeLane,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Signals,
+    }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let watcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        e => {
+            tls_server.close()
+            fail e
+        },
+    }
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_tls_on_signals(addr, move tls_server, watcher, reuseport, drain_ms, lifecycle)?
+}
+
+/// Starts a shared-nothing multi-core sharded server running `cfg.shards` independent `http.Reactor`
+/// threads bound via `SO_REUSEPORT`, stopping cleanly when `stop` becomes `true`.
+/// Pass `|shard_id| { build_app().into_handler() }` as `make_handler`.
+pub fn start_sharded_until(
+    cfg: ShardedConfig,
+    stop: std.sync.Atomic<bool>,
+    make_handler: |u64| -> PulseHandler from {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { AddrError, std.sys.IoError }
+{
+    let (ip, port) = parse_listen_addr(cfg.addr)?
+    let shards = if cfg.shards == 0u64 { 1u64 } else { cfg.shards }
+    let ls = http.listen_shards(ip, port, shards)?
+    defer http.ListenerShards.close(move ls)
+    let borrowed = ls.borrowed()
+    http.serve_sharded_until<PulseHandler>(
+        borrowed.view_of(),
+        stop,
+        cfg.idle_poll_ms,
+        make_handler,
+        |move _h| {},
+    )?
+}
