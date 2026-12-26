@@ -1,0 +1,287 @@
+namespace pulse
+
+/// Structured HTTP error carrying status code, machine-readable error code,
+/// client-safe message, and server-only internal diagnostic detail.
+///
+/// `internal` is NEVER serialized to clients unless `App` debug mode is explicitly enabled.
+@derive(Eq, Show)
+pub struct HttpError {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub internal: str = ""
+    pub allow: str = ""
+    pub retry_after: Option<u64> = .None
+    pub www_authenticate: str = ""
+}
+
+impl http.Status for HttpError {
+    fn status(e: Self) -> u16 { e.status }
+}
+
+/// Constructs an `HttpError` with explicit status, machine-readable code, and client-safe message.
+pub fn HttpError.new(status: u16, code: str, message: str) -> HttpError {
+    HttpError {
+        status,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Attaches server-only diagnostic detail (hidden from clients unless debug mode is enabled).
+pub fn HttpError.with_internal(move e: HttpError, detail: str) -> HttpError {
+    HttpError { internal: detail.clone(), ..e }
+}
+
+/// Attaches an `Allow` header value (used by `405 Method Not Allowed`).
+pub fn HttpError.with_allow(move e: HttpError, allow: str) -> HttpError {
+    HttpError { allow: allow.clone(), ..e }
+}
+
+/// Attaches a `Retry-After` duration in seconds (used by `429 Too Many Requests` / `503`).
+pub fn HttpError.with_retry_after(move e: HttpError, secs: u64) -> HttpError {
+    HttpError { retry_after: .Some(secs), ..e }
+}
+
+/// Attaches a `WWW-Authenticate` challenge header (used by `401 Unauthorized`).
+pub fn HttpError.with_www_authenticate(move e: HttpError, challenge: str) -> HttpError {
+    HttpError { www_authenticate: challenge.clone(), ..e }
+}
+
+/// `400 Bad Request` error constructor.
+pub fn HttpError.bad_request(message: str) -> HttpError {
+    HttpError.new(400u16, "BAD_REQUEST", message)
+}
+
+/// `401 Unauthorized` error constructor.
+pub fn HttpError.unauthorized(message: str) -> HttpError {
+    HttpError.new(401u16, "UNAUTHORIZED", message)
+}
+
+/// `403 Forbidden` error constructor.
+pub fn HttpError.forbidden(message: str) -> HttpError {
+    HttpError.new(403u16, "FORBIDDEN", message)
+}
+
+/// `404 Not Found` error constructor.
+pub fn HttpError.not_found(message: str) -> HttpError {
+    HttpError.new(404u16, "NOT_FOUND", message)
+}
+
+/// `405 Method Not Allowed` error constructor carrying canonical `Allow` header value.
+pub fn HttpError.method_not_allowed(allow: str) -> HttpError {
+    HttpError.new(405u16, "METHOD_NOT_ALLOWED", "method not allowed").with_allow(allow)
+}
+
+/// `409 Conflict` error constructor.
+pub fn HttpError.conflict(message: str) -> HttpError {
+    HttpError.new(409u16, "CONFLICT", message)
+}
+
+/// `413 Payload Too Large` error constructor.
+pub fn HttpError.payload_too_large(message: str) -> HttpError {
+    HttpError.new(413u16, "PAYLOAD_TOO_LARGE", message)
+}
+
+/// `415 Unsupported Media Type` error constructor.
+pub fn HttpError.unsupported_media_type(message: str) -> HttpError {
+    HttpError.new(415u16, "UNSUPPORTED_MEDIA_TYPE", message)
+}
+
+/// `422 Unprocessable Entity` error constructor.
+pub fn HttpError.unprocessable_entity(message: str) -> HttpError {
+    HttpError.new(422u16, "UNPROCESSABLE_ENTITY", message)
+}
+
+/// `429 Too Many Requests` error constructor.
+pub fn HttpError.too_many_requests(message: str, retry_after_secs: u64 = 1u64) -> HttpError {
+    HttpError.new(429u16, "TOO_MANY_REQUESTS", message).with_retry_after(retry_after_secs)
+}
+
+/// `500 Internal Server Error` constructor (never exposes internal detail unless debug mode is on).
+pub fn HttpError.internal_error(internal_detail: str) -> HttpError {
+    HttpError.new(500u16, "INTERNAL_ERROR", "internal server error").with_internal(internal_detail)
+}
+
+/// `504 Gateway Timeout` error constructor.
+pub fn HttpError.gateway_timeout(message: str) -> HttpError {
+    HttpError.new(504u16, "GATEWAY_TIMEOUT", message)
+}
+
+/// Converts any error implementing `pkg/http`'s `http.Status` into an `HttpError`.
+pub fn HttpError.from_http_status<E: http.Status>(err: E, message: str = "") -> HttpError {
+    let st = http.status_of(err)
+    let code = http.status_error_code(st)
+    let msg = if message.is_empty() { http.reason(st) } else { message.clone() }
+    HttpError.new(st, code, msg)
+}
+
+/// Domain-to-HTTP error conversion trait (RFC-001 Pillar 3 / Profile 2B).
+///
+/// Implement this trait on rich domain error enums (`UserError`, `OrderError`, etc.) so
+/// handlers can fail natively via `fails { DomainError }` and map cleanly to `HttpError`.
+pub trait IntoHttpError {
+    fn into_http_error(move e: Self) -> HttpError
+}
+
+impl IntoHttpError for HttpError {
+    fn into_http_error(move e: Self) -> HttpError { e }
+}
+
+impl IntoHttpError for RouteError {
+    fn into_http_error(move e: Self) -> HttpError {
+        HttpError.internal_error(std.text.show(e))
+    }
+}
+
+impl IntoHttpError for ReverseError {
+    fn into_http_error(move e: Self) -> HttpError {
+        HttpError.internal_error(std.text.show(e))
+    }
+}
+
+impl IntoHttpError for std.json.Bad {
+    fn into_http_error(move e: Self) -> HttpError {
+        let msg = match e.field {
+            .Some(f) => "invalid JSON field '$f'",
+            .None => "invalid JSON payload",
+        }
+        HttpError.bad_request(msg).with_internal(std.text.show(e))
+    }
+}
+
+impl IntoHttpError for http.InvalidHeader {
+    fn into_http_error(move e: Self) -> HttpError {
+        HttpError.bad_request("invalid HTTP header").with_internal(std.text.show(e))
+    }
+}
+
+impl IntoHttpError for http.QueryError {
+    fn into_http_error(move e: Self) -> HttpError {
+        HttpError.bad_request(e.describe())
+    }
+}
+
+impl IntoHttpError for http.ParamError {
+    fn into_http_error(move e: Self) -> HttpError {
+        HttpError.bad_request(e.describe())
+    }
+}
+
+impl IntoHttpError for std.Malformed {
+    fn into_http_error(move e: Self) -> HttpError {
+        HttpError.bad_request("malformed request input").with_internal(std.text.show(e))
+    }
+}
+
+impl IntoHttpError for std.NotFound {
+    fn into_http_error(move _e: Self) -> HttpError {
+        HttpError.not_found("resource not found")
+    }
+}
+
+impl IntoHttpError for std.Overflow {
+    fn into_http_error(move _e: Self) -> HttpError {
+        HttpError.bad_request("numeric value out of range")
+    }
+}
+
+impl IntoHttpError for std.tasks.Timeout {
+    fn into_http_error(move _e: Self) -> HttpError {
+        HttpError.gateway_timeout("request timed out")
+    }
+}
+
+/// Converts any `Result<T, E>` (typically produced by Blood's `try expr`) into `Result<T, HttpError>`.
+pub fn adapt<T, E: IntoHttpError>(move r: Result<T, E>) -> Result<T, HttpError> {
+    match move r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(IntoHttpError.into_http_error(move e)),
+    }
+}
+
+/// Converts any `Result<T, E>` (from `try expr`) into `T fails { HttpError }`.
+pub fn map_err<T, E: IntoHttpError>(move r: Result<T, E>) -> T fails { HttpError } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail IntoHttpError.into_http_error(move e),
+    }
+}
+
+/// Converts a single domain error value into `HttpError`.
+pub fn to_http_error<E: IntoHttpError>(move e: E) -> HttpError {
+    IntoHttpError.into_http_error(move e)
+}
+
+/// Default client-facing JSON error body:
+/// `{ "error": { "code": "...", "message": "...", "request_id": "..." } }`
+@derive(std.Json, Eq, Show)
+pub struct ErrorBody {
+    pub code: str
+    pub message: str
+    pub request_id: str
+}
+
+/// Outer JSON envelope for production error responses (never includes `internal`).
+@derive(std.Json, Eq, Show)
+pub struct ErrorEnvelope {
+    pub error: ErrorBody
+}
+
+/// Debug-mode JSON error body (only emitted when `App` debug mode is explicitly enabled).
+@derive(std.Json, Eq, Show)
+pub struct DebugErrorBody {
+    pub code: str
+    pub message: str
+    pub request_id: str
+    pub internal: str
+}
+
+/// Outer JSON envelope for debug-mode error responses.
+@derive(std.Json, Eq, Show)
+pub struct DebugErrorEnvelope {
+    pub error: DebugErrorBody
+}
+
+/// Default global error handler producing the structured JSON envelope and protocol headers
+/// (`Allow`, `Retry-After`, `WWW-Authenticate`). Never exposes `internal` unless `debug` is true.
+pub fn default_error_handler(move err: HttpError, move c: Context, debug: bool) -> Response {
+    let rid = c.request_id_cloned()
+    let raw = if debug && !err.internal.is_empty() {
+        let env = DebugErrorEnvelope {
+            error: DebugErrorBody {
+                code: err.code,
+                message: err.message,
+                request_id: rid.clone(),
+                internal: err.internal,
+            },
+        }
+        http.Response.json(err.status, env)
+    } else {
+        let env = ErrorEnvelope {
+            error: ErrorBody {
+                code: err.code,
+                message: err.message,
+                request_id: rid.clone(),
+            },
+        }
+        http.Response.json(err.status, env)
+    }
+
+    let resp = Response.from_raw(move raw)
+    if !err.allow.is_empty() {
+        resp = resp.with_header("Allow", err.allow)
+    }
+    if err.retry_after is .Some(secs) {
+        let s: str = ""
+        std.text.push_u64(mut s, secs)
+        resp = resp.with_header("Retry-After", s)
+    }
+    if !err.www_authenticate.is_empty() {
+        resp = resp.with_header("WWW-Authenticate", err.www_authenticate)
+    }
+    if !rid.is_empty() {
+        resp = resp.with_header("X-Request-ID", rid)
+    }
+    resp
+}

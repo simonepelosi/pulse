@@ -1,0 +1,687 @@
+namespace pulse
+
+/// Thin value-returning HTTP response wrapper over `pkg/http`'s `http.Response`.
+///
+/// Prevents double-writes and forgotten responses while exposing zero-lock-in access
+/// to the underlying `http.Response`.
+pub struct Response {
+    pub raw: http.Response
+}
+
+/// Wraps an existing `pkg/http` `http.Response`.
+pub fn Response.from_raw(move raw: http.Response) -> Response {
+    Response { raw: move raw }
+}
+
+/// Unwraps into the underlying `pkg/http` `http.Response` with zero copying.
+pub fn Response.into_raw(move r: Response) -> http.Response {
+    r.raw
+}
+
+/// Borrows the underlying `http.Response`.
+pub fn Response.raw_view(r: Response) -> view http.Response from { r } {
+    r.raw
+}
+
+/// HTTP status code of `r`.
+pub fn Response.status(r: Response) -> u16 {
+    r.raw.status
+}
+
+/// Reads the first response header matching `name` (ASCII case-insensitive).
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    r.raw.header(name)
+}
+
+/// Replaces or sets header `name` to `value`. Invalid header names/values are safely ignored by `pkg/http`.
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    Response { raw: r.raw.with_header(name, value) }
+}
+
+/// Appends header `name: value` (preserving earlier headers with the same name, e.g. `Set-Cookie`).
+pub fn Response.with_added_header(move r: Response, name: str, value: str) -> Response {
+    Response { raw: r.raw.with_added_header(name, value) }
+}
+
+/// Overrides the `Content-Type` header.
+pub fn Response.with_content_type(move r: Response, content_type: str) -> Response {
+    Response { raw: r.raw.with_content_type(content_type) }
+}
+
+/// Overrides the HTTP status code.
+pub fn Response.with_status(move r: Response, status: u16) -> Response {
+    let raw = r.raw
+    raw.status = status
+    Response { raw: move raw }
+}
+
+/// Appends a `Set-Cookie` header formatted via `pkg/http`'s `http.Cookie.format`.
+/// Malformed cookie names/values are safely ignored without trapping.
+pub fn Response.with_cookie(
+    move r: Response,
+    name: str,
+    value: str,
+    opts: http.CookieOptions = http.CookieOptions {},
+) -> Response {
+    if http.Cookie.format(name, value, opts) is .Some(cookie_line) {
+        Response { raw: r.raw.with_added_header("Set-Cookie", cookie_line) }
+    } else {
+        r
+    }
+}
+
+/// Builds a JSON response serialized with `std.Json`.
+pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response {
+    Response { raw: http.Response.json(status, value) }
+}
+
+/// Builds a plain-text (`text/plain; charset=utf-8`) response.
+pub fn Response.text(status: u16, move body: str) -> Response {
+    Response { raw: http.Response.text(status, move body) }
+}
+
+/// Builds an HTML (`text/html; charset=utf-8`) response.
+pub fn Response.html(status: u16, move markup: str) -> Response {
+    Response { raw: http.Response.text(status, move markup).with_content_type("text/html; charset=utf-8") }
+}
+
+/// Builds a binary response with explicit `Content-Type`.
+pub fn Response.blob(status: u16, content_type: str, move bytes: Vec<u8>) -> Response {
+    Response { raw: http.Response.bytes(status, move bytes).with_content_type(content_type) }
+}
+
+/// Builds an empty bodyless response (e.g. `204 No Content`).
+pub fn Response.no_content(status: u16 = 204u16) -> Response {
+    Response { raw: http.Response.empty(status) }
+}
+
+/// Builds an HTTP redirect response (`301`, `302`, `303`, `307`, `308`) with `Location`.
+pub fn Response.redirect(status: u16, location: str) -> Response {
+    Response { raw: http.Response.empty(status).with_header("Location", location) }
+}
+
+/// Builds a buffered streaming response by concatenating `chunks` under `content_type`.
+pub fn Response.stream(status: u16, content_type: str, chunks: Vec<Vec<u8>>) -> Response {
+    let total: u64 = 0u64
+    for ch in chunks {
+        total += ch.len()
+    }
+    let out = Vec.with_capacity<u8>(total)
+    for ch in chunks {
+        Vec.append_copy(mut out, ch)
+    }
+    Response.blob(status, content_type, move out)
+}
+
+/// Server-Sent Event frame specification delegating wire formatting directly to `pkg/http`.
+@derive(Eq, Show)
+pub struct SseMessage {
+    pub event: Option<str> = .None
+    pub id: Option<str> = .None
+    pub data: str
+    pub retry_ms: Option<u64> = .None
+}
+
+/// Convenience constructor for a data-only SSE message.
+pub fn SseMessage.data(data: str) -> SseMessage {
+    SseMessage { data: data.clone() }
+}
+
+/// Convenience constructor for a named SSE event.
+pub fn SseMessage.named(event: str, data: str) -> SseMessage {
+    SseMessage { event: .Some(event.clone()), data: data.clone() }
+}
+
+/// Builds an SSE (`text/event-stream`) response formatted via `http.write_sse_event`.
+pub fn Response.sse(events: Vec<SseMessage>) -> Response {
+    let out = std.bytes.Bytes.new()
+    for ev in events {
+        http.write_sse_event(mut out, ev.event, ev.id, ev.data, ev.retry_ms)
+    }
+    let body = std.bytes.Bytes.into_vec(move out)
+    Response.blob(200u16, "text/event-stream; charset=utf-8", move body)
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+/// Per-request HTTP context wrapping `pkg/http`'s `http.Request` alongside extracted
+/// route parameters and lightweight HTTP metadata (`request_id`, auth subject, etc.).
+pub struct Context {
+    priv req: http.Request
+    priv route_id: u32
+    priv route_pattern: str
+    priv inline_p0: str
+    priv inline_p1: str
+    priv param_names: Vec<str>
+    priv params: MatchedParams
+    priv path_override: str
+    priv request_id: str
+    priv remote_ip: str
+    priv meta: Vec<(str, str)>
+}
+
+/// Constructs a `Context` from a `pkg/http` `http.Request` and optional matched route metadata.
+pub fn Context.new(
+    move req: http.Request,
+    route_id: u32 = NO_ROUTE,
+    route_pattern: str = "",
+    move param_names: Vec<str> = [],
+    move params: MatchedParams = MatchedParams.empty(),
+    path_override: str = "",
+    remote_ip: str = "127.0.0.1",
+) -> Context {
+    Context {
+        req: move req,
+        route_id,
+        route_pattern: route_pattern.clone(),
+        inline_p0: "",
+        inline_p1: "",
+        param_names: move param_names,
+        params: move params,
+        path_override: path_override.clone(),
+        request_id: "",
+        remote_ip: remote_ip.clone(),
+        meta: [],
+    }
+}
+
+/// Zero-heap-alloc constructor used on the `App` hot path for routes with 0..2 path parameters.
+priv fn context_new_inline(
+    move req: http.Request,
+    route_id: u32,
+    move route_pattern: str,
+    move p0: str,
+    move p1: str,
+    move param_names: Vec<str>,
+    move params: MatchedParams,
+    path_override: str,
+) -> Context {
+    Context {
+        req: move req,
+        route_id,
+        route_pattern: move route_pattern,
+        inline_p0: move p0,
+        inline_p1: move p1,
+        param_names: move param_names,
+        params: move params,
+        path_override: path_override.clone(),
+        request_id: "",
+        remote_ip: "127.0.0.1",
+        meta: [],
+    }
+}
+
+/// Direct read borrow of the underlying `pkg/http` `http.Request`.
+pub fn Context.raw_request(c: Context) -> view http.Request from { c } {
+    c.req
+}
+
+/// Direct access to the parsed `http.RequestHead`.
+pub fn Context.raw_head(c: Context) -> http.RequestHead {
+    c.req.head
+}
+
+/// Consumes `Context` and returns the underlying `http.Request` (zero lock-in escape hatch).
+pub fn Context.into_raw_request(move c: Context) -> http.Request {
+    c.req
+}
+
+/// HTTP request method.
+pub fn Context.method(c: Context) -> http.Method {
+    c.req.method()
+}
+
+/// Raw request path bytes (returns rewritten path if a `Pre` middleware rewrote it).
+pub fn Context.path_bytes(c: Context) -> [u8] from { c } {
+    if !c.path_override.is_empty() {
+        c.path_override
+    } else {
+        c.req.path()
+    }
+}
+
+/// Request path as UTF-8 string (total, lossy on invalid UTF-8).
+pub fn Context.path(c: Context) -> str {
+    if !c.path_override.is_empty() {
+        c.path_override.clone()
+    } else {
+        std.text.from_utf8_lossy(c.req.path())
+    }
+}
+
+/// Matched `route_id`, or `NO_ROUTE` if unmatched.
+pub fn Context.route_id(c: Context) -> u32 {
+    c.route_id
+}
+
+/// Matched route pattern (e.g. `"/users/:id"`), or `""` if unmatched.
+pub fn Context.route_pattern(c: Context) -> view str from { c } {
+    c.route_pattern
+}
+
+/// Zero-copy raw bytes of named path parameter `name`.
+pub fn Context.param_raw(c: Context, name: str) -> Option<[u8]> from { c } {
+    let limit = c.params.count.to_u64()
+    if limit == 0u64 {
+        return .None
+    }
+    let pbytes = c.path_bytes()
+    if c.param_names.is_empty() {
+        if !c.inline_p0.is_empty() && c.inline_p0 == name {
+            return .Some(c.params.raw_bytes(pbytes, 0u64))
+        }
+        if limit >= 2u64 && !c.inline_p1.is_empty() && c.inline_p1 == name {
+            return .Some(c.params.raw_bytes(pbytes, 1u64))
+        }
+        return .None
+    }
+    let names_len = c.param_names.len()
+    let n = if limit < names_len { limit } else { names_len }
+    for i in 0u64..n {
+        if c.param_names[i] == name {
+            return .Some(c.params.raw_bytes(pbytes, i))
+        }
+    }
+    .None
+}
+
+/// Total, panic-free percent-decoded value of named path parameter `name`.
+pub fn Context.param(c: Context, name: str) -> Option<str> {
+    let .Some(raw) = c.param_raw(name) else { return .None }
+    .Some(percent_decode_path_bytes(raw))
+}
+
+/// Total, panic-free percent-decoded value of path parameter at positional slot `idx`.
+pub fn Context.param_at(c: Context, idx: u64) -> Option<str> {
+    if idx >= c.params.count.to_u64() {
+        return .None
+    }
+    .Some(percent_decode_path_bytes(c.params.raw_bytes(c.path_bytes(), idx)))
+}
+
+/// All path parameter names for the matched route.
+pub fn Context.param_names(c: Context) -> [str] from { c } {
+    c.param_names.view_of()
+}
+
+/// All matched `(name, decoded_value)` path parameter pairs.
+pub fn Context.params(c: Context) -> Vec<(str, str)> {
+    let limit = c.params.count.to_u64()
+    if limit == 0u64 {
+        return []
+    }
+    let pbytes = c.path_bytes()
+    if c.param_names.is_empty() {
+        let out = Vec.with_capacity<(str, str)>(limit)
+        if !c.inline_p0.is_empty() {
+            out.push((c.inline_p0.clone(), percent_decode_path_bytes(c.params.raw_bytes(pbytes, 0u64))))
+        }
+        if limit >= 2u64 && !c.inline_p1.is_empty() {
+            out.push((c.inline_p1.clone(), percent_decode_path_bytes(c.params.raw_bytes(pbytes, 1u64))))
+        }
+        return out
+    }
+    let names_len = c.param_names.len()
+    let n = if limit < names_len { limit } else { names_len }
+    let out = Vec.with_capacity<(str, str)>(n)
+    for i in 0u64..n {
+        let val = percent_decode_path_bytes(c.params.raw_bytes(pbytes, i))
+        out.push((c.param_names[i].clone(), move val))
+    }
+    out
+}
+
+/// Raw `?query` bytes (excluding leading `?`), borrowed zero-copy.
+pub fn Context.query_bytes(c: Context) -> [u8] from { c } {
+    c.req.query()
+}
+
+/// Raw query string (without leading `?`).
+pub fn Context.raw_query(c: Context) -> str {
+    std.text.from_utf8_lossy(c.req.query())
+}
+
+/// Parses all `key=value` query pairs (total and panic-free, decoding `+` and `%XX`).
+pub fn Context.queries(c: Context) -> Vec<(str, str)> {
+    parse_query_pairs_total(c.req.query())
+}
+
+/// Returns the first decoded value for query parameter `name`, or `None`.
+pub fn Context.query(c: Context, name: str) -> Option<str> {
+    let pairs = parse_query_pairs_total(c.req.query())
+    for pair in pairs {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// OWS-trimmed UTF-8 value of the first request header named `name` (ASCII case-insensitive).
+pub fn Context.header(c: Context, name: str) -> Option<str> {
+    c.req.header(name)
+}
+
+/// Parses `Authorization: Bearer <token>` if present.
+pub fn Context.bearer(c: Context) -> Option<str> {
+    c.req.bearer()
+}
+
+/// Reads the `Content-Type` request header, if present.
+pub fn Context.content_type(c: Context) -> Option<str> {
+    c.req.header("Content-Type")
+}
+
+/// Reads named request cookie from the `Cookie` header via `pkg/http`'s `http.Cookie.get`.
+pub fn Context.cookie(c: Context, name: str) -> Option<str> {
+    let .Some(raw_cookie) = c.req.header("Cookie") else { return .None }
+    http.Cookie.get(raw_cookie, name)
+}
+
+/// Extracts best-effort client IP from `X-Forwarded-For` (first hop), `X-Real-IP`, or socket remote IP.
+pub fn Context.real_ip(c: Context) -> str {
+    if c.req.header("X-Forwarded-For") is .Some(xff) {
+        let first = first_comma_segment(xff)
+        if !first.is_empty() {
+            return first
+        }
+    }
+    if c.req.header("X-Real-IP") is .Some(xri) {
+        let trimmed = xri.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    c.remote_ip.clone()
+}
+
+/// Zero-copy view of the raw request body bytes.
+pub fn Context.body_bytes(c: Context) -> [u8] from { c } {
+    c.req.body_bytes()
+}
+
+/// Validates and returns the request body as owned UTF-8 text (fails with `400 HttpError` on invalid UTF-8).
+pub fn Context.body_text(c: Context) -> str fails { HttpError } {
+    try {
+        std.text.from_utf8_slice(c.req.body_bytes())?
+    } catch {
+        std.Malformed { .. } => fail HttpError.bad_request("request body is not valid UTF-8"),
+    }
+}
+
+/// Stores lightweight per-request HTTP metadata (`request_id`, authenticated subject, etc.).
+pub fn Context.set(mut c: Context, key: str, value: str) {
+    if key == "request_id" {
+        c.request_id = value.clone()
+    }
+    for i in 0u64..c.meta.len() {
+        if c.meta[i].0 == key {
+            c.meta[i].1 = value.clone()
+            return
+        }
+    }
+    c.meta.push((key.clone(), value.clone()))
+}
+
+/// Borrows lightweight per-request metadata stored under `key`.
+pub fn Context.get(c: Context, key: str) -> Option<view str> from { c } {
+    if key == "request_id" && !c.request_id.is_empty() {
+        return .Some(c.request_id)
+    }
+    for i in 0u64..c.meta.len() {
+        if c.meta[i].0 == key {
+            return .Some(c.meta[i].1)
+        }
+    }
+    .None
+}
+
+/// Returns an owned clone of metadata stored under `key`.
+pub fn Context.get_cloned(c: Context, key: str) -> Option<str> {
+    if key == "request_id" && !c.request_id.is_empty() {
+        return .Some(c.request_id.clone())
+    }
+    for i in 0u64..c.meta.len() {
+        if c.meta[i].0 == key {
+            return .Some(c.meta[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Fast-path accessor for the request ID (returns `""` if not set).
+pub fn Context.request_id(c: Context) -> view str from { c } {
+    c.request_id
+}
+
+/// Owned clone of the request ID.
+pub fn Context.request_id_cloned(c: Context) -> str {
+    c.request_id.clone()
+}
+
+/// Sets the request ID directly (used by `RequestID` middleware).
+pub fn Context.set_request_id(mut c: Context, id: str) {
+    c.set("request_id", id)
+}
+
+// --- Fluent Response Builders on Context ---
+
+/// Builds a JSON response (`application/json`).
+pub fn Context.json<T: std.Json>(_c: Context, status: u16, value: T) -> Response {
+    Response.json(status, value)
+}
+
+/// Builds a plain-text (`text/plain; charset=utf-8`) response.
+pub fn Context.text(_c: Context, status: u16, move body: str) -> Response {
+    Response.text(status, move body)
+}
+
+/// Builds an HTML (`text/html; charset=utf-8`) response.
+pub fn Context.html(_c: Context, status: u16, move markup: str) -> Response {
+    Response.html(status, move markup)
+}
+
+/// Builds a binary response with custom `Content-Type`.
+pub fn Context.blob(_c: Context, status: u16, content_type: str, move bytes: Vec<u8>) -> Response {
+    Response.blob(status, content_type, move bytes)
+}
+
+/// Builds an empty bodyless response (`204` or custom status).
+pub fn Context.no_content(_c: Context, status: u16 = 204u16) -> Response {
+    Response.no_content(status)
+}
+
+/// Builds a redirect response with `Location`.
+pub fn Context.redirect(_c: Context, status: u16, url: str) -> Response {
+    Response.redirect(status, url)
+}
+
+/// Builds a streamed-chunks response.
+pub fn Context.stream(_c: Context, status: u16, content_type: str, chunks: Vec<Vec<u8>>) -> Response {
+    Response.stream(status, content_type, chunks)
+}
+
+/// Builds a Server-Sent Events (`text/event-stream`) response delegating directly to `pkg/http`.
+pub fn Context.sse(_c: Context, events: Vec<SseMessage>) -> Response {
+    Response.sse(events)
+}
+
+// --- Protocol Escape Hatches: SSE & WebSocket delegating directly to pkg/http ---
+
+/// Builds a `pkg/http` `http.Outcome.Sse` for live reactor-backed SSE streams.
+pub fn sse_outcome(
+    move head: http.ResponseHead = http.ResponseHead.sse(),
+    config: http.SseConfig = http.SseConfig {},
+    flight: http.FlightId = http.FlightId.new(0u64),
+) -> http.Outcome {
+    http.Outcome.Sse { head: move head, config, flight }
+}
+
+/// Returns true if the request carries a valid HTTP/1.1 `Upgrade: websocket` handshake head.
+pub fn Context.is_websocket_upgrade(c: Context) -> bool {
+    if !c.req.head.is_upgrade() {
+        return false
+    }
+    match c.req.head.upgrade_protocol(c.req.rx.view_of()) {
+        .Some(proto) => eq_ascii_icase(proto, "websocket"),
+        .None => false,
+    }
+}
+
+/// Returns the `Sec-WebSocket-Key` header if present.
+pub fn Context.websocket_key(c: Context) -> Option<str> {
+    c.req.header("Sec-WebSocket-Key")
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` value via `pkg/http`'s `http.websocket_accept_key`,
+/// returning `None` if `Sec-WebSocket-Key` is missing or malformed.
+pub fn Context.websocket_accept_key(c: Context) -> Option<str> {
+    let .Some(key) = c.req.header("Sec-WebSocket-Key") else { return .None }
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() { .None } else { .Some(accept) }
+}
+
+/// Validates a WebSocket upgrade request and builds a `101 Switching Protocols` `http.ResponseHead`
+/// ready for `http.Outcome.Upgrade`, delegating key derivation directly to `pkg/http`.
+pub fn Context.websocket_upgrade_head(
+    c: Context,
+    subprotocol: Option<str> = .None,
+) -> http.ResponseHead fails { HttpError } {
+    if !c.is_websocket_upgrade() {
+        fail HttpError.bad_request("missing or invalid WebSocket upgrade headers")
+    }
+    let .Some(accept) = c.websocket_accept_key() else {
+        fail HttpError.bad_request("missing or invalid Sec-WebSocket-Key")
+    }
+    let head = try {
+        let h = http.ResponseHead.new(101u16)
+            .with_header("Upgrade", "websocket")?
+            .with_header("Connection", "Upgrade")?
+            .with_header("Sec-WebSocket-Accept", accept)?
+        if subprotocol is .Some(proto) {
+            h.with_header("Sec-WebSocket-Protocol", proto)?
+        } else {
+            h
+        }
+    } catch {
+        e => fail IntoHttpError.into_http_error(move e),
+    }
+    head
+}
+
+/// Thin wrapper over `http.ws_decode_frame`.
+pub fn ws_decode(rx: [u8], max_payload: u64 = 1_048_576u64) -> http.WsDecoded {
+    http.ws_decode_frame(rx, max_payload)
+}
+
+/// Thin wrapper encoding an unmasked server WebSocket text frame via `http.ws_encode_frame`.
+pub fn ws_encode_text(text: str) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .None)
+}
+
+/// Thin wrapper encoding an unmasked server WebSocket binary frame via `http.ws_encode_frame`.
+pub fn ws_encode_binary(data: [u8]) -> std.bytes.Bytes {
+    http.ws_encode_frame(true, http.WS_OPCODE_BINARY, data, .None)
+}
+
+/// Builds a `pkg/http` `http.Outcome.Upgrade` from a validated `101` `http.ResponseHead`.
+pub fn ws_upgrade_outcome(
+    move head: http.ResponseHead,
+    flight: http.FlightId = http.FlightId.new(0u64),
+) -> http.Outcome {
+    http.Outcome.Upgrade { head: move head, flight }
+}
+
+// --- Internal Total Parsing Helpers ---
+
+priv fn first_comma_segment(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    let end = std.bytes.find_byte(bytes, 0u64, n, ',')
+    std.text.from_utf8_lossy(bytes[0..end]).trim()
+}
+
+priv fn eq_ascii_icase(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Total, panic-free query/form component decoder (`+` -> space, `%XX` -> byte, malformed kept verbatim).
+pub fn percent_decode_form_bytes(raw: [u8]) -> str {
+    let n = raw.len()
+    let needs_decode = for i in 0u64..n {
+        if raw[i] == '%' || raw[i] == '+' { break true }
+    } else {
+        false
+    }
+    if !needs_decode {
+        return std.text.from_utf8_lossy(raw)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            let hi = form_hex_val(raw[i + 1u64])
+            let lo = form_hex_val(raw[i + 2u64])
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+@inline
+priv fn form_hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_i32() }
+    -1
+}
+
+/// Total, panic-free `application/x-www-form-urlencoded` / URL query parser.
+pub fn parse_query_pairs_total(raw: [u8]) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let n = raw.len()
+    if n == 0u64 {
+        return pairs
+    }
+    let pos: u64 = 0u64
+    while pos <= n {
+        let amp = std.bytes.find_byte(raw, pos, n, '&')
+        if amp > pos {
+            let eq = std.bytes.find_byte(raw, pos, amp, '=')
+            if eq < amp {
+                let k = percent_decode_form_bytes(raw[pos..eq])
+                let v = percent_decode_form_bytes(raw[(eq + 1u64)..amp])
+                pairs.push((move k, move v))
+            } else {
+                let k = percent_decode_form_bytes(raw[pos..amp])
+                pairs.push((move k, ""))
+            }
+        }
+        if amp >= n {
+            break
+        }
+        pos = amp + 1u64
+    }
+    pairs
+}
