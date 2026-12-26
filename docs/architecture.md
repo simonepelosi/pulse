@@ -1,6 +1,6 @@
 # `pulse` Architecture Deep-Dive
 
-This document details the internal data structures, ownership invariants, hot-path optimizations, and concurrency architecture of `pulse` `v0.1.0-alpha.1`.
+This document details the internal data structures, ownership invariants, hot-path optimizations, and concurrency architecture of `pulse`.
 
 ---
 
@@ -57,10 +57,11 @@ Incoming TCP / Loopback Request (pkg/http)
 
 ## 2. Compact Flat-Array Radix Tree Router (`router.blood`)
 
-Instead of pointer-chasing heap-allocated trees or allocating intermediate path-segment vectors/maps on every lookup, `pulse.Router` stores all radix nodes in two flat arenas:
+Instead of pointer-chasing heap-allocated trees or allocating intermediate path-segment vectors/maps on every lookup, `pulse.Router` stores all radix nodes in three flat arenas:
 
-- **`nodes: Vec<RadixNode>`** — indexed by compact `u32` node IDs (`NO_NODE = 0xFFFF_FFFF`).
-- **`prefix_pool: Vec<u8>`** — contiguous byte pool holding every static edge label (`prefix_off: u32`, `prefix_len: u32`).
+- **`nodes: Vec<RadixNode>`** — indexed by compact `u32` node IDs (`NO_NODE = 0xFFFF_FFFF`). `RadixNode` is `@derive(Copy)` POD with zero nested heap vectors.
+- **`edge_pool: Vec<StaticEdge>`** — flat contiguous pool of static child edges (referenced via `edges_off: u32`, `edges_len: u32`) keeping `RadixNode` cache-dense.
+- **`prefix_pool: Vec<u8>`** — contiguous byte pool holding every static edge label (`prefix_off: u32`, `prefix_len: u32`) and suffix-param labels (`/files/:name.json`).
 - **`roots: [u32; 10]`** — one dedicated radix root per HTTP method (`GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `PATCH`, `CONNECT`, `TRACE`, plus wildcard/custom).
 
 ### Hot-Path Optimizations
@@ -104,10 +105,11 @@ At request time:
 - **Built-in middleware** execute directly by compact enum tag without allocating per-request closures.
 - **LIFO Unwind on Stack:** Executed post-handler steps (`RequestID`, `CORS`, `RateLimit` headers, `Secure`, `Hook.after`, `Logger`) are recorded in a stack-allocated `[ExecutedStep; 16]` array and unwound in reverse order via a view slice `executed[0..executed_len]` — ensuring response headers and structured logs apply consistently on both `2xx` responses and `4xx`/`5xx` errors.
 - **Lazy Request Inspection:** `req_path` and `req_remote_ip` are extracted only when `Logger` runs; `req_origin` is extracted only when `CORS` runs.
-- **Side-Table Atomic State:** Because Blood's `match` copies enum payloads and `Atomic<u64>` is `@interior_mut` (non-copyable), mutable concurrent state (`req_id_counters: Vec<Atomic<u64>>`, `rate_tables: Vec<RateLimitTable>`) lives in side tables on `App`, referenced by `u32` index from pure config structs.
+- **Pre-Compiled Static Middleware Headers (`CompiledMiddleware`):** `Secure`, `CORS`, `RequestID`, and `RateLimit` pre-compile static CRLF header blocks and joined header lists once at registration (`register_mw`), injecting them via `response_with_prevalidated_headers` without per-request string joins or CRLF re-scans. `RequestID` seeds a single `[u8; 20]` stack SSO sequence generator once at registration (0 clock syscalls/req) and short-circuits `Context.set("request_id", ...)` to avoid allocating `Context.meta`.
+- **Side-Table Atomic State:** Because Blood's `match` copies enum payloads and `Atomic<u64>` is `@interior_mut` (non-copyable), mutable concurrent state (`req_id_counters`, `rate_tables`, `concurrency_slots`, `metrics_registries`) lives in side tables on `App`, referenced by `u32` index from pure config structs.
 
-### Lock-Free `RateLimiter` Design (`middleware/rate_limit.blood`)
-Each `RateLimitTable` uses fixed-capacity open-addressed hash slots keyed with **SipHash-1-3** (`std.crypto.SipKey`, HashDoS-resistant). Each bucket packs its token count (milli-tokens) and monotonic refill timestamp into a single `Atomic<u64>`, updated via lock-free compare-and-swap (`compare_exchange`) with bounded linear probing (`PROBE_LIMIT = 4`).
+### Lock-Free `RateLimiter` & `Metrics` Design (`middleware/rate_limit.blood`, `middleware/metrics.blood`)
+Each `RateLimitTable` uses power-of-2 capacity open-addressed hash slots keyed with **SipHash-1-3** (`std.crypto.SipKey`, HashDoS-resistant) and bitmask indexing (`tag & mask`). Each bucket packs its token count (milli-tokens) and monotonic refill timestamp into a single `Atomic<u64>`, updated via lock-free compare-and-swap (`compare_exchange`) with bounded linear probing (`PROBE_LIMIT = 4`). `MetricsRegistry` similarly tracks request status classes, errors, in-flight concurrency, and a 10-bucket latency histogram purely with relaxed `Atomic<u64>` counters.
 
 ---
 
@@ -120,18 +122,21 @@ Blood `v0.0.23` separates pure stored `fn(...)` pointers from capability-bearing
 
 ---
 
-## 6. Off-Hot-Path OpenAPI 3.1 Architecture (`openapi.blood`)
+## 6. Off-Hot-Path OpenAPI 3.1, Compile-Time `@derive(pulse.Validate)` & Zero-Syscall Assets
 
 - **Zero router bloat:** `RadixNode` holds zero OpenAPI fields. Documentation metadata lives exclusively in `App.route_docs: Vec<Option<RouteDoc>>`, never read during request dispatch.
-- **Compile-time `@deriver`:** `@derive(pulse.ToSchema)` runs `derive_to_schema(s: std.meta.Schema)` at compile time using `std.meta`, recursively calling `ToSchema.to_schema_json()` on nested fields, omitting `priv` fields, excluding `Option<T>` and defaulted fields from `"required"`, emitting `///` doc comments as `"description"`, and supporting both unit-only enums (`"enum":[...]`) and payload enums (`"oneOf":[...]`).
-- **One-time pre-serialization:** `app.mount_openapi(cfg)` serializes the full OpenAPI 3.1.0 JSON document and Swagger UI / Scalar HTML **once**, caches them in `App.openapi_cache`, and registers two compact `HandlerSlot.StaticAsset` routes served in O(1).
+- **Compile-time `@deriver`s:**
+  - `@derive(pulse.ToSchema)` runs `derive_to_schema` at compile time (`std.meta`), emitting OpenAPI 3.1 JSON Schema with nested types, `Option<T>`, `Vec<T>`, `Map<str, T>`, unit/payload enums, `priv` exclusion, and `///` doc comments. Supports reusable `components.schemas` + `$ref` deduplication and opt-in `auto_error_responses` (`401`/`422`).
+  - `@derive(pulse.Validate)` runs `derive_validate` at compile time with `@pulse.Validate(...)` field attributes (`non_empty`, `min_len`, `max_len`, `min`, `max`, `email`, `url`, `ascii`, `one_of`, `skip`), validating attribute/type compatibility during compilation and emitting flat zero-reflection checks plus recursive nested struct / `Option<T>` / `Vec<T>` validation with dotted field paths (`address.city`, `tags[1].label`).
+- **Pre-baked `http.PreparedReply` & `StaticAssetBundle`:** `PulseHandler` pre-bakes `/openapi.json` and `/docs` into `http.PreparedReply` buffers for zero-copy static serving, and `StaticAssetBundle` pre-compresses static assets (`zstd` + `gzip` + BLAKE2s ETag) once at startup for zero-syscall serving.
 
 ---
 
-## 7. Scaling Modes: Single-Reactor, Multi-Core Sharded & Multi-Process
+## 7. Scaling Modes: Single-Reactor, TLS 1.3, Live Streaming, Multi-Core Sharded & Multi-Process
 
-`pulse` supports three production deployment models on top of `pkg/http`:
+`pulse` supports four production deployment models on top of `pkg/http`:
 
-1. **Single-Reactor (`App.start` / `App.start_with`):** Single event-loop thread via `http.serve_on_signals`. Supports both Mode A (`needs { Dispatch }`) and Mode B handlers, sustaining **~149k req/s** on a single Apple M4 Pro core in **~2.9 MiB RSS**.
-2. **Multi-Core Shared-Nothing Shards (`PulseHandler` + `http.listen_shards` + `http.serve_sharded_until`):** Spawns `N` independent `http.Reactor` threads bound to the same port with `SO_REUSEPORT`. Each shard thread owns its own `PulseHandler` (zero shared mutable state, zero lock contention, zero GC pauses), sustaining **~203k req/s** in **~3–4 MiB RSS**.
-3. **Multi-Process Horizontal Scaling (`App.start_reuseport`):** Launches `N` independent OS processes bound to the same TCP port with `SO_REUSEPORT`. Ideal when mixing Mode A `needs { Dispatch }` services with full OS-level fault and memory isolation, sustaining **~178k req/s** across 8 processes in **~21 MiB total RSS**.
+1. **Single-Reactor (`App.start` / `App.start_with_lifecycle` / `App.start_unix`):** Single event-loop thread via `http.serve_on_signals` over IPv4, IPv6, or Unix domain sockets with graceful signal drain and startup/shutdown lifecycle hooks.
+2. **TLS 1.3 & Live Streaming (`App.start_tls` / `App.start_exchange` + `PulseExchange` / `LiveStream`):** Native TLS 1.3 (`tls.TlsServer`) and effect-polymorphic live streaming (`Outcome.Pull`, `Outcome.Sse`, `Outcome.Upgrade`, `Outcome.Pipe`) bridging `pulse.App` onto `pkg/http`'s `http.Exchange` reactor.
+3. **Multi-Core Shared-Nothing Shards (`pulse.start_sharded_until` + `PulseHandler`):** Spawns `N` independent `http.Reactor` threads bound to the same port with `SO_REUSEPORT`. Each shard owns its own `PulseHandler` (zero shared mutable state, zero lock contention, zero GC pauses), sustaining **~203k req/s** in **~3–4 MiB RSS**.
+4. **Multi-Process Horizontal Scaling (`App.start_reuseport`):** Launches `N` independent OS processes bound to the same TCP port with `SO_REUSEPORT` for Mode A `needs { Dispatch }` services with OS-level isolation.

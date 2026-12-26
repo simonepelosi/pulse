@@ -37,4 +37,18 @@ This document tracks genuine compiler or standard library constraints observed w
 - **Idiomatic workaround:**
   - `pulse.Dispatch` is declared `pub shareable service Dispatch` so user repositories and dispatch layers stay `Portable + Shareable`.
   - Preemptive `Timeout` middleware (`App.handle_request_with_tasks`) executes directly without requiring a non-`Portable` `App`-holding layer on the `provide` stack; `TestApp.send_full` frames HTTP/1.1 directly through `pkg/http`'s wire parser/serializer so preemptive timeout tests run end-to-end under `std.tasks.PoolTasks`.
-  - In production sharded servers (`http.serve_sharded_until`), each shard worker runs its own single-threaded reactor / `http.Handler` or multi-process `SO_REUSEPORT` listener without shipping `fn`-bearing layers across task boundaries.
+  - In production sharded servers (`pulse.start_sharded_until` / `http.serve_sharded_until`), each shard worker runs its own single-threaded reactor / `http.Handler` or multi-process `SO_REUSEPORT` listener without shipping `fn`-bearing layers across task boundaries.
+
+## 6. Upstream `pkg/http` `BoundServer.run*` BIR Lowering Failure (`uring_stream.blood:855`)
+- **Observed compiler diagnostic:**
+  - `[lower] unsupported ownership: BIR ownership rule UseUninit` at `pkg/http/server/uring_stream.blood:855:73` when compiling calls to `http.BoundServer.run`, `run_on_signals`, `run_unix`, or `run_unix_on_signals` on Blood `v0.0.23` (`#d1b78d0b`).
+- **Idiomatic workaround:**
+  - TLS 1.3 servers (`App.start_tls` / `App.start_tls_on_signals`) call `http.BoundServer.run_tls_on_signals` directly (`bound_server_tls_loop` does not hit `uring_stream.blood`).
+  - Plain-TCP live streaming servers (`App.start_exchange` / `App.start_exchange_on_signals`) drive `PulseExchange` + `LiveStream` (`Outcome.Pull`, `Outcome.Sse`, `Outcome.Upgrade`, `Outcome.Pipe`) over `http.SignalCycle` + `http.ExchangeSession` + `http.Reactor.dispatch_exchange_sockets`.
+  - Plain-TCP lifecycle servers (`App.start_with_lifecycle*`) and Unix domain socket servers (`App.start_unix*`) bind via `listen_addr` / `std.sys.Unix.listen` and run on `http.serve_on_signals`.
+
+## 7. `http.Call` Is Not `shareable`
+- **Observed compiler diagnostic:**
+  - A `shareable service` (such as `pulse.Dispatch`) cannot have a layer declaring `needs { http.Call }` because `http.Call` is not marked `shareable` in `pkg/http` `v0.0.23`.
+- **Idiomatic workaround:**
+  - Invoke `ReverseProxy.forward` from an `http.App` / `http.Exchange` layer (or a non-shareable application service), or use `ReverseProxy.build_pipe_outcome` inside `LiveStream.resolve` to hand upstream streaming directly to `pkg/http`'s zero-copy `http.PipeLane` (`http.Outcome.Pipe`).

@@ -1,0 +1,334 @@
+namespace pulse
+
+// ============================================================================
+// Tests for @derive(pulse.Validate), Validation Combinators, and OpenAPI 3.1
+// (`components.schemas`, `$ref`, `multipart/form-data`, `auto_error_responses`)
+// ============================================================================
+
+@derive(std.Json, pulse.Validate, pulse.ToSchema)
+priv struct ValAddress {
+    @pulse.Validate(non_empty, min_len: 2, max_len: 80)
+    pub city: str
+    @pulse.Validate(ascii, min_len: 5, max_len: 10)
+    pub zip: str
+}
+
+@derive(std.Json, pulse.Validate, pulse.ToSchema)
+priv struct ValTag {
+    @pulse.Validate(non_empty, ascii, max_len: 20)
+    pub label: str
+}
+
+@derive(std.Json, pulse.Validate, pulse.ToSchema, Copy)
+priv enum ValTier {
+    Free
+    Pro
+    Enterprise
+}
+
+@derive(std.Json, pulse.Validate, pulse.ToSchema)
+priv struct ValSignup {
+    @pulse.Validate(non_empty, min_len: 3, max_len: 32, ascii)
+    pub username: str
+    @pulse.Validate(email)
+    pub email: str
+    @pulse.Validate(min: 18, max: 120)
+    pub age: u8
+    @pulse.Validate(min: -10, max: 10)
+    pub tz_offset: i8 = 0i8
+    @pulse.Validate(url)
+    pub website: Option<str> = .None
+    @pulse.Validate(min: 1, max: 65535)
+    pub preferred_port: Option<u16> = .None
+    @pulse.Validate(one_of: "admin,member,guest")
+    pub role: str = "member"
+    pub tier: ValTier = ValTier.Free
+    pub address: ValAddress
+    pub backup_address: Option<ValAddress> = .None
+    @pulse.Validate(non_empty, max_len: 3)
+    pub tags: Vec<ValTag> = []
+    @pulse.Validate(skip)
+    pub raw_note: str = ""
+    priv internal_flag: bool = false
+}
+
+priv fn h_val_signup(move c: Context) -> Result<Response, HttpError> {
+    let dto = match try c.bind_json_and_validate<ValSignup>() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    .Ok(c.json(201u16, dto))
+}
+
+priv fn h_oa31_upload(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "uploaded"))
+}
+
+priv fn oa31_get(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } {
+    match n.get(key) {
+        .Some(child) => child,
+        .None => {
+            assert false
+            n
+        },
+    }
+}
+
+test "validate derive: valid DTO, invalid primitives, Option, nested structs, and Vec element paths" {
+    // 1. Valid signup passes cleanly
+    let valid = ValSignup {
+        username: "alice_dev",
+        email: "alice@example.com",
+        age: 30u8,
+        tz_offset: -5i8,
+        website: .Some("https://alice.dev/about"),
+        preferred_port: .Some(8080u16),
+        role: "admin",
+        tier: ValTier.Pro,
+        address: ValAddress { city: "Milano", zip: "20121" },
+        backup_address: .Some(ValAddress { city: "Roma", zip: "00100" }),
+        tags: [ValTag { label: "blood" }],
+        raw_note: "anything goes",
+    }
+    Validate.validate(valid)?
+
+    // 2. Option fields set to .None pass cleanly
+    let minimal = ValSignup {
+        username: "bob",
+        email: "bob@sub.example.org",
+        age: 18u8,
+        address: ValAddress { city: "Torino", zip: "10121" },
+        tags: [ValTag { label: "core" }],
+    }
+    Validate.validate(minimal)?
+
+    // 3. Invalid DTO accumulates errors across primitives, Option, nested struct, and Vec items
+    let bad = ValSignup {
+        username: "a",
+        email: "not-an-email@",
+        age: 12u8,
+        tz_offset: 99i8,
+        website: .Some("ftp://bad-scheme.example"),
+        preferred_port: .Some(0u16),
+        role: "superuser",
+        tier: ValTier.Free,
+        address: ValAddress { city: " ", zip: "12" },
+        backup_address: .Some(ValAddress { city: "OK", zip: "bad\nzip" }),
+        tags: [ValTag { label: "ok" }, ValTag { label: "   " }],
+    }
+    let err = match try Validate.validate(bad) {
+        .Ok(_) => {
+            assert false
+            ValidationError.new()
+        },
+        .Err(e) => e,
+    }
+    assert err.fields.len() >= 11u64
+
+    let seen_username = false
+    let seen_email = false
+    let seen_age = false
+    let seen_tz = false
+    let seen_website = false
+    let seen_port = false
+    let seen_role = false
+    let seen_addr_city = false
+    let seen_addr_zip = false
+    let seen_backup_zip = false
+    let seen_tag1 = false
+    for fe in err.fields {
+        if fe.field == "username" { seen_username = true }
+        if fe.field == "email" && fe.code == "email" { seen_email = true }
+        if fe.field == "age" && fe.code == "min" { seen_age = true }
+        if fe.field == "tz_offset" && fe.code == "max" { seen_tz = true }
+        if fe.field == "website" && fe.code == "url" { seen_website = true }
+        if fe.field == "preferred_port" && fe.code == "min" { seen_port = true }
+        if fe.field == "role" && fe.code == "one_of" { seen_role = true }
+        if fe.field == "address.city" && fe.code == "required" { seen_addr_city = true }
+        if fe.field == "address.zip" && fe.code == "min_length" { seen_addr_zip = true }
+        if fe.field == "backup_address.zip" && fe.code == "ascii" { seen_backup_zip = true }
+        if fe.field == "tags[1].label" && fe.code == "required" { seen_tag1 = true }
+    }
+    assert seen_username && seen_email && seen_age && seen_tz && seen_website
+    assert seen_port && seen_role && seen_addr_city && seen_addr_zip && seen_backup_zip && seen_tag1
+
+    // 4. Empty Vec triggers required error
+    let empty_tags = ValSignup {
+        username: "carol",
+        email: "carol@example.com",
+        age: 25u8,
+        address: ValAddress { city: "Firenze", zip: "50122" },
+        tags: [],
+    }
+    let empty_res = try Validate.validate(empty_tags)
+    assert empty_res is .Err(_)
+
+    // 5. End-to-end HTTP 422 response preserves structured fields array with dotted paths
+    let app = pulse.new()
+    let _ = app.post("/signup", h_val_signup)?
+    let client = test_app(move app)
+
+    let r422 = client.send(TestRequest.post("/signup").json(bad))?
+    assert r422.status() == 422u16
+    let env = r422.json<ErrorEnvelope>()?
+    assert env.error.code == "VALIDATION_ERROR"
+    assert env.error.fields.len() >= 11u64
+
+    let r201 = client.send(TestRequest.post("/signup").json(valid))?
+    assert r201.status() == 201u16
+    assert r201.json<ValSignup>()?.username == "alice_dev"
+}
+
+test "validate combinators, predicates, ValidatableInt widths, and primitive Validate impls" {
+    // Email / URL / ASCII / CSV edge cases
+    assert is_valid_email("user.name+1@sub.domain.co")
+    assert !is_valid_email("a@b")
+    assert !is_valid_email(".lead@example.com")
+    assert !is_valid_email("two@@example.com")
+    assert !is_valid_email("bad@example..com")
+    assert !is_valid_email("bad@example.1")
+    assert !is_valid_email("space @example.com")
+
+    assert is_valid_http_url("http://localhost:8080/health")
+    assert is_valid_http_url("https://example.com/a?b=1")
+    assert !is_valid_http_url("javascript:alert(1)")
+    assert !is_valid_http_url("https://")
+    assert !is_valid_http_url("https:///no-host")
+    assert !is_valid_http_url("https://bad host.com")
+
+    assert is_printable_ascii("Hello 123 ~!")
+    assert !is_printable_ascii("line1\nline2")
+    assert is_one_of_csv("pro", "free, pro , enterprise")
+    assert !is_one_of_csv("vip", "free,pro")
+
+    // Handwritten ValidationError combinators
+    let errs = ValidationError.new("custom check")
+    errs.check_non_empty("a", "  ")
+    errs.check_min_len("b", "hi", 4u64)
+    errs.check_max_len("c", "abcdef", 3u64)
+    errs.check_email("d", "nope")
+    errs.check_url("e", "ftp://x")
+    errs.check_ascii("f", "\t")
+    errs.check_one_of("g", "z", "x,y")
+    errs.check_range_i64("h", -5, 0, 10)
+    errs.check_range_u64("i", 200u64, 1u64, 100u64)
+    assert errs.fields.len() == 9u64
+
+    // Exact overflow-free integer comparisons across all 8 integer widths
+    assert ValidatableInt.cmp_i64(18_000_000_000_000_000_000u64, -1) == 1i8
+    assert ValidatableInt.cmp_i64(10u64, 10) == 0i8
+    assert ValidatableInt.cmp_i64(5u32, 10) == -1i8
+    assert ValidatableInt.cmp_i64(5u16, 2) == 1i8
+    assert ValidatableInt.cmp_i64(5u8, 5) == 0i8
+    assert ValidatableInt.cmp_i64(-10i64, -5) == -1i8
+    assert ValidatableInt.cmp_i64(10i32, 10) == 0i8
+    assert ValidatableInt.cmp_i64(10i16, 2) == 1i8
+    assert ValidatableInt.cmp_i64(-2i8, 0) == -1i8
+
+    // Built-in primitive & container Validate pass-throughs
+    Validate.validate(true)?
+    Validate.validate("ok")?
+    Validate.validate(1u8)?
+    Validate.validate(1u16)?
+    Validate.validate(1u32)?
+    Validate.validate(1u64)?
+    Validate.validate(-1i8)?
+    Validate.validate(-1i16)?
+    Validate.validate(-1i32)?
+    Validate.validate(-1i64)?
+    Validate.validate(1.5f32)?
+    Validate.validate(2.5f64)?
+    Validate.validate(())?
+    let opt_ok: Option<ValAddress> = .Some(ValAddress { city: "Bologna", zip: "40121" })
+    Validate.validate(opt_ok)?
+    let vec_bad: Vec<ValTag> = [ValTag { label: "" }]
+    let vec_res = try Validate.validate(vec_bad)
+    assert vec_res is .Err(_)
+}
+
+test "openapi 3.1: components.schemas, $ref deduplication, multipart upload, ToSchema errors, auto 401/422" {
+    // Verify built-in error ToSchema outputs parse cleanly
+    let _ = std.json.Doc.parse(FieldError.to_schema_json())?
+    let _ = std.json.Doc.parse(ErrorBody.to_schema_json())?
+    let _ = std.json.Doc.parse(ErrorEnvelope.to_schema_json())?
+    let _ = std.json.Doc.parse(ProblemDetails.to_schema_json())?
+    let _ = std.json.Doc.parse(ValidationError.to_schema_json())?
+
+    let app = pulse.new()
+    let signup_id = app.post("/api/signup", h_val_signup)?
+    let upload_id = app.post("/api/upload", h_oa31_upload)?
+
+    app.doc(
+        signup_id,
+        RouteDoc.new()
+            .summary("Register user")
+            .security("BearerAuth")
+            .request_body_ref("ValSignup", "Signup payload")
+            .response_ref(201u16, "Created user", "ValSignup"),
+    )
+
+    let upload_schema = Schema.object_builder()
+        .required_prop("avatar", Schema.binary().description("PNG or JPEG image"))
+        .prop("caption", Schema.string().max_length(140u64))
+        .build()
+
+    app.doc(
+        upload_id,
+        RouteDoc.new()
+            .summary("Upload avatar")
+            .multipart_body(upload_schema, "Multipart avatar upload")
+            .response_empty(200u16, "Uploaded"),
+    )
+
+    let cfg = OpenApiConfig {
+        title: "Pulse v0.2 API",
+        version: "0.2.0",
+        auto_error_responses: true,
+        security_schemes: [
+            ("BearerAuth", SecurityScheme.Bearer { bearer_format: "JWT" }),
+        ],
+    }
+        .with_schema<ValSignup>("ValSignup")
+        .with_schema<ProblemDetails>("ProblemDetails")
+        .with_raw_schema("CustomPing", Schema.string())
+        .with_raw_schema("CustomPing", Schema.boolean())
+
+    app.mount_openapi(cfg)?
+    let client = test_app(move app)
+
+    let res = client.send(TestRequest.get("/openapi.json"))?
+    assert res.status() == 200u16
+    let doc = std.json.Doc.parse(res.text()?)?
+    let root = doc.root()
+
+    // 1. components.schemas contains ValSignup, ProblemDetails, overwritten CustomPing, and auto ErrorEnvelope
+    let comps = oa31_get(root, "components")
+    let schemas = oa31_get(comps, "schemas")
+    assert oa31_get(oa31_get(schemas, "ValSignup"), "type").as_str() == .Some("object")
+    assert oa31_get(oa31_get(schemas, "ProblemDetails"), "type").as_str() == .Some("object")
+    assert oa31_get(oa31_get(schemas, "CustomPing"), "type").as_str() == .Some("boolean")
+    assert oa31_get(oa31_get(schemas, "ErrorEnvelope"), "type").as_str() == .Some("object")
+    assert oa31_get(oa31_get(oa31_get(comps, "securitySchemes"), "BearerAuth"), "scheme").as_str() == .Some("bearer")
+
+    // 2. /api/signup uses $ref for requestBody and 201, plus auto-attached 401 & 422 referencing ErrorEnvelope
+    let paths = oa31_get(root, "paths")
+    let signup_op = oa31_get(oa31_get(paths, "/api/signup"), "post")
+    let signup_rb = oa31_get(oa31_get(oa31_get(oa31_get(signup_op, "requestBody"), "content"), "application/json"), "schema")
+    assert oa31_get(signup_rb, "$$ref").as_str() == .Some("#/components/schemas/ValSignup")
+    let signup_resps = oa31_get(signup_op, "responses")
+    let r201_schema = oa31_get(oa31_get(oa31_get(oa31_get(signup_resps, "201"), "content"), "application/json"), "schema")
+    assert oa31_get(r201_schema, "$$ref").as_str() == .Some("#/components/schemas/ValSignup")
+    let r401_schema = oa31_get(oa31_get(oa31_get(oa31_get(signup_resps, "401"), "content"), "application/json"), "schema")
+    assert oa31_get(r401_schema, "$$ref").as_str() == .Some("#/components/schemas/ErrorEnvelope")
+    let r422_schema = oa31_get(oa31_get(oa31_get(oa31_get(signup_resps, "422"), "content"), "application/json"), "schema")
+    assert oa31_get(r422_schema, "$$ref").as_str() == .Some("#/components/schemas/ErrorEnvelope")
+
+    // 3. /api/upload uses multipart/form-data with binary contentMediaType and auto 422 (but NO 401 since no security)
+    let upload_op = oa31_get(oa31_get(paths, "/api/upload"), "post")
+    let mp_schema = oa31_get(oa31_get(oa31_get(oa31_get(upload_op, "requestBody"), "content"), "multipart/form-data"), "schema")
+    let avatar = oa31_get(oa31_get(mp_schema, "properties"), "avatar")
+    assert oa31_get(avatar, "contentMediaType").as_str() == .Some("application/octet-stream")
+    let upload_resps = oa31_get(upload_op, "responses")
+    assert upload_resps.get("401") is .None
+    assert upload_resps.get("422") is .Some(_)
+}

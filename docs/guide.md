@@ -1,4 +1,4 @@
-# `pulse` Developer Guide (`v0.1.0-alpha.1`)
+# `pulse` Developer Guide
 
 A complete, practical manual covering every API and idiom in `pulse`. All code snippets are verified against **Blood `v0.0.23`**.
 
@@ -7,17 +7,18 @@ A complete, practical manual covering every API and idiom in `pulse`. All code s
 ## Table of Contents
 
 1. [Installation & Project Setup](#1-installation--project-setup)
-2. [Routing, Parameters & Reverse URLs](#2-routing-parameters--reverse-urls)
+2. [Routing, Suffix Parameters, Auto-HEAD & HostRouter](#2-routing-suffix-parameters-auto-head--hostrouter)
 3. [Nestable Route Groups](#3-nestable-route-groups)
-4. [Context & Value-Returning Responses](#4-context--value-returning-responses)
-5. [Domain Errors & `IntoHttpError`](#5-domain-errors--intohttperror)
+4. [Context, Typed Params, Cookies, Multipart & Responses](#4-context-typed-params-cookies-multipart--responses)
+5. [Domain Errors, `IntoHttpError` & RFC 9457 Problem Details](#5-domain-errors-intohttperror--rfc-9457-problem-details)
 6. [`needs`-Based Dependency Injection (`pulse.Dispatch`)](#6-needs-based-dependency-injection-pulsedispatch)
-7. [Unified Binder & `Validate`](#7-unified-binder--validate)
-8. [Middleware Pipeline & Built-In Suite (All 9 Modules)](#8-middleware-pipeline--built-in-suite-all-9-modules)
-9. [OpenAPI 3.1, `@derive(pulse.ToSchema)` & Swagger UI / Scalar](#9-openapi-31-derivepulsetoschema--swagger-ui--scalar)
-10. [SSE & WebSocket Escape Hatches](#10-sse--websocket-escape-hatches)
-11. [First-Class In-Memory Testing (`http.Call.Loopback`)](#11-first-class-in-memory-testing-httpcallloopback)
-12. [Production Serving & Multi-Core / Multi-Process Scaling](#12-production-serving--multi-core--multi-process-scaling)
+7. [Unified Binder & Compile-Time `@derive(pulse.Validate)`](#7-unified-binder--compile-time-derivepulsevalidate)
+8. [Middleware Pipeline & Built-In Suite](#8-middleware-pipeline--built-in-suite)
+9. [Static Files, Pre-Compressed Bundles, Reverse Proxy & Metrics](#9-static-files-pre-compressed-bundles-reverse-proxy--metrics)
+10. [OpenAPI 3.1, `@derive(pulse.ToSchema)`, `$ref` & Swagger UI / Scalar](#10-openapi-31-derivepulsetoschema-ref--swagger-ui--scalar)
+11. [Live Streaming (`PulseExchange` / `LiveStream`), SSE & WebSockets](#11-live-streaming-pulseexchange--livestream-sse--websockets)
+12. [First-Class In-Memory Testing (`http.Call.Loopback`)](#12-first-class-in-memory-testing-httpcallloopback)
+13. [Production Serving: TLS 1.3, Unix Sockets, Lifecycle Hooks & Sharding](#13-production-serving-tls-13-unix-sockets-lifecycle-hooks--sharding)
 
 ---
 
@@ -37,7 +38,7 @@ blood pkg lock
 
 ---
 
-## 2. Routing, Parameters & Reverse URLs
+## 2. Routing, Suffix Parameters, Auto-HEAD & HostRouter
 
 `App` supports `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `any`, and `match_methods` (plus `*_id` variants for `needs` DI routes):
 
@@ -47,16 +48,25 @@ let app = pulse.new()
 let _ = app.get("/health", health_handler)?
 let show_id = app.get("/users/:id", show_user)?
 let _ = app.get("/users/me", current_user)?        // Static beats :id regardless of registration order
+let _ = app.get("/files/:name.json", json_file)?   // Suffix parameter captures `name` before `.json`
 let _ = app.get("/files/*", serve_file)?           // Wildcard matches remaining path
+
+// Opt-in automatic HEAD dispatch from GET routes (strips body, preserves headers)
+app.set_auto_head(true)
+
+// Custom 404 / 405 handlers
+app.set_not_found_handler(my_404)
+app.set_method_not_allowed_handler(my_405)
 
 // Named routes & reverse URL generation
 app.name_route(show_id, "users.show")?
 let url = app.reverse("users.show", [("id", "42")])? // "/users/42"
 
-// Route introspection
-for info in app.routes() {
-    // info.method, info.pattern, info.name, info.param_names, info.tags, info.security
-}
+// Subdomain / virtual-host routing (`HostRouter`)
+let hosts = pulse.HostRouter.new()
+hosts.add("api.example.com", move api_app)
+hosts.add("*.tenant.example.com", move tenant_app)
+hosts.set_fallback(move default_app)
 ```
 
 ### Precedence & Automatic `404` / `405`
@@ -96,41 +106,40 @@ let ids = app.group("/api/v1") { mut v1 =>
 
 ---
 
-## 4. Context & Value-Returning Responses
+## 4. Context, Typed Params, Cookies, Multipart & Responses
 
 Handlers explicitly return a `pulse.Response` (either `Result<Response, HttpError>` in Mode B or `Response fails { DomainError }` in Mode A):
 
 ```blood
 priv fn show_user(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
-    let id = c.param("id") ?? "0"
-    let verbose = c.query("verbose") ?? "false"
-    let ua = c.header("User-Agent") ?? "unknown"
-    let session = c.cookie("sid") ?? ""
-    let ip = c.real_ip()
+    let id = match try c.param_as<u64>("id") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    let verbose = (try c.query_as<bool>("verbose") ?? .None) ?? false
+    let page = c.query_or("page", "1")
+    let fmt = c.accepts(["application/json", "text/html"]) ?? "application/json"
+    let ip = c.real_ip() // respects TrustedProxyConfig right-to-left hop/CIDR verification
 
     .Ok(
-        c.json(200u16, UserOut { id, verbose, ua, session, ip })
+        c.json(200u16, UserOut { id, verbose, page, fmt, ip })
             .with_header("X-Custom", "value")
-            .with_cookie("seen", "1", http.CookieOptions { path: "/", http_only: true }),
+            .with_signed_cookie("sid", "user-42", signing_key, http.CookieOptions { path: "/", http_only: true }),
     )
 }
 ```
 
-### Response Builders
-- `c.json(status, value)` / `Response.json(status, value)` (`T: std.Json`)
-- `c.text(status, s)` / `c.html(status, markup)`
-- `c.blob(status, content_type, move bytes)`
-- `c.no_content()` (defaults to `204`)
-- `c.redirect(302u16, "/login")`
-- `c.stream(200u16, "application/octet-stream", chunks)`
-- `Response.from_raw(move hresp)` / `resp.into_raw()` — zero-lock-in escape hatch to `pkg/http`'s `http.Response`
-
-### Per-Request Metadata Store
-Use `c.set(key, val)` / `c.get(key)` strictly for lightweight HTTP request metadata (`request_id`, authenticated subject, trace IDs) — never for application services or database handles.
+### Additional Context & Response Capabilities
+- **Typed parameters:** `c.param_as<T>()` & `c.query_as<T>()` via `FromParam` (`str`, `u8`..`u64`, `i32`/`i64`, `f64`, `bool`), plus `c.query_or`, `c.query_all`, `c.headers_all`.
+- **Request inspection:** `c.host()`, `c.scheme()`, `c.is_tls()`, `c.is_ajax()`, RFC 9110 `c.accepts(offers)`.
+- **Signed & encrypted cookies (`cookies.blood`):** `Response.with_signed_cookie` / `Context.signed_cookie` (HMAC-SHA256) and `Response.with_encrypted_cookie_random` / `Context.encrypted_cookie` (AES-GCM AEAD bound to cookie name).
+- **Multipart uploads (`multipart.blood`):** `c.multipart_form(MultipartConfig.default())?` and `c.form_file("avatar")` (total RFC 7578 parser with field/file/size caps).
+- **Response builders:** `json`, `json_raw`, `json_pretty`, `text`, `html`, `blob`, `no_content`, `redirect`, `stream`, `attachment`, `inline_file`, `file`, `c.render(200u16, "home.html", data)` (via `pub shareable service Renderer`), and `Response.from_raw` / `into_raw`.
+- **Trusted proxies:** `app.set_trusted_proxy(TrustedProxyConfig.with_hops(1u64))` or `TrustedProxyConfig.with_trusted_ips(["10.0.0.1"])` for spoofing-resistant right-to-left `X-Forwarded-For` extraction.
 
 ---
 
-## 5. Domain Errors & `IntoHttpError`
+## 5. Domain Errors, `IntoHttpError` & RFC 9457 Problem Details
 
 Model business failures as Blood enums and implement `pulse.IntoHttpError`:
 
@@ -167,14 +176,14 @@ Bridge any `fails { DomainError }` handler into `pulse.HttpError` using Blood's 
 - In `fails { HttpError }` contexts (Mode A `Dispatch`): `pulse.map_err(try find_user(c))?`
 - In `Result<Response, HttpError>` contexts (Mode B): `pulse.adapt(try find_user(c))`
 
-### Error Envelope & Debug Mode
+### Error Envelope, Structured Fields & RFC 9457 Problem Details
 The default `ErrorHandler` returns:
 
 ```json
-{"error":{"code":"user_not_found","message":"user not found","request_id":"req-..."}}
+{"error":{"code":"VALIDATION_ERROR","message":"email: must be a valid email address","request_id":"req-...","fields":[{"field":"email","code":"email","message":"must be a valid email address"}]}}
 ```
 
-`internal` is **never serialized** unless `app.set_debug(true)` is explicitly enabled. Replace the handler globally via `app.set_error_handler(my_handler)`.
+`internal` is **never serialized** unless `app.set_debug(true)` is explicitly enabled. For RFC 9457 `application/problem+json` responses, set `app.set_error_handler(pulse.problem_details_error_handler)` (or supply any custom `ErrorHandler`).
 
 ---
 
@@ -219,7 +228,7 @@ See [`examples/rest_api.blood`](../examples/rest_api.blood) for a complete threa
 
 ---
 
-## 7. Unified Binder & `Validate`
+## 7. Unified Binder & Compile-Time `@derive(pulse.Validate)`
 
 | Method | Source | Failure Status |
 | :--- | :--- | :---: |
@@ -231,49 +240,67 @@ See [`examples/rest_api.blood`](../examples/rest_api.blood) for a complete threa
 | `c.bind<T>()` (`T: std.Json + http.Query`) | Dispatches on `Content-Type` (JSON, form, or query on GET/HEAD/DELETE) | `400` / `415` |
 | `c.bind_*_and_validate<T>()` | Binds then runs `Validate.validate(v)?` | `400` / `415` / `422` |
 
-Implement `pulse.Validate`:
+### Declarative Compile-Time `@derive(pulse.Validate)`
+Derive `pulse.Validate` directly on DTOs with zero runtime reflection — rule/type mismatches (e.g. `email` on an `i64` or `min` on a `str`) are rejected **at compile time**:
 
 ```blood
-impl pulse.Validate for CreateTaskRequest {
-    fn validate(v: CreateTaskRequest) fails { pulse.ValidationError } {
-        let errs = pulse.ValidationError.new("invalid task payload")
-        if v.title.trim().len() < 3u64 {
-            errs.add("title", "invalid_length", "title must be at least 3 characters")
-        }
-        errs.finish()?
-    }
+@derive(std.Json, pulse.Validate, pulse.ToSchema)
+pub struct CreateUserRequest {
+    @pulse.Validate(non_empty, min_len: 3, max_len: 64, ascii)
+    pub username: str
+    @pulse.Validate(email)
+    pub email: str
+    @pulse.Validate(min: 18, max: 120)
+    pub age: u8
+    @pulse.Validate(url)
+    pub website: Option<str> = .None
+    @pulse.Validate(one_of: "admin,member,guest")
+    pub role: str = "member"
+    pub address: Address // recursively validated -> dotted paths like "address.city"
+    @pulse.Validate(non_empty, max_len: 5)
+    pub tags: Vec<Tag>   // element-validated -> paths like "tags[0].label"
 }
 ```
 
+For custom business rules, implement `pulse.Validate` manually using `ValidationError` combinators (`check_non_empty`, `check_min_len`, `check_max_len`, `check_email`, `check_url`, `check_ascii`, `check_one_of`, `check_range_i64`, `check_range_u64`).
+
 ---
 
-## 8. Middleware Pipeline & Built-In Suite (All 9 Modules)
+## 8. Middleware Pipeline & Built-In Suite
 
 Execution order: **`Pre` → Radix Router → `Global Use` → `Group Use` → `Route Use` → Handler → `ErrorHandler` → LIFO `after` Unwind**.
 
 Every built-in middleware supports `Config.default()` and `skipper: Option<fn(Context) -> bool>`:
 
-1. **Pre-Routing Rewrite & Trailing Slash ([`middleware/rewrite.blood`](../middleware/rewrite.blood)):**
-   - `app.pre_remove_trailing_slash(TrailingSlashConfig { redirect_code: 301u16, ..TrailingSlashConfig.default() })`
-   - `app.pre_add_trailing_slash()`
-   - `app.pre_rewrite(RewriteConfig { rules: [RewriteRule { from: "/old/*", to: "/api/v1/$1" }], ..RewriteConfig.default() })`
+1. **Pre-Routing ([`middleware/rewrite.blood`](../middleware/rewrite.blood), [`middleware/extras.blood`](../middleware/extras.blood)):**
+   - `app.pre_remove_trailing_slash(...)`, `app.pre_add_trailing_slash(...)`, `app.pre_clean_path(...)`, `app.pre_rewrite(...)`, `app.pre_method_override(...)`
 2. **RequestID ([`middleware/request_id.blood`](../middleware/request_id.blood)):**
-   - `app.use_request_id()` — validates and propagates incoming `X-Request-ID` (rejecting control chars / CRLF injection) or generates a lock-free atomic sequence ID, stores it in `Context`, and echoes it on the response.
+   - `app.use_request_id()` — zero-alloc SSO sequence generator (`[u8; 20]` seeded once at registration, 0 clock syscalls/req) or sanitized incoming propagation.
 3. **Structured Logger ([`middleware/logger.blood`](../middleware/logger.blood)):**
-   - `app.use_logger()` — emits structured `std.Log` records (`method`, `path`, `status`, `latency_ns`, `request_id`, `remote_ip`, `error_code`) and supports a custom `on_log: Option<fn(LogEntry) -> ()>` callback.
+   - `app.use_logger()` — emits structured `std.Log` records (`method`, `path`, `status`, `latency_ns`, `request_id`, `remote_ip`, `error_code`) + optional `on_log` callback.
 4. **CORS ([`middleware/cors.blood`](../middleware/cors.blood)):**
-   - `app.use_cors(CorsConfig { allow_origins: ["https://app.example.com", "https://*.example.com"], allow_credentials: true, ..CorsConfig.default() })` — handles exact, wildcard, subdomain, and predicate origins, automatic `OPTIONS` preflight, `Vary: Origin`, and refuses unsafe `*` + `allow_credentials: true` reflection.
+   - `app.use_cors(...)` — pre-compiled static headers, exact/wildcard/subdomain/predicate origins, group-scoped `OPTIONS` preflight, `Vary: Origin`, and credentials safety.
 5. **BodyLimit ([`middleware/body_limit.blood`](../middleware/body_limit.blood)):**
-   - `app.use_body_limit(BodyLimitConfig { max_bytes: 1_048_576u64 })` — rejects oversized payloads with `413 Payload Too Large`. Pass `app.serve_options()` to `app.start_with(...)` so `pkg/http` enforces the limit on the wire before full buffering.
+   - `app.use_body_limit(BodyLimitConfig.mib(2u64))` — `413 Payload Too Large` + `App.serve_options()` wire sync.
 6. **RateLimiter ([`middleware/rate_limit.blood`](../middleware/rate_limit.blood)):**
-   - `app.use_rate_limit(RateLimitConfig.new(100u64, 200u64))` — lock-free SipHash-1-3 atomic token bucket with pluggable `key_extractor` (defaults to `c.real_ip()`), returning `429 Too Many Requests` + `Retry-After` + `X-RateLimit-Limit` / `X-RateLimit-Remaining`.
+   - `app.use_rate_limit(RateLimitConfig.new(100u64, 200u64))` — lock-free power-of-2 SipHash-1-3 atomic CAS token bucket (`429` + `Retry-After`).
 7. **Timeout ([`middleware/timeout.blood`](../middleware/timeout.blood)):**
-   - `app.use_timeout(TimeoutConfig { timeout_ms: 5000, ..TimeoutConfig.default() })` — enforces deadlines returning `504 Gateway Timeout` (preemptive via `std.tasks.with_timeout` under `handle_request_with_tasks` / `TestApp.send_full`, cooperative fallback otherwise).
+   - `app.use_timeout(TimeoutConfig { timeout_ms: 5000, ..TimeoutConfig.default() })` — preemptive `std.tasks.with_timeout` (`504 Gateway Timeout`).
 8. **Secure Headers ([`middleware/secure.blood`](../middleware/secure.blood)):**
-   - `app.use_secure()` — sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, optional `Content-Security-Policy`, and `Strict-Transport-Security`.
+   - `app.use_secure()` — pre-compiled CRLF header block (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `CSP`, `HSTS`).
 9. **BasicAuth & KeyAuth ([`middleware/auth.blood`](../middleware/auth.blood)):**
-   - `app.use_basic_auth(BasicAuthConfig.with_credentials("admin", "secret"))`
-   - `app.use_key_auth(KeyAuthConfig.with_key("my-api-key", KeyLookup.Header { name: "X-API-Key" }))` — also supports `KeyLookup.Query` and `KeyLookup.Cookie`, constant-time `std.crypto.ct_eq`, and RFC-compliant `401` + `WWW-Authenticate`.
+   - `app.use_basic_auth(...)` & `app.use_key_auth(...)` (header/query/cookie, constant-time `std.crypto.ct_eq`, `401` + `WWW-Authenticate`).
+10. **JWT Authentication ([`middleware/jwt.blood`](../middleware/jwt.blood)):**
+    - `app.use_jwt(JwtConfig.hs256(secret))` or `JwtConfig.ed25519(public_key)` — supports `HS256`/`HS384`/`HS512` and `EdDSA` (`Ed25519`), enforces `exp`/`nbf`/`iss`/`aud`, rejects `alg: none` & algorithm confusion, plus `jwt_sign` / `jwt_verify`.
+11. **CSRF Protection ([`middleware/csrf.blood`](../middleware/csrf.blood)):**
+    - `app.use_csrf()` — modern `Sec-Fetch-Site: cross-site` + `trusted_origins` check + constant-time double-submit cookie/header verification.
+12. **Compress & Decompress ([`middleware/compress.blood`](../middleware/compress.blood)):**
+    - `app.use_compress()` (`zstd`, `gzip`, `deflate` via `std.compress` with RFC 9110 q-value negotiation, `min_length`, MIME filter, `Vary: Accept-Encoding`, and zero-inflation guard).
+    - `app.use_decompress()` (`zstd`/`gzip`/`deflate` request body decompression with zip-bomb `max_decompressed_bytes` -> `413`).
+13. **ETag, Redirects, BodyDump & ConcurrencyLimit ([`middleware/extras.blood`](../middleware/extras.blood)):**
+    - `app.use_etag()` (BLAKE2s-256 strong/weak + `If-None-Match` -> `304`), `app.use_https_redirect()`, `app.use_www_redirect()`, `app.use_non_www_redirect()`, `app.use_body_dump(callback)`, `app.use_concurrency_limit(ConcurrencyLimitConfig.new(256u64))` (`503 + Retry-After`).
+14. **Prometheus Metrics ([`middleware/metrics.blood`](../middleware/metrics.blood)):**
+    - `let reg = app.use_metrics()` + `app.mount_metrics("/metrics", reg)` — lock-free atomic counters, in-flight gauge, and 10-bucket latency histogram in Prometheus exposition text format.
 
 ### Custom Middleware
 - Pure wrapping middleware: `app.use_fn(my_mw)` where `fn my_mw(move c: Context, move next: Next) -> Result<Response, HttpError>`.
@@ -281,62 +308,56 @@ Every built-in middleware supports `Config.default()` and `skipper: Option<fn(Co
 
 ---
 
-## 9. OpenAPI 3.1, `@derive(pulse.ToSchema)` & Swagger UI / Scalar
+## 9. Static Files, Pre-Compressed Bundles, Reverse Proxy & Metrics
 
-Annotate DTOs with `@derive(pulse.ToSchema)` — Blood's compile-time `@deriver` automatically handles nested structs, `Option<T>`, `Vec<T>`, `std.Map<str, T>`, unit enums (`"enum"`), payload enums (`"oneOf"`), defaults, `priv` field exclusion, and `///` doc comments:
+- **Filesystem static serving ([`static.blood`](../static.blood)):** `pulse.serve_static_file(c, path)` / `c.file(path)` / `pulse.serve_static_dir(c, rel_path, StaticConfig { root: "./public", spa_fallback: .Some("index.html"), ..StaticConfig.default() })` over `http.serve_file`.
+- **Zero-syscall pre-compressed in-memory assets:** build a `StaticAssetBundle` at startup (pre-computing BLAKE2s ETags plus `zstd` and `gzip` encodings once) and mount with `app.mount_static_assets("/assets", move bundle)` — serves `304`, `HEAD`, `zstd`/`gzip`/identity, and SPA fallback with zero disk I/O per request.
+- **Reverse proxy ([`proxy.blood`](../proxy.blood)):** `ReverseProxy.new(ProxyConfig { targets: [ProxyTarget.new("http://127.0.0.1:9001")], ..ProxyConfig.default() })` with weighted round-robin atomic balancing, RFC 9110 hop-by-hop header stripping, `X-Forwarded-*` headers, `forward` over `http.Call`, and `build_pipe_outcome` returning `http.Outcome.Pipe` for zero-copy upstream splicing.
 
-```blood
-/// User profile returned by the API.
-@derive(std.Json, pulse.ToSchema)
-pub struct UserDto {
-    /// Numeric user ID
-    pub id: u64
-    /// Display name
-    pub name: str
-    pub bio: Option<str> = .None
-}
-```
+---
 
-For custom constraints or external types, compose manual `Schema` builders (`Schema.string().format("email").min_length(5u64)`, `Schema.integer().minimum(1).maximum(100)`, `Schema.object_builder()`).
+## 10. OpenAPI 3.1, `@derive(pulse.ToSchema)`, `$ref` & Swagger UI / Scalar
 
-Attach docs off the hot path and mount in one call:
+Annotate DTOs with `@derive(pulse.ToSchema)` — Blood's compile-time `@deriver` automatically handles nested structs, `Option<T>`, `Vec<T>`, `std.Map<str, T>`, unit enums (`"enum"`), payload enums (`"oneOf"`), defaults, `priv` field exclusion, and `///` doc comments. Built-in `ToSchema` impls are included for `FieldError`, `ErrorBody`, `ErrorEnvelope`, `ProblemDetails`, and `ValidationError`.
+
+Deduplicate schemas into `components.schemas` with `$ref` and enable automatic `401`/`422` error responses:
 
 ```blood
 app.doc(
-    show_rid,
+    create_rid,
     pulse.RouteDoc.new()
-        .summary("Get user by ID")
-        .path_param("id", "Numeric user ID", pulse.Schema.integer().minimum(1))
-        .response<UserDto>(200u16, "User found"),
+        .summary("Create user")
+        .security("BearerAuth")
+        .request_body_ref("CreateUser", "New user payload")
+        .response_ref(201u16, "Created", "UserDto"),
 )
 
-app.mount_openapi(pulse.OpenApiConfig {
+let cfg = pulse.OpenApiConfig {
     title: "My API",
     version: "1.0.0",
-    spec_path: "/openapi.json",
-    docs_path: "/docs",
-    ui: pulse.DocsUi.Swagger, // or pulse.DocsUi.Scalar, or pulse.DocsUi.None
-    security_schemes: [
-        ("BearerAuth", pulse.SecurityScheme.Bearer { bearer_format: "JWT" }),
-        ("ApiKeyAuth", pulse.SecurityScheme.ApiKey { name: "X-API-Key" }),
-    ],
-})?
+    auto_error_responses: true, // auto-registers ErrorEnvelope + attaches 401/422!
+    security_schemes: [("BearerAuth", pulse.SecurityScheme.Bearer { bearer_format: "JWT" })],
+}
+    .with_schema<CreateUser>("CreateUser")
+    .with_schema<UserDto>("UserDto")
+
+app.mount_openapi(cfg)?
 ```
 
-Path parameters (`:id`, `*`) are automatically converted to OpenAPI `{id}` / `{wildcard}` parameters with `in: "path"` and `required: true`.
+For file upload routes, use `RouteDoc.multipart_body(Schema.object_builder().required_prop("file", Schema.binary()).build())`.
 
 ---
 
-## 10. SSE & WebSocket Escape Hatches
+## 11. Live Streaming (`PulseExchange` / `LiveStream`), SSE & WebSockets
 
 `pulse` delegates directly to `pkg/http` without wrapping you out of low-level protocol control:
 
-- **SSE:** `Response.sse([SseMessage { event: .Some("tick"), id: .Some("1"), data: "hello" }])` (sets `text/event-stream` and `Cache-Control: no-cache`, formatted via `http.SseWriter`).
-- **WebSocket:** `c.is_websocket_upgrade()`, `c.websocket_upgrade_head(subprotocol)` (RFC 6455 key derivation via `pkg/http`), `pulse.ws_encode_text(msg)`, `pulse.ws_decode(bytes)`.
+- **Live Streaming (`server.blood`):** implement `pulse.LiveStream` to intercept specific routes with non-buffered `http.Outcome.Pull` chunked streams, live `http.Outcome.Sse` hubs, `http.Outcome.Upgrade` WebSocket handoffs, or `http.Outcome.Pipe` reverse proxy splices while every other route flows through `pulse.App`. Serve with `app.start_exchange(...)` (TCP) or `app.start_tls(...)` (TLS 1.3), and test in-memory via `PulseExchangeView(app)` + `http.call_exchange`.
+- **Buffered SSE & WebSocket helpers:** `Response.sse([SseMessage { event: .Some("tick"), id: .Some("1"), data: "hello" }])`, `c.is_websocket_upgrade()`, `c.websocket_upgrade_head(subprotocol)`, `pulse.ws_encode_text(msg)`, `pulse.ws_decode(bytes)`.
 
 ---
 
-## 11. First-Class In-Memory Testing (`http.Call.Loopback`)
+## 12. First-Class In-Memory Testing (`http.Call.Loopback`)
 
 Test full HTTP routing, middleware, JSON serialization, error handling, and OpenAPI docs in memory without opening TCP sockets:
 
@@ -366,40 +387,28 @@ let r_to = client.send_full(pulse.TestRequest.get("/slow"))?
 
 ---
 
-## 12. Production Serving & Multi-Core / Multi-Process Scaling
+## 13. Production Serving: TLS 1.3, Unix Sockets, Lifecycle Hooks & Sharding
 
-### Single-Reactor with Graceful Shutdown
-`App.start`, `App.start_with`, `App.start_with_log`, and `App.start_reuseport` automatically apply `app.serve_options()` (syncing global `BodyLimit` into `http.Config.max_body`):
-
-```blood
-// Enable proxy-header trust ONLY when running behind a trusted reverse proxy
-// app.set_trust_proxy(true)
-
-// Basic startup (uses std.Log.Null)
-app.start("0.0.0.0:8080")?
-
-// Or forward Logger middleware events to your std.Log layer
-app.start_with_log("0.0.0.0:8080")?
-```
-
-### Multi-Process Horizontal Scaling (`SO_REUSEPORT`)
-Use `app.start_reuseport("0.0.0.0:8080")` and launch `N` worker processes (e.g., via systemd, Kubernetes, or a supervisor) bound to the same port — works seamlessly with Mode A `needs { Dispatch }` services.
-
-### Multi-Core Single-Process Shared-Nothing Sharding (`PulseHandler`)
-For maximum throughput per megabyte of RAM on pure HTTP workloads, run `N` independent `http.Reactor` shards in one process:
+### Single-Reactor, Lifecycle Hooks, TLS 1.3 & Unix Domain Sockets
+`App.start`, `App.start_with`, `App.start_with_log`, `App.start_with_lifecycle`, `App.start_exchange`, `App.start_tls`, `App.start_unix`, and `App.start_reuseport` automatically apply `app.serve_options()` (syncing global `BodyLimit` into `http.Config.max_body`) and accept IPv4 (`"0.0.0.0:8080"`, `":8080"`) or IPv6 (`"[::]:8080"`) bind addresses:
 
 ```blood
-let ls = http.listen_shards(http.ANY_ADDR, 8080u16, 8u64)?
-let borrowed = ls.borrowed()
-let stop = std.sync.Atomic.new<bool>(false)
-http.serve_sharded_until<pulse.PulseHandler>(
-    borrowed.view_of(),
-    stop,
-    25u64,
+// Native TLS 1.3 from PEM files
+let tls_srv = pulse.tls_server_from_files("/etc/ssl/cert.pem", "/etc/ssl/key.pem")?
+app.start_tls("[::]:8443", move tls_srv)?
+
+// Unix domain socket with startup/shutdown callbacks
+app.start_unix("/run/pulse.sock", http.ServeOptions {}, pulse.ServerLifecycle {
+    on_startup: .Some(on_ready),
+    on_shutdown: .Some(on_stopped),
+})?
+
+// One-call multi-core shared-nothing sharded server (`SO_REUSEPORT`)
+pulse.start_sharded_until(
+    pulse.ShardedConfig { addr: "0.0.0.0:8080", shards: 8u64, idle_poll_ms: 25u64 },
+    stop_flag,
     |_shard_id| { build_app().into_handler() },
-    |move _h| {},
 )?
-http.ListenerShards.close(move ls)
 ```
 
 See [`examples/rest_api.blood`](../examples/rest_api.blood) for a complete runnable server example.

@@ -1,0 +1,1050 @@
+namespace pulse
+
+// ============================================================================
+// Compile-Time `@derive(pulse.Validate)` & Zero-Reflection Validator Combinators
+//
+// Zero runtime reflection: `@derive(pulse.Validate)` runs at compile time via
+// Blood's native `@deriver` system (`std.meta`), validates field-rule type
+// compatibility during compilation, and emits flat zero-allocation field checks
+// plus recursive nested struct / `Option<T>` / `Vec<T>` validation with dotted
+// field paths (`address.city`, `items[0].name`).
+// ============================================================================
+
+/// Field-level declarative validation attributes for `@derive(pulse.Validate)`.
+///
+/// Example:
+/// ```blood
+/// @derive(std.Json, pulse.Validate, pulse.ToSchema)
+/// pub struct CreateUser {
+///     @pulse.Validate(non_empty, min_len: 3, max_len: 64)
+///     pub name: str
+///     @pulse.Validate(email)
+///     pub email: str
+///     @pulse.Validate(min: 18, max: 120)
+///     pub age: u8
+///     @pulse.Validate(url)
+///     pub website: Option<str> = .None
+/// }
+/// ```
+pub struct ValidateAttrs {
+    /// Requires a non-empty string (after trimming ASCII whitespace) or non-empty `Vec`.
+    pub non_empty: bool = false
+    /// Minimum string byte length or `Vec` element count.
+    pub min_len: i64 = 0
+    /// Maximum string byte length or `Vec` element count.
+    pub max_len: i64 = 0
+    /// Minimum numeric value for integer fields (`u8`..`u64`, `i8`..`i64`, and `Option<int>`).
+    pub min: i64 = 0
+    /// Maximum numeric value for integer fields (`u8`..`u64`, `i8`..`i64`, and `Option<int>`).
+    pub max: i64 = 0
+    /// Validates basic email syntax (`local@domain.tld`, printable ASCII, no spaces).
+    pub email: bool = false
+    /// Validates `http://` or `https://` URL syntax (printable ASCII, non-empty host).
+    pub url: bool = false
+    /// Requires all bytes to be printable ASCII (`0x20..=0x7E`).
+    pub ascii: bool = false
+    /// Comma-separated allow-list of permitted string values (e.g. `"admin,member,guest"`).
+    pub one_of: str = ""
+    /// Skips automatic nested `Validate` dispatch for this field.
+    pub skip: bool = false
+}
+
+// --- Total, Zero-Regex Validation Predicates ---
+
+/// Returns `true` when `s` is a syntactically valid email address (`local@domain.tld`,
+/// printable ASCII, no whitespace/controls, max 254 bytes, TLD >= 2 ASCII letters).
+pub fn is_valid_email(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 5u64 || n > 254u64 {
+        return false
+    }
+    let at_pos: Option<u64> = .None
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            return false
+        }
+        if b == '@' {
+            if at_pos is .Some(_) {
+                return false
+            }
+            at_pos = .Some(i)
+        }
+    }
+    let .Some(at) = at_pos else {
+        return false
+    }
+    let local_len = at
+    if local_len == 0u64 || local_len > 64u64 {
+        return false
+    }
+    if raw[0] == '.' || raw[at - 1u64] == '.' {
+        return false
+    }
+    let dom_start = at + 1u64
+    let dom_len = n - dom_start
+    if dom_len < 3u64 || raw[dom_start] == '.' || raw[dom_start] == '-' || raw[n - 1u64] == '.' || raw[n - 1u64] == '-' {
+        return false
+    }
+    let last_dot: Option<u64> = .None
+    let prev_dot = false
+    for i in dom_start..n {
+        let b = raw[i]
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+            last_dot = .Some(i)
+        } else {
+            prev_dot = false
+            let is_dom_char = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '-'
+            if !is_dom_char {
+                return false
+            }
+        }
+    }
+    let .Some(ld) = last_dot else {
+        return false
+    }
+    let tld_len = n - (ld + 1u64)
+    if tld_len < 2u64 {
+        return false
+    }
+    for i in (ld + 1u64)..n {
+        let b = raw[i]
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `s` is a syntactically valid `http://` or `https://` URL
+/// with a non-empty host and no whitespace or control bytes.
+pub fn is_valid_http_url(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0u64 || n > 2048u64 {
+        return false
+    }
+    let host_start: u64 = if s.starts_with("https://") {
+        8u64
+    } else if s.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    if host_start >= n {
+        return false
+    }
+    let first = raw[host_start]
+    if first == '/' || first == '?' || first == '#' || first == ':' || first == '.' {
+        return false
+    }
+    for i in host_start..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when every byte of `s` is printable ASCII (`0x20..=0x7E`).
+pub fn is_printable_ascii(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b < 0x20u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `s` matches one of the comma-separated values in `allowed_csv`.
+pub fn is_one_of_csv(s: str, allowed_csv: str) -> bool {
+    let raw: [u8] = allowed_csv
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let comma = std.bytes.find_byte(raw, pos, n, ',')
+        let part = std.text.from_utf8_slice(raw[pos..comma]) ?? ""
+        if part.trim() == s {
+            return true
+        }
+        if comma >= n {
+            break
+        }
+        pos = comma + 1u64
+    }
+    false
+}
+
+// --- Ergonomic `ValidationError` Combinators (For Handwritten & Derived Validators) ---
+
+/// Records a `"required"` error if `val` is empty after trimming whitespace.
+pub fn ValidationError.check_non_empty(mut v: ValidationError, field: str, val: str) {
+    if val.trim().is_empty() {
+        v.add(field, "required", "must not be empty")
+    }
+}
+
+/// Records a `"min_length"` error if `val.len() < min_len`.
+pub fn ValidationError.check_min_len(mut v: ValidationError, field: str, val: str, min_len: u64) {
+    if val.len() < min_len {
+        v.add(field, "min_length", "must be at least ${std.text.show(min_len)} bytes")
+    }
+}
+
+/// Records a `"max_length"` error if `val.len() > max_len`.
+pub fn ValidationError.check_max_len(mut v: ValidationError, field: str, val: str, max_len: u64) {
+    if val.len() > max_len {
+        v.add(field, "max_length", "must be at most ${std.text.show(max_len)} bytes")
+    }
+}
+
+/// Records an `"email"` error if `val` is not a valid email address.
+pub fn ValidationError.check_email(mut v: ValidationError, field: str, val: str) {
+    if !is_valid_email(val) {
+        v.add(field, "email", "must be a valid email address")
+    }
+}
+
+/// Records a `"url"` error if `val` is not a valid `http://` or `https://` URL.
+pub fn ValidationError.check_url(mut v: ValidationError, field: str, val: str) {
+    if !is_valid_http_url(val) {
+        v.add(field, "url", "must be a valid http or https URL")
+    }
+}
+
+/// Records an `"ascii"` error if `val` contains non-printable or non-ASCII bytes.
+pub fn ValidationError.check_ascii(mut v: ValidationError, field: str, val: str) {
+    if !is_printable_ascii(val) {
+        v.add(field, "ascii", "must contain only printable ASCII characters")
+    }
+}
+
+/// Records a `"one_of"` error if `val` is not in the comma-separated allow-list `allowed_csv`.
+pub fn ValidationError.check_one_of(mut v: ValidationError, field: str, val: str, allowed_csv: str) {
+    if !is_one_of_csv(val, allowed_csv) {
+        v.add(field, "one_of", "must be one of: $allowed_csv")
+    }
+}
+
+/// Records a `"range"` error if `val < min_val || val > max_val`.
+pub fn ValidationError.check_range_i64(mut v: ValidationError, field: str, val: i64, min_val: i64, max_val: i64) {
+    if val < min_val || val > max_val {
+        v.add(field, "range", "must be between ${std.text.show(min_val)} and ${std.text.show(max_val)}")
+    }
+}
+
+/// Records a `"range"` error if `val < min_val || val > max_val`.
+pub fn ValidationError.check_range_u64(mut v: ValidationError, field: str, val: u64, min_val: u64, max_val: u64) {
+    if val < min_val || val > max_val {
+        v.add(field, "range", "must be between ${std.text.show(min_val)} and ${std.text.show(max_val)}")
+    }
+}
+
+// --- Exact Overflow-Free Integer Comparison Trait For Derived Numeric Bounds ---
+
+/// Pure comparison trait allowing `@derive(pulse.Validate)` numeric `min`/`max` bounds
+/// across all signed and unsigned integer widths (`u8`..`u64`, `i8`..`i64`) without overflow.
+pub trait ValidatableInt {
+    fn cmp_i64(val: Self, bound: i64) -> i8
+}
+
+impl ValidatableInt for i64 {
+    fn cmp_i64(val: i64, bound: i64) -> i8 {
+        if val < bound { -1i8 } else if val > bound { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for i32 {
+    fn cmp_i64(val: i32, bound: i64) -> i8 {
+        let v = val.to_i64()
+        if v < bound { -1i8 } else if v > bound { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for i16 {
+    fn cmp_i64(val: i16, bound: i64) -> i8 {
+        let v = val.to_i64()
+        if v < bound { -1i8 } else if v > bound { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for i8 {
+    fn cmp_i64(val: i8, bound: i64) -> i8 {
+        let v = val.to_i64()
+        if v < bound { -1i8 } else if v > bound { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for u64 {
+    fn cmp_i64(val: u64, bound: i64) -> i8 {
+        if bound < 0 {
+            return 1i8
+        }
+        let b = bound.to_u64()
+        if val < b { -1i8 } else if val > b { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for u32 {
+    fn cmp_i64(val: u32, bound: i64) -> i8 {
+        let v = val.to_i64()
+        if v < bound { -1i8 } else if v > bound { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for u16 {
+    fn cmp_i64(val: u16, bound: i64) -> i8 {
+        let v = val.to_i64()
+        if v < bound { -1i8 } else if v > bound { 1i8 } else { 0i8 }
+    }
+}
+
+impl ValidatableInt for u8 {
+    fn cmp_i64(val: u8, bound: i64) -> i8 {
+        let v = val.to_i64()
+        if v < bound { -1i8 } else if v > bound { 1i8 } else { 0i8 }
+    }
+}
+
+// --- Runtime Check Entrypoints Used by `@derive(pulse.Validate)` ---
+
+priv const VF_NON_EMPTY: u8 = 1u8
+priv const VF_HAS_MIN_LEN: u8 = 2u8
+priv const VF_HAS_MAX_LEN: u8 = 4u8
+priv const VF_EMAIL: u8 = 8u8
+priv const VF_URL: u8 = 16u8
+priv const VF_ASCII: u8 = 32u8
+
+priv const VIF_HAS_MIN: u8 = 1u8
+priv const VIF_HAS_MAX: u8 = 2u8
+
+/// Validates a `str` field against compile-time `@pulse.Validate(...)` constraints
+/// encoded in bitmask `flags` (`1=non_empty, 2=min_len, 4=max_len, 8=email, 16=url, 32=ascii`).
+pub fn validate_check_str(
+    mut errs: ValidationError,
+    field: str,
+    val: str,
+    flags: u8,
+    min_len: i64,
+    max_len: i64,
+    one_of: str,
+) {
+    if (flags & VF_NON_EMPTY) != 0u8 {
+        errs.check_non_empty(field, val)
+    }
+    if (flags & VF_HAS_MIN_LEN) != 0u8 && min_len > 0 {
+        errs.check_min_len(field, val, min_len.to_u64())
+    }
+    if (flags & VF_HAS_MAX_LEN) != 0u8 && max_len >= 0 {
+        errs.check_max_len(field, val, max_len.to_u64())
+    }
+    if (flags & VF_EMAIL) != 0u8 {
+        errs.check_email(field, val)
+    }
+    if (flags & VF_URL) != 0u8 {
+        errs.check_url(field, val)
+    }
+    if (flags & VF_ASCII) != 0u8 {
+        errs.check_ascii(field, val)
+    }
+    if !one_of.is_empty() {
+        errs.check_one_of(field, val, one_of)
+    }
+}
+
+/// Validates an `Option<str>` field when `.Some(s)` (`.None` passes as optional).
+pub fn validate_check_opt_str(
+    mut errs: ValidationError,
+    field: str,
+    val: Option<str>,
+    flags: u8,
+    min_len: i64,
+    max_len: i64,
+    one_of: str,
+) {
+    if val is .Some(s) {
+        validate_check_str(mut errs, field, s, flags, min_len, max_len, one_of)
+    }
+}
+
+/// Validates an integer field against optional `min` (`flags & 1`) and `max` (`flags & 2`) bounds.
+pub fn validate_check_int<T: ValidatableInt>(
+    mut errs: ValidationError,
+    field: str,
+    val: T,
+    flags: u8,
+    min_v: i64,
+    max_v: i64,
+) {
+    if (flags & VIF_HAS_MIN) != 0u8 && ValidatableInt.cmp_i64(val, min_v) < 0i8 {
+        errs.add(field, "min", "must be at least ${std.text.show(min_v)}")
+    }
+    if (flags & VIF_HAS_MAX) != 0u8 && ValidatableInt.cmp_i64(val, max_v) > 0i8 {
+        errs.add(field, "max", "must be at most ${std.text.show(max_v)}")
+    }
+}
+
+/// Validates an `Option<T: ValidatableInt>` field when `.Some(v)` (`.None` passes as optional).
+pub fn validate_check_opt_int<T: ValidatableInt>(
+    mut errs: ValidationError,
+    field: str,
+    val: Option<T>,
+    flags: u8,
+    min_v: i64,
+    max_v: i64,
+) {
+    if val is .Some(v) {
+        validate_check_int<T>(mut errs, field, v, flags, min_v, max_v)
+    }
+}
+
+/// Validates a `Vec<T>` field's element count (`flags`: `1=non_empty, 2=min_len, 4=max_len`).
+pub fn validate_check_vec_len<T>(
+    mut errs: ValidationError,
+    field: str,
+    items: Vec<T>,
+    flags: u8,
+    min_len: i64,
+    max_len: i64,
+) {
+    let n = items.len()
+    if (flags & VF_NON_EMPTY) != 0u8 && n == 0u64 {
+        errs.add(field, "required", "must contain at least one item")
+    }
+    if (flags & VF_HAS_MIN_LEN) != 0u8 && min_len > 0 && n < min_len.to_u64() {
+        errs.add(field, "min_length", "must contain at least ${std.text.show(min_len)} items")
+    }
+    if (flags & VF_HAS_MAX_LEN) != 0u8 && max_len >= 0 && n > max_len.to_u64() {
+        errs.add(field, "max_length", "must contain at most ${std.text.show(max_len)} items")
+    }
+}
+
+priv fn merge_prefixed_errors(mut errs: ValidationError, prefix: str, sub: ValidationError) {
+    if sub.fields.is_empty() {
+        errs.add(prefix, "invalid", sub.message)
+        return
+    }
+    for fe in sub.fields {
+        if fe.field.is_empty() {
+            errs.add(prefix, fe.code, fe.message)
+        } else {
+            errs.add("$prefix.${fe.field}", fe.code, fe.message)
+        }
+    }
+}
+
+/// Validates a nested `T: Validate` field and merges any errors under `"<field>.<sub_field>"`.
+pub fn validate_check_nested<T: Validate>(mut errs: ValidationError, field: str, val: T) {
+    let res = try Validate.validate(val)
+    if res is .Err(sub) {
+        merge_prefixed_errors(mut errs, field, sub)
+    }
+}
+
+/// Validates an optional nested `Option<T: Validate>` field when `.Some(v)`.
+pub fn validate_check_opt_nested<T: Validate>(mut errs: ValidationError, field: str, val: Option<T>) {
+    if val is .Some(v) {
+        validate_check_nested<T>(mut errs, field, v)
+    }
+}
+
+/// Validates every element of `Vec<T: Validate>` and merges errors under `"<field>[<i>].<sub_field>"`.
+pub fn validate_check_vec_nested<T: Validate>(mut errs: ValidationError, field: str, items: Vec<T>) {
+    for i in 0u64..items.len() {
+        let res = try Validate.validate(items[i])
+        if res is .Err(sub) {
+            merge_prefixed_errors(mut errs, "$field[${std.text.show(i)}]", sub)
+        }
+    }
+}
+
+// --- Built-In `Validate` Implementations for Primitives & Standard Containers ---
+
+impl Validate for bool {
+    fn validate(_v: bool) fails { ValidationError } {}
+}
+
+impl Validate for str {
+    fn validate(_v: str) fails { ValidationError } {}
+}
+
+impl Validate for u8 {
+    fn validate(_v: u8) fails { ValidationError } {}
+}
+
+impl Validate for u16 {
+    fn validate(_v: u16) fails { ValidationError } {}
+}
+
+impl Validate for u32 {
+    fn validate(_v: u32) fails { ValidationError } {}
+}
+
+impl Validate for u64 {
+    fn validate(_v: u64) fails { ValidationError } {}
+}
+
+impl Validate for i8 {
+    fn validate(_v: i8) fails { ValidationError } {}
+}
+
+impl Validate for i16 {
+    fn validate(_v: i16) fails { ValidationError } {}
+}
+
+impl Validate for i32 {
+    fn validate(_v: i32) fails { ValidationError } {}
+}
+
+impl Validate for i64 {
+    fn validate(_v: i64) fails { ValidationError } {}
+}
+
+impl Validate for f32 {
+    fn validate(_v: f32) fails { ValidationError } {}
+}
+
+impl Validate for f64 {
+    fn validate(_v: f64) fails { ValidationError } {}
+}
+
+impl Validate for () {
+    fn validate(_v: ()) fails { ValidationError } {}
+}
+
+impl<T: Validate> Validate for Option<T> {
+    fn validate(v: Option<T>) fails { ValidationError } {
+        if v is .Some(inner) {
+            Validate.validate(inner)?
+        }
+    }
+}
+
+impl<T: Validate> Validate for Vec<T> {
+    fn validate(items: Vec<T>) fails { ValidationError } {
+        let errs = ValidationError.new("validation failed")
+        for i in 0u64..items.len() {
+            let res = try Validate.validate(items[i])
+            if res is .Err(sub) {
+                merge_prefixed_errors(mut errs, "[${std.text.show(i)}]", sub)
+            }
+        }
+        errs.finish()?
+    }
+}
+
+// --- Compile-Time `@deriver` Implementation (`derive_validate`) ---
+
+priv struct ParsedFieldRules {
+    non_empty: bool = false
+    has_min_len: bool = false
+    min_len: i64 = 0
+    has_max_len: bool = false
+    max_len: i64 = 0
+    has_min: bool = false
+    min_v: i64 = 0
+    has_max: bool = false
+    max_v: i64 = 0
+    email: bool = false
+    url: bool = false
+    ascii: bool = false
+    one_of: str = ""
+    skip: bool = false
+}
+
+priv fn parse_field_rules(f: std.meta.Field) -> ParsedFieldRules fails { std.meta.Refused } {
+    let out = ParsedFieldRules {}
+    for arg in f.attrs {
+        if arg.key == "non_empty" {
+            if arg.value is .Bool { value } {
+                out.non_empty = value
+            }
+        } else if arg.key == "min_len" {
+            if arg.value is .Int { value } {
+                if value < 0 {
+                    fail std.meta.Refused {
+                        field: f.name.clone(),
+                        reason: "Validate min_len must be >= 0",
+                    }
+                }
+                out.has_min_len = true
+                out.min_len = value
+            }
+        } else if arg.key == "max_len" {
+            if arg.value is .Int { value } {
+                if value < 0 {
+                    fail std.meta.Refused {
+                        field: f.name.clone(),
+                        reason: "Validate max_len must be >= 0",
+                    }
+                }
+                out.has_max_len = true
+                out.max_len = value
+            }
+        } else if arg.key == "min" {
+            if arg.value is .Int { value } {
+                out.has_min = true
+                out.min_v = value
+            }
+        } else if arg.key == "max" {
+            if arg.value is .Int { value } {
+                out.has_max = true
+                out.max_v = value
+            }
+        } else if arg.key == "email" {
+            if arg.value is .Bool { value } {
+                out.email = value
+            }
+        } else if arg.key == "url" {
+            if arg.value is .Bool { value } {
+                out.url = value
+            }
+        } else if arg.key == "ascii" {
+            if arg.value is .Bool { value } {
+                out.ascii = value
+            }
+        } else if arg.key == "one_of" {
+            if arg.value is .Str { value } {
+                out.one_of = value.clone()
+            }
+        } else if arg.key == "skip" {
+            if arg.value is .Bool { value } {
+                out.skip = value
+            }
+        }
+    }
+    if out.has_min_len && out.has_max_len && out.min_len > out.max_len {
+        fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "Validate min_len cannot exceed max_len",
+        }
+    }
+    if out.has_min && out.has_max && out.min_v > out.max_v {
+        fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "Validate min cannot exceed max",
+        }
+    }
+    out
+}
+
+priv fn rules_has_str_only(r: ParsedFieldRules) -> bool {
+    r.email || r.url || r.ascii || !r.one_of.is_empty()
+}
+
+priv fn rules_has_len(r: ParsedFieldRules) -> bool {
+    r.non_empty || r.has_min_len || r.has_max_len
+}
+
+priv fn rules_has_num(r: ParsedFieldRules) -> bool {
+    r.has_min || r.has_max
+}
+
+priv fn is_int_scalar(kind: std.meta.Scalar) -> bool {
+    match kind {
+        .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 => true,
+        _ => false,
+    }
+}
+
+priv fn named_def_matches(s: std.meta.Schema, def: std.meta.Def, short: str, qualified: str) -> bool {
+    if def.id >= s.defs.len() {
+        return false
+    }
+    let info = s.defs[def.id]
+    info.name == short || info.generic_path == qualified || info.path == qualified
+}
+
+priv fn vmeta_call_typed(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    type_args: Vec<std.meta.Ty>,
+    args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.Call {
+            callee,
+            type_args: type_args.clone(),
+            has_member: false,
+            member: "",
+            args: args.clone(),
+        },
+    )
+}
+
+priv fn vmeta_i64(mut b: std.meta.Builder, value: i64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value })
+}
+
+priv fn vmeta_u8(mut b: std.meta.Builder, value: u8) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value } })
+}
+
+priv fn pack_str_flags(r: ParsedFieldRules) -> u8 {
+    let f: u8 = 0u8
+    if r.non_empty { f = f | VF_NON_EMPTY }
+    if r.has_min_len { f = f | VF_HAS_MIN_LEN }
+    if r.has_max_len { f = f | VF_HAS_MAX_LEN }
+    if r.email { f = f | VF_EMAIL }
+    if r.url { f = f | VF_URL }
+    if r.ascii { f = f | VF_ASCII }
+    f
+}
+
+priv fn pack_int_flags(r: ParsedFieldRules) -> u8 {
+    let f: u8 = 0u8
+    if r.has_min { f = f | VIF_HAS_MIN }
+    if r.has_max { f = f | VIF_HAS_MAX }
+    f
+}
+
+priv fn vmeta_str_check_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    field_name: str,
+    field_val: std.meta.Expr,
+    r: ParsedFieldRules,
+) -> std.meta.Expr {
+    let errs = std.meta.push_expr(mut b, std.meta.ExprNode.Local { name: "errs" })
+    let fname = std.meta.str_lit(mut b, field_name)
+    let e_flags = vmeta_u8(mut b, pack_str_flags(r))
+    let e_min = vmeta_i64(mut b, r.min_len)
+    let e_max = vmeta_i64(mut b, r.max_len)
+    let e_one = std.meta.str_lit(mut b, r.one_of)
+    vmeta_call_typed(
+        mut b,
+        callee,
+        [],
+        [
+            std.meta.CallArg { convention: std.meta.Convention.Inout, value: errs },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: fname },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: field_val },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_flags },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_min },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_max },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_one },
+        ],
+    )
+}
+
+priv fn vmeta_int_check_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    int_ty: std.meta.Ty,
+    field_name: str,
+    field_val: std.meta.Expr,
+    r: ParsedFieldRules,
+) -> std.meta.Expr {
+    let errs = std.meta.push_expr(mut b, std.meta.ExprNode.Local { name: "errs" })
+    let fname = std.meta.str_lit(mut b, field_name)
+    let e_flags = vmeta_u8(mut b, pack_int_flags(r))
+    let e_min = vmeta_i64(mut b, r.min_v)
+    let e_max = vmeta_i64(mut b, r.max_v)
+    vmeta_call_typed(
+        mut b,
+        callee,
+        [int_ty],
+        [
+            std.meta.CallArg { convention: std.meta.Convention.Inout, value: errs },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: fname },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: field_val },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_flags },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_min },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_max },
+        ],
+    )
+}
+
+priv fn vmeta_vec_len_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    elem_ty: std.meta.Ty,
+    field_name: str,
+    field_val: std.meta.Expr,
+    r: ParsedFieldRules,
+) -> std.meta.Expr {
+    let errs = std.meta.push_expr(mut b, std.meta.ExprNode.Local { name: "errs" })
+    let fname = std.meta.str_lit(mut b, field_name)
+    let e_flags = vmeta_u8(mut b, pack_str_flags(r))
+    let e_min = vmeta_i64(mut b, r.min_len)
+    let e_max = vmeta_i64(mut b, r.max_len)
+    vmeta_call_typed(
+        mut b,
+        callee,
+        [elem_ty],
+        [
+            std.meta.CallArg { convention: std.meta.Convention.Inout, value: errs },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: fname },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: field_val },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_flags },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_min },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: e_max },
+        ],
+    )
+}
+
+priv fn vmeta_nested_call(
+    mut b: std.meta.Builder,
+    callee: std.meta.Def,
+    nested_ty: std.meta.Ty,
+    field_name: str,
+    field_val: std.meta.Expr,
+) -> std.meta.Expr {
+    let errs = std.meta.push_expr(mut b, std.meta.ExprNode.Local { name: "errs" })
+    let fname = std.meta.str_lit(mut b, field_name)
+    vmeta_call_typed(
+        mut b,
+        callee,
+        [nested_ty],
+        [
+            std.meta.CallArg { convention: std.meta.Convention.Inout, value: errs },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: fname },
+            std.meta.CallArg { convention: std.meta.Convention.Read, value: field_val },
+        ],
+    )
+}
+
+/// Compile-time deriver function invoked by `@derive(pulse.Validate)`.
+pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
+    if s.target.id >= s.defs.len() || s.uses.len() < 11u64 {
+        return std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "Validate deriver internal schema metadata missing",
+        }
+    }
+
+    let verr_ty_def = s.uses[0]
+    let verr_new_def = s.uses[1]
+    let verr_finish_def = s.uses[2]
+    let chk_str_def = s.uses[3]
+    let chk_opt_str_def = s.uses[4]
+    let chk_int_def = s.uses[5]
+    let chk_opt_int_def = s.uses[6]
+    let chk_vec_len_def = s.uses[7]
+    let chk_nested_def = s.uses[8]
+    let chk_opt_nested_def = s.uses[9]
+    let chk_vec_nested_def = s.uses[10]
+
+    let info = s.defs[s.target.id]
+    let b = std.meta.builder(s)
+    let verr_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: verr_ty_def, args: [] })
+
+    match info.shape {
+        .Struct { fields, .. } => {
+            let stmts: Vec<std.meta.Expr> = []
+            for f in fields {
+                if f.private {
+                    continue
+                }
+                let r = match try parse_field_rules(f) {
+                    .Ok(pr) => pr,
+                    .Err(refused) => {
+                        return std.meta.DerivePlan.Refuse {
+                            field: refused.field,
+                            reason: refused.reason,
+                        }
+                    },
+                }
+                if r.skip {
+                    continue
+                }
+                let p0 = std.meta.param(mut b, 0u32)
+                let fval = std.meta.field_expr(mut b, p0, f.name)
+                let tnode = std.meta.ty_node(s, f.ty)
+
+                match tnode {
+                    .Str => {
+                        if rules_has_num(r) {
+                            return std.meta.DerivePlan.Refuse {
+                                field: f.name.clone(),
+                                reason: "Validate min/max bounds apply only to integer fields, not str",
+                            }
+                        }
+                        if rules_has_len(r) || rules_has_str_only(r) {
+                            stmts.push(vmeta_str_check_call(mut b, chk_str_def, f.name, fval, r))
+                        }
+                    },
+                    .Scalar { kind } => {
+                        if is_int_scalar(kind) {
+                            if rules_has_len(r) || rules_has_str_only(r) {
+                                return std.meta.DerivePlan.Refuse {
+                                    field: f.name.clone(),
+                                    reason: "Validate string/length rules cannot be applied to integer fields",
+                                }
+                            }
+                            if rules_has_num(r) {
+                                stmts.push(vmeta_int_check_call(mut b, chk_int_def, f.ty, f.name, fval, r))
+                            }
+                        } else if rules_has_len(r) || rules_has_str_only(r) || rules_has_num(r) {
+                            return std.meta.DerivePlan.Refuse {
+                                field: f.name.clone(),
+                                reason: "Validate field attributes are not supported on floating-point scalars",
+                            }
+                        }
+                    },
+                    .Bool | .Unit => {
+                        if rules_has_len(r) || rules_has_str_only(r) || rules_has_num(r) {
+                            return std.meta.DerivePlan.Refuse {
+                                field: f.name.clone(),
+                                reason: "Validate field attributes are not supported on bool or unit fields",
+                            }
+                        }
+                    },
+                    .Named { def, args } => {
+                        if named_def_matches(s, def, "Option", "std.Option") && args.len() == 1u64 {
+                            let inner_ty = args[0]
+                            match std.meta.ty_node(s, inner_ty) {
+                                .Str => {
+                                    if rules_has_num(r) {
+                                        return std.meta.DerivePlan.Refuse {
+                                            field: f.name.clone(),
+                                            reason: "Validate min/max bounds cannot be applied to Option<str>",
+                                        }
+                                    }
+                                    if rules_has_len(r) || rules_has_str_only(r) {
+                                        stmts.push(vmeta_str_check_call(mut b, chk_opt_str_def, f.name, fval, r))
+                                    }
+                                },
+                                .Scalar { kind } if is_int_scalar(kind) => {
+                                    if rules_has_len(r) || rules_has_str_only(r) {
+                                        return std.meta.DerivePlan.Refuse {
+                                            field: f.name.clone(),
+                                            reason: "Validate string/length rules cannot be applied to Option<int>",
+                                        }
+                                    }
+                                    if rules_has_num(r) {
+                                        stmts.push(vmeta_int_check_call(mut b, chk_opt_int_def, inner_ty, f.name, fval, r))
+                                    }
+                                },
+                                .Named { .. } => {
+                                    if rules_has_len(r) || rules_has_str_only(r) || rules_has_num(r) {
+                                        return std.meta.DerivePlan.Refuse {
+                                            field: f.name.clone(),
+                                            reason: "Validate primitive attributes belong on the nested struct's fields",
+                                        }
+                                    }
+                                    stmts.push(vmeta_nested_call(mut b, chk_opt_nested_def, inner_ty, f.name, fval))
+                                },
+                                _ => {
+                                    if rules_has_len(r) || rules_has_str_only(r) || rules_has_num(r) {
+                                        return std.meta.DerivePlan.Refuse {
+                                            field: f.name.clone(),
+                                            reason: "Validate field attributes are not supported on this Option<T>",
+                                        }
+                                    }
+                                },
+                            }
+                        } else if named_def_matches(s, def, "Vec", "std.Vec") && args.len() == 1u64 {
+                            let elem_ty = args[0]
+                            if rules_has_str_only(r) || rules_has_num(r) {
+                                return std.meta.DerivePlan.Refuse {
+                                    field: f.name.clone(),
+                                    reason: "Validate on Vec<T> supports non_empty, min_len, max_len, and skip",
+                                }
+                            }
+                            if rules_has_len(r) {
+                                stmts.push(vmeta_vec_len_call(mut b, chk_vec_len_def, elem_ty, f.name, fval, r))
+                            }
+                            if std.meta.ty_node(s, elem_ty) is .Named { .. } {
+                                let p0_b = std.meta.param(mut b, 0u32)
+                                let fval_b = std.meta.field_expr(mut b, p0_b, f.name)
+                                stmts.push(vmeta_nested_call(mut b, chk_vec_nested_def, elem_ty, f.name, fval_b))
+                            }
+                        } else {
+                            if rules_has_len(r) || rules_has_str_only(r) || rules_has_num(r) {
+                                return std.meta.DerivePlan.Refuse {
+                                    field: f.name.clone(),
+                                    reason: "Validate primitive attributes belong on the nested type's own fields",
+                                }
+                            }
+                            stmts.push(vmeta_nested_call(mut b, chk_nested_def, f.ty, f.name, fval))
+                        }
+                    },
+                    _ => {
+                        if rules_has_len(r) || rules_has_str_only(r) || rules_has_num(r) {
+                            return std.meta.DerivePlan.Refuse {
+                                field: f.name.clone(),
+                                reason: "Validate field attributes are not supported on this field type",
+                            }
+                        }
+                    },
+                }
+            }
+
+            if stmts.is_empty() {
+                let body = std.meta.push_expr(mut b, std.meta.ExprNode.Unit)
+                return std.meta.emit(
+                    b,
+                    [std.meta.ImplFn { name: "validate", overflow: std.meta.OverflowMode.Default, body }],
+                )
+            }
+
+            let errs_move = std.meta.push_expr(mut b, std.meta.ExprNode.Local { name: "errs" })
+            let finish_call = vmeta_call_typed(
+                mut b,
+                verr_finish_def,
+                [],
+                [std.meta.CallArg { convention: std.meta.Convention.Move, value: errs_move }],
+            )
+            let tail = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: finish_call })
+            let blk = std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+            let msg_lit = std.meta.str_lit(mut b, "validation failed")
+            let init = vmeta_call_typed(
+                mut b,
+                verr_new_def,
+                [],
+                [std.meta.CallArg { convention: std.meta.Convention.Read, value: msg_lit }],
+            )
+            let body = std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.Let {
+                    ty: verr_ty,
+                    value: init,
+                    name: "errs",
+                    body: blk,
+                },
+            )
+            std.meta.emit(
+                b,
+                [std.meta.ImplFn { name: "validate", overflow: std.meta.OverflowMode.Default, body }],
+            )
+        },
+        .Enum { .. } => {
+            let body = std.meta.push_expr(mut b, std.meta.ExprNode.Unit)
+            std.meta.emit(
+                b,
+                [std.meta.ImplFn { name: "validate", overflow: std.meta.OverflowMode.Default, body }],
+            )
+        },
+        .Refined { refined } => {
+            let p0 = std.meta.param(mut b, 0u32)
+            let call = std.meta.trait_call_typed(
+                mut b,
+                s.trait_def,
+                "validate",
+                [refined.base],
+                [std.meta.CallArg { convention: std.meta.Convention.Read, value: p0 }],
+            )
+            let body = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call })
+            std.meta.emit(
+                b,
+                [std.meta.ImplFn { name: "validate", overflow: std.meta.OverflowMode.Default, body }],
+            )
+        },
+        _ => std.meta.DerivePlan.Refuse {
+            field: "",
+            reason: "Validate can only be derived on structs, enums, or refined types",
+        },
+    }
+}

@@ -527,6 +527,44 @@ impl<T: ToSchema> ToSchema for std.Map<str, T> {
     }
 }
 
+impl ToSchema for FieldError {
+    fn to_schema_json() -> str {
+        "{\"type\":\"object\",\"description\":\"Structured field-level validation error.\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"message\"]}"
+    }
+}
+
+impl ToSchema for ErrorBody {
+    fn to_schema_json() -> str {
+        "{\"type\":\"object\",\"description\":\"Standard pulse JSON error payload.\",\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"internal\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"message\"]}}},\"required\":[\"code\",\"message\"]}"
+    }
+}
+
+impl ToSchema for ErrorEnvelope {
+    fn to_schema_json() -> str {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"object\",\"description\":\"Standard pulse JSON error envelope.\",\"properties\":{\"error\":")
+        out.push_str(ErrorBody.to_schema_json())
+        out.push_str("},\"required\":[\"error\"]}")
+        out.into_str_lossy()
+    }
+}
+
+impl ToSchema for ProblemDetails {
+    fn to_schema_json() -> str {
+        "{\"type\":\"object\",\"description\":\"RFC 9457 Problem Details error response.\",\"properties\":{\"type\":{\"type\":\"string\",\"format\":\"uri-reference\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\",\"format\":\"int32\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"field\",\"code\",\"message\"]}}},\"required\":[\"type\",\"title\",\"status\",\"detail\"]}"
+    }
+}
+
+impl ToSchema for ValidationError {
+    fn to_schema_json() -> str {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"type\":\"object\",\"description\":\"Structured 422 validation failure.\",\"properties\":{\"message\":{\"type\":\"string\"},\"fields\":{\"type\":\"array\",\"items\":")
+        out.push_str(FieldError.to_schema_json())
+        out.push_str("}},\"required\":[\"message\",\"fields\"]}")
+        out.into_str_lossy()
+    }
+}
+
 // --- Composable Manual `Schema` Builder ---
 
 /// Composable JSON Schema 2020-12 / OpenAPI 3.1 schema builder for custom formats,
@@ -568,6 +606,20 @@ pub fn Schema.boolean() -> Schema {
 /// Null schema (`{"type":"null"}`).
 pub fn Schema.null() -> Schema {
     Schema { json: "{\"type\":\"null\"}" }
+}
+
+/// Binary file upload schema in OpenAPI 3.1 (`{"type":"string","contentMediaType":"application/octet-stream"}`).
+pub fn Schema.binary() -> Schema {
+    Schema { json: "{\"type\":\"string\",\"contentMediaType\":\"application/octet-stream\"}" }
+}
+
+/// JSON Schema `$ref` pointing to `#/components/schemas/<name>`.
+pub fn Schema.ref_name(name: str) -> Schema {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$$ref\":")
+    std.json.push_str(mut out, "#/components/schemas/$name")
+    out.push_byte('}')
+    Schema { json: out.into_str_lossy() }
 }
 
 /// Array schema (`{"type":"array","items":...}`).
@@ -899,6 +951,26 @@ pub fn RouteDoc.request_body_schema(
     }
 }
 
+/// Attaches a `$ref` JSON `requestBody` pointing to `#/components/schemas/<schema_name>`.
+pub fn RouteDoc.request_body_ref(
+    move d: RouteDoc,
+    schema_name: str,
+    description: str = "",
+    required: bool = true,
+) -> RouteDoc {
+    d.request_body_schema(Schema.ref_name(schema_name), description, required, "application/json")
+}
+
+/// Attaches a `multipart/form-data` `requestBody` (e.g. file upload forms with `Schema.binary()`).
+pub fn RouteDoc.multipart_body(
+    move d: RouteDoc,
+    schema: Schema,
+    description: str = "",
+    required: bool = true,
+) -> RouteDoc {
+    d.request_body_schema(schema, description, required, "multipart/form-data")
+}
+
 /// Appends a typed JSON response for `status` derived from `T: ToSchema`.
 pub fn RouteDoc.response<T: ToSchema>(move d: RouteDoc, status: u16, description: str) -> RouteDoc {
     d.responses.push(ResponseDoc {
@@ -908,6 +980,16 @@ pub fn RouteDoc.response<T: ToSchema>(move d: RouteDoc, status: u16, description
         schema_json: .Some(T.to_schema_json()),
     })
     move d
+}
+
+/// Appends a `$ref` JSON response pointing to `#/components/schemas/<schema_name>`.
+pub fn RouteDoc.response_ref(
+    move d: RouteDoc,
+    status: u16,
+    description: str,
+    schema_name: str,
+) -> RouteDoc {
+    d.response_schema(status, description, Schema.ref_name(schema_name), "application/json")
 }
 
 /// Appends a custom `Schema` response for `status`.
@@ -1051,6 +1133,32 @@ pub struct OpenApiConfig {
     pub ui: DocsUi = DocsUi.Swagger
     pub servers: Vec<OpenApiServer> = []
     pub security_schemes: Vec<(str, SecurityScheme)> = []
+    /// Named reusable schemas emitted into `components.schemas` (referenced via `Schema.ref_name`).
+    pub schemas: Vec<(str, str)> = []
+    /// When `true`, registers `ErrorEnvelope` in `components.schemas` and automatically documents
+    /// `401 Unauthorized` on secured routes and `422 Unprocessable Entity` on body-accepting routes.
+    pub auto_error_responses: bool = false
+}
+
+/// Registers a reusable named schema derived from `T: ToSchema` into `cfg.schemas` (`components.schemas`).
+pub fn OpenApiConfig.with_schema<T: ToSchema>(move cfg: OpenApiConfig, name: str) -> OpenApiConfig {
+    cfg.with_raw_schema(name, Schema.from_type<T>())
+}
+
+/// Registers a reusable named manual `Schema` into `cfg.schemas` (`components.schemas`).
+pub fn OpenApiConfig.with_raw_schema(
+    move cfg: OpenApiConfig,
+    name: str,
+    schema: Schema,
+) -> OpenApiConfig {
+    for i in 0u64..cfg.schemas.len() {
+        if cfg.schemas[i].0 == name {
+            cfg.schemas[i] = (name.clone(), schema.json.clone())
+            return move cfg
+        }
+    }
+    cfg.schemas.push((name.clone(), schema.json.clone()))
+    move cfg
 }
 
 /// Pre-serialized, immutable OpenAPI cache stored on `App` outside the router.
@@ -1179,10 +1287,20 @@ priv fn has_custom_path_param(params: [ParamDoc], name: str) -> bool {
     false
 }
 
+priv fn has_response_status(responses: [ResponseDoc], status: u16) -> bool {
+    for r in responses {
+        if r.status == status {
+            return true
+        }
+    }
+    false
+}
+
 priv fn push_operation_json(
     mut out: std.bytes.Bytes,
     info: RouteInfo,
     doc_opt: Option<RouteDoc>,
+    auto_error_responses: bool,
 ) {
     let doc = match doc_opt {
         .Some(d) => d,
@@ -1322,8 +1440,10 @@ priv fn push_operation_json(
     // Responses (OpenAPI 3.1 requires `responses` on every operation; default to 200 OK if unspecified)
     if wrote { out.push_byte(',') }
     out.push_str("\"responses\":{")
+    let wrote_resp = false
     if doc.responses.is_empty() {
         out.push_str("\"200\":{\"description\":\"OK\"}")
+        wrote_resp = true
     } else {
         for i in 0u64..doc.responses.len() {
             if i > 0u64 { out.push_byte(',') }
@@ -1340,6 +1460,23 @@ priv fn push_operation_json(
                 out.push_str("}}")
             }
             out.push_byte('}')
+            wrote_resp = true
+        }
+    }
+    if auto_error_responses {
+        let err_ref = Schema.ref_name("ErrorEnvelope").to_json()
+        if !sec.is_empty() && !has_response_status(doc.responses.view_of(), 401u16) {
+            if wrote_resp { out.push_byte(',') }
+            out.push_str("\"401\":{\"description\":\"Unauthorized\",\"content\":{\"application/json\":{\"schema\":")
+            out.push_str(err_ref)
+            out.push_str("}}}")
+            wrote_resp = true
+        }
+        if doc.request_body is .Some(_) && !has_response_status(doc.responses.view_of(), 422u16) {
+            if wrote_resp { out.push_byte(',') }
+            out.push_str("\"422\":{\"description\":\"Unprocessable Entity\",\"content\":{\"application/json\":{\"schema\":")
+            out.push_str(err_ref)
+            out.push_str("}}}")
         }
     }
     out.push_str("}}")
@@ -1467,22 +1604,52 @@ pub fn build_openapi_document(
                 std.json.push_str(mut out, mkey)
                 out.push_byte(':')
                 let doc_opt: Option<RouteDoc> = if ridx < route_docs.len() { route_docs[ridx] } else { .None }
-                push_operation_json(mut out, info, doc_opt)
+                push_operation_json(mut out, info, doc_opt, cfg.auto_error_responses)
             }
         }
         out.push_byte('}')
     }
     out.push_byte('}')
 
-    if !cfg.security_schemes.is_empty() {
-        out.push_str(",\"components\":{\"securitySchemes\":{")
-        for i in 0u64..cfg.security_schemes.len() {
-            if i > 0u64 { out.push_byte(',') }
-            std.json.push_str(mut out, cfg.security_schemes[i].0)
-            out.push_byte(':')
-            push_security_scheme_json(mut out, cfg.security_schemes[i].1)
+    // Build effective components.schemas list (auto-registering ErrorEnvelope when auto_error_responses=true)
+    let eff_schemas: Vec<(str, str)> = []
+    let has_err_env = false
+    for s_entry in cfg.schemas {
+        if s_entry.0 == "ErrorEnvelope" {
+            has_err_env = true
         }
-        out.push_str("}}")
+        eff_schemas.push((s_entry.0.clone(), s_entry.1.clone()))
+    }
+    if cfg.auto_error_responses && !has_err_env {
+        eff_schemas.push(("ErrorEnvelope", ErrorEnvelope.to_schema_json()))
+    }
+
+    if !eff_schemas.is_empty() || !cfg.security_schemes.is_empty() {
+        out.push_str(",\"components\":{")
+        let wrote_comp = false
+        if !eff_schemas.is_empty() {
+            out.push_str("\"schemas\":{")
+            for i in 0u64..eff_schemas.len() {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, eff_schemas[i].0)
+                out.push_byte(':')
+                out.push_str(eff_schemas[i].1)
+            }
+            out.push_byte('}')
+            wrote_comp = true
+        }
+        if !cfg.security_schemes.is_empty() {
+            if wrote_comp { out.push_byte(',') }
+            out.push_str("\"securitySchemes\":{")
+            for i in 0u64..cfg.security_schemes.len() {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, cfg.security_schemes[i].0)
+                out.push_byte(':')
+                push_security_scheme_json(mut out, cfg.security_schemes[i].1)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte('}')
     }
 
     out.push_byte('}')
