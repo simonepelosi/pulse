@@ -1,0 +1,511 @@
+namespace pulse.examples.rest_api
+
+// ============================================================================
+// Complete `pulse` REST API Example (`examples/rest_api.blood`)
+//
+// Showcases all 5 RFC-001 pillars together:
+//   1. Value-returning handlers (`Context -> Response fails { TaskError }`)
+//   2. Domain errors mapped automatically via `pulse.IntoHttpError`
+//   3. Blood-native `needs` DI (`TaskRepo` service + `std.sync.Mutex` layer)
+//   4. Nestable groups, binder + `Validate`, and composable middleware suite
+//   5. Opt-in zero-overhead OpenAPI 3.1 (`@derive(pulse.ToSchema)`) & Swagger UI
+//   6. First-class in-memory testing over `http.Call.Loopback`
+// ============================================================================
+
+// --- 1. Domain Models & Compile-Time OpenAPI Schemas ---
+
+/// Workflow status of a task.
+@derive(std.Json, pulse.ToSchema, Eq, Show, Copy)
+pub enum TaskStatus {
+    Open
+    InProgress
+    Done
+}
+
+/// Task resource returned by the API.
+@derive(std.Json, pulse.ToSchema, Eq, Show)
+pub struct Task {
+    /// Unique numeric task identifier
+    pub id: u64
+    /// Concise task title (3..120 chars)
+    pub title: str
+    /// Priority from 1 (lowest) to 5 (highest)
+    pub priority: u8
+    pub status: TaskStatus
+    /// Optional assignee handle
+    pub assignee: Option<str> = .None
+}
+
+/// Payload accepted by `POST /api/v1/tasks`.
+@derive(std.Json, pulse.ToSchema)
+pub struct CreateTaskRequest {
+    /// Concise task title (3..120 chars)
+    pub title: str
+    /// Priority from 1 (lowest) to 5 (highest)
+    pub priority: u8 = 3u8
+    /// Optional assignee handle
+    pub assignee: Option<str> = .None
+}
+
+impl pulse.Validate for CreateTaskRequest {
+    fn validate(v: CreateTaskRequest) fails { pulse.ValidationError } {
+        let errs = pulse.ValidationError.new("invalid task payload")
+        let trimmed = v.title.trim()
+        if trimmed.len() < 3u64 || trimmed.len() > 120u64 {
+            errs.add("title", "invalid_length", "title must be between 3 and 120 characters")
+        }
+        if v.priority < 1u8 || v.priority > 5u8 {
+            errs.add("priority", "out_of_range", "priority must be between 1 and 5")
+        }
+        errs.finish()?
+    }
+}
+
+/// Query filters for `GET /api/v1/tasks`.
+@derive(http.Query, Copy)
+pub struct ListTasksQuery {
+    pub min_priority: Option<u8> = .None
+    pub limit: u64 = 50u64
+}
+
+/// Health endpoint payload.
+@derive(std.Json, pulse.ToSchema)
+pub struct HealthStatus {
+    pub status: str
+    pub service: str
+}
+
+// --- 2. Typed Domain Errors (`IntoHttpError`) ---
+
+/// Domain failures produced by business logic and repository layers.
+@derive(Show)
+pub enum TaskError {
+    NotFound { id: u64 }
+    InvalidId { raw: str }
+    DuplicateTitle { title: str }
+    Http(pulse.HttpError)
+}
+
+impl pulse.IntoHttpError for TaskError {
+    fn into_http_error(move err: TaskError) -> pulse.HttpError {
+        match move err {
+            .NotFound { id } => pulse.HttpError {
+                status: 404u16,
+                code: "task_not_found",
+                message: "task not found",
+                internal: "no task exists with id=$id",
+            },
+            .InvalidId { raw } => pulse.HttpError {
+                status: 400u16,
+                code: "invalid_task_id",
+                message: "task id must be a positive integer",
+                internal: "failed to parse path param id='$raw'",
+            },
+            .DuplicateTitle { title } => pulse.HttpError {
+                status: 409u16,
+                code: "duplicate_task_title",
+                message: "a task with that title already exists",
+                internal: "duplicate title='$title'",
+            },
+            .Http(herr) => move herr,
+        }
+    }
+}
+
+// --- 3. `needs`-Based Dependency Injection (`TaskRepo` Service) ---
+
+/// Pure repository effect — handlers depend on `needs { TaskRepo }` instead of untyped context maps.
+pub shareable service TaskRepo {
+    fn list(min_priority: Option<u8>, limit: u64) -> Vec<Task>
+    fn find(id: u64) -> Task fails { TaskError }
+    fn create(title: str, priority: u8, assignee: Option<str>) -> Task fails { TaskError }
+    fn delete(id: u64) fails { TaskError }
+}
+
+/// Thread-safe in-memory state backing `MemoryTaskRepo`.
+pub struct TaskStore {
+    pub next_id: u64 = 1u64
+    pub tasks: Vec<Task> = []
+}
+
+/// Production-style `TaskRepo` layer backed by a zero-heap-alloc `std.sync.Mutex<TaskStore>`.
+pub layer MemoryTaskRepo(move db: std.sync.Mutex<TaskStore>): TaskRepo {
+    fn list(min_priority: Option<u8>, limit: u64) -> Vec<Task> {
+        db.with { mut st =>
+            let out: Vec<Task> = []
+            for t in st.tasks {
+                let pass = match min_priority {
+                    .Some(mp) => t.priority >= mp,
+                    .None => true,
+                }
+                if pass {
+                    out.push(t.clone())
+                    if out.len() >= limit {
+                        break
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fn find(id: u64) -> Task fails { TaskError } {
+        let found: Option<Task> = db.with { mut st =>
+            for t in st.tasks {
+                if t.id == id {
+                    break .Some(t.clone())
+                }
+            } else {
+                .None
+            }
+        }
+        match found {
+            .Some(t) => t,
+            .None => fail TaskError.NotFound { id },
+        }
+    }
+
+    fn create(title: str, priority: u8, assignee: Option<str>) -> Task fails { TaskError } {
+        let created: Option<Task> = db.with { mut st =>
+            for t in st.tasks {
+                if t.title == title {
+                    break .None
+                }
+            } else {
+                let id = st.next_id
+                st.next_id += 1u64
+                let task = Task {
+                    id,
+                    title: title.clone(),
+                    priority,
+                    status: TaskStatus.Open,
+                    assignee: assignee.clone(),
+                }
+                st.tasks.push(task.clone())
+                .Some(move task)
+            }
+        }
+        match move created {
+            .Some(task) => task,
+            .None => fail TaskError.DuplicateTitle { title: title.clone() },
+        }
+    }
+
+    fn delete(id: u64) fails { TaskError } {
+        let removed = db.with { mut st =>
+            let idx_opt: Option<u64> = for i in 0u64..st.tasks.len() {
+                if st.tasks[i].id == id {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            match idx_opt {
+                .Some(idx) => (try st.tasks.remove(idx)) is .Ok(_),
+                .None => false,
+            }
+        }
+        if !removed {
+            fail TaskError.NotFound { id }
+        }
+    }
+}
+
+// --- 4. Value-Returning Business Handlers ---
+
+priv const HANDLER_LIST_TASKS: u32 = 1u32
+priv const HANDLER_CREATE_TASK: u32 = 2u32
+priv const HANDLER_SHOW_TASK: u32 = 3u32
+priv const HANDLER_DELETE_TASK: u32 = 4u32
+
+priv fn health_handler(move _c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
+    .Ok(pulse.Response.json(200u16, HealthStatus { status: "ok", service: "pulse-tasks" }))
+}
+
+priv fn list_tasks(c: pulse.Context) -> pulse.Response needs { TaskRepo } fails { TaskError } {
+    let q = match try c.bind_query<ListTasksQuery>() {
+        .Ok(v) => v,
+        .Err(e) => fail TaskError.Http(move e),
+    }
+    let items = TaskRepo.list(q.min_priority, q.limit)
+    c.json(200u16, items)
+}
+
+priv fn create_task(c: pulse.Context) -> pulse.Response needs { TaskRepo } fails { TaskError } {
+    let input = match try c.bind_json_and_validate<CreateTaskRequest>() {
+        .Ok(v) => v,
+        .Err(e) => fail TaskError.Http(move e),
+    }
+    let task = TaskRepo.create(input.title.trim(), input.priority, input.assignee)?
+    let tid = task.id
+    c.json(201u16, task)
+        .with_header("Location", "/api/v1/tasks/$tid")
+}
+
+priv fn parse_task_id(c: pulse.Context) -> u64 fails { TaskError } {
+    let raw = c.param("id") ?? ""
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail TaskError.InvalidId { raw: raw.clone() },
+    }
+}
+
+priv fn show_task(c: pulse.Context) -> pulse.Response needs { TaskRepo } fails { TaskError } {
+    let id = parse_task_id(c)?
+    let task = TaskRepo.find(id)?
+    c.json(200u16, task)
+}
+
+priv fn delete_task(c: pulse.Context) -> pulse.Response needs { TaskRepo } fails { TaskError } {
+    let id = parse_task_id(c)?
+    TaskRepo.delete(id)?
+    c.no_content()
+}
+
+/// Application dispatch bridge wiring `pulse.Dispatch` to narrow `needs { TaskRepo }` handlers
+/// and mapping domain `TaskError` through `pulse.map_err` automatically.
+pub layer TaskApiDispatch: pulse.Dispatch needs { TaskRepo } {
+    fn handle(handler_id: u32, mut c: pulse.Context) -> pulse.Response fails { pulse.HttpError } {
+        if handler_id == HANDLER_LIST_TASKS {
+            pulse.map_err(try list_tasks(c))?
+        } else if handler_id == HANDLER_CREATE_TASK {
+            pulse.map_err(try create_task(c))?
+        } else if handler_id == HANDLER_SHOW_TASK {
+            pulse.map_err(try show_task(c))?
+        } else if handler_id == HANDLER_DELETE_TASK {
+            pulse.map_err(try delete_task(c))?
+        } else {
+            fail pulse.HttpError.not_found("route handler not found")
+        }
+    }
+}
+
+// --- 5. App Builder (Middleware + Groups + OpenAPI 3.1 / Swagger UI) ---
+
+priv fn validate_api_key(key: str) -> bool {
+    pulse.constant_time_eq(key, "dev-secret-key")
+}
+
+/// Builds the complete Tasks REST API `pulse.App` with middleware, groups, and OpenAPI 3.1 / Swagger UI.
+pub fn build_app() -> pulse.App fails { pulse.RouteError } {
+    let app = pulse.App.new()
+
+    // Pre-routing normalization
+    app.pre_remove_trailing_slash()
+
+    // Global API middleware stack
+    let _ = app.use_request_id()
+    let _ = app.use_logger()
+    let _ = app.use_secure()
+    let _ = app.use_body_limit(pulse.BodyLimitConfig { max_bytes: 65_536u64 })
+    let _ = app.use_cors(pulse.CorsConfig {
+        allow_origins: ["*"],
+        allow_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers: ["Content-Type", "X-API-Key", "X-Request-ID"],
+        ..pulse.CorsConfig.default()
+    })
+    let _ = app.use_rate_limit(pulse.RateLimitConfig.new(100u64, 100u64))
+
+    // Scoped API Key auth middleware for mutating endpoints
+    let api_key_mw = app.register_mw(pulse.Middleware.KeyAuth(pulse.KeyAuthConfig {
+        lookup: pulse.KeyLookup.Header { name: "X-API-Key" },
+        validator: .Some(validate_api_key),
+        ..pulse.KeyAuthConfig.default()
+    }))
+
+    // Public health check
+    let health_rid = app.get("/health", health_handler)?
+    app.doc(
+        health_rid,
+        pulse.RouteDoc.new()
+            .summary("Health check")
+            .tag("System")
+            .response<HealthStatus>(200u16, "Service healthy"),
+    )
+
+    // Versioned, nested API routes
+    let ids = app.group("/api/v1") { mut v1 =>
+        v1.group("/tasks") { mut tasks =>
+            tasks.tag("Tasks")
+            let _ = tasks.get_id("", HANDLER_LIST_TASKS)
+            tasks.name_last("tasks.list")
+            let _ = tasks.get_id("/:id", HANDLER_SHOW_TASK)
+            tasks.name_last("tasks.show")
+
+            // Authenticated mutations subgroup inheriting `/api/v1/tasks` prefix and `Tasks` tag
+            tasks.group("") { mut protected =>
+                protected.use_mw(api_key_mw)
+                protected.security("ApiKeyAuth")
+                let _ = protected.post_id("", HANDLER_CREATE_TASK)
+                protected.name_last("tasks.create")
+                let _ = protected.delete_id("/:id", HANDLER_DELETE_TASK)
+                protected.name_last("tasks.delete")
+            }
+        }
+    }?
+
+    let list_rid = ids[0]
+    let show_rid = ids[1]
+    let create_rid = ids[2]
+    let delete_rid = ids[3]
+
+    app.doc(
+        list_rid,
+        pulse.RouteDoc.new()
+            .summary("List tasks")
+            .query_param("min_priority", "Minimum priority filter (1..5)", false, pulse.Schema.integer().minimum(1).maximum(5))
+            .query_param("limit", "Maximum items returned", false, pulse.Schema.integer().minimum(1).maximum(100))
+            .response<Vec<Task>>(200u16, "Matching tasks"),
+    )
+    app.doc(
+        show_rid,
+        pulse.RouteDoc.new()
+            .summary("Get task by ID")
+            .path_param("id", "Numeric task ID", pulse.Schema.integer().minimum(1))
+            .response<Task>(200u16, "Task details"),
+    )
+    app.doc(
+        create_rid,
+        pulse.RouteDoc.new()
+            .summary("Create a new task")
+            .request_body<CreateTaskRequest>("Task creation payload")
+            .response<Task>(201u16, "Task created"),
+    )
+    app.doc(
+        delete_rid,
+        pulse.RouteDoc.new()
+            .summary("Delete a task")
+            .path_param("id", "Numeric task ID", pulse.Schema.integer().minimum(1))
+            .response_empty(204u16, "Task deleted"),
+    )
+
+    // Pre-serialize OpenAPI 3.1 spec once and mount `/openapi.json` + `/docs` Swagger UI
+    app.mount_openapi(pulse.OpenApiConfig {
+        title: "Pulse Tasks API",
+        version: "0.1.0",
+        description: "End-to-end REST API example powered by pulse",
+        spec_path: "/openapi.json",
+        docs_path: "/docs",
+        ui: pulse.DocsUi.Swagger,
+        security_schemes: [
+            ("ApiKeyAuth", pulse.SecurityScheme.ApiKey {
+                name: "X-API-Key",
+                location: pulse.ApiKeyLocation.Header,
+                description: "Use 'dev-secret-key' for local testing",
+            }),
+        ],
+    })?
+
+    app
+}
+
+/// Runs the example Tasks API server on `127.0.0.1:8080` with graceful `SIGINT`/`SIGTERM` shutdown.
+/// Launch directly via: `blood run pulse.examples.rest_api.run_server`
+pub fn run_server()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { pulse.RouteError, pulse.AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let app = build_app()?
+    let db = std.sync.Mutex.new(TaskStore {})
+    provide { MemoryTaskRepo(move db), TaskApiDispatch } {
+        app.start("127.0.0.1:8080")?
+    }
+}
+
+// --- 6. First-Class In-Memory Loopback Tests ---
+
+test "example rest_api full CRUD, validation, auth, domain errors, and Swagger UI" {
+    let app = build_app()?
+
+    // Verify reverse URL generation before handing app to TestApp
+    assert(app.reverse("tasks.show", [("id", "42")])? == "/api/v1/tasks/42")
+
+    let client = pulse.test_app(move app)
+    let db = std.sync.Mutex.new(TaskStore {})
+
+    provide { MemoryTaskRepo(move db), TaskApiDispatch } {
+        // 1. Health endpoint + security & request ID headers + trailing slash normalization
+        let h = client.send_with_dispatch(pulse.TestRequest.get("/health/"))?
+        assert(h.status() == 200u16)
+        assert(h.header("X-Request-ID") is .Some(_))
+        assert(h.header("X-Content-Type-Options") == .Some("nosniff"))
+        let hs = h.json<HealthStatus>()?
+        assert(hs.status == "ok")
+
+        // 2. Protected POST without API key -> 401 Unauthorized + WWW-Authenticate
+        let unauth = client.send_with_dispatch(
+            pulse.TestRequest.post("/api/v1/tasks")
+                .json(CreateTaskRequest { title: "Ship v0.1", priority: 5u8 }),
+        )?
+        assert(unauth.status() == 401u16)
+        assert(unauth.header("WWW-Authenticate") is .Some(_))
+
+        // 3. Invalid payload -> 422 Unprocessable Entity via `Validate` + `IntoHttpError`
+        let bad = client.send_with_dispatch(
+            pulse.TestRequest.post("/api/v1/tasks")
+                .header("X-API-Key", "dev-secret-key")
+                .json(CreateTaskRequest { title: "x", priority: 9u8 }),
+        )?
+        assert(bad.status() == 422u16)
+        assert(bad.text()?.contains("VALIDATION_ERROR"))
+
+        // 4. Create task -> 201 Created + Location header
+        let created_res = client.send_with_dispatch(
+            pulse.TestRequest.post("/api/v1/tasks")
+                .header("X-API-Key", "dev-secret-key")
+                .json(CreateTaskRequest { title: "Ship pulse v0.1", priority: 5u8, assignee: .Some("alice") }),
+        )?
+        assert(created_res.status() == 201u16)
+        assert(created_res.header("Location") == .Some("/api/v1/tasks/1"))
+        let created = created_res.json<Task>()?
+        assert(created.id == 1u64)
+        assert(created.title == "Ship pulse v0.1")
+        assert(created.assignee == .Some("alice"))
+
+        // 5. Duplicate title -> 409 Conflict via domain `TaskError.DuplicateTitle`
+        let dup = client.send_with_dispatch(
+            pulse.TestRequest.post("/api/v1/tasks")
+                .header("X-API-Key", "dev-secret-key")
+                .json(CreateTaskRequest { title: "Ship pulse v0.1", priority: 3u8 }),
+        )?
+        assert(dup.status() == 409u16)
+        let dup_body = dup.text()?
+        assert(dup_body.contains("duplicate_task_title"))
+        // Internal detail must NEVER leak when debug=false
+        assert(!dup_body.contains("duplicate title="))
+
+        // 6. List with query filter & fetch by ID
+        let list_res = client.send_with_dispatch(pulse.TestRequest.get("/api/v1/tasks?min_priority=4&limit=10"))?
+        assert(list_res.status() == 200u16)
+        let listed = list_res.json<Vec<Task>>()?
+        assert(listed.len() == 1u64)
+
+        let show_res = client.send_with_dispatch(pulse.TestRequest.get("/api/v1/tasks/1"))?
+        assert(show_res.status() == 200u16)
+        assert(show_res.json<Task>()?.id == 1u64)
+
+        // 7. Invalid ID -> 400; missing ID -> 404
+        let inv = client.send_with_dispatch(pulse.TestRequest.get("/api/v1/tasks/not-a-number"))?
+        assert(inv.status() == 400u16)
+        let missing = client.send_with_dispatch(pulse.TestRequest.get("/api/v1/tasks/999"))?
+        assert(missing.status() == 404u16)
+
+        // 8. Delete task -> 204 No Content, then GET -> 404
+        let del = client.send_with_dispatch(
+            pulse.TestRequest.delete("/api/v1/tasks/1").header("X-API-Key", "dev-secret-key"),
+        )?
+        assert(del.status() == 204u16)
+        let after_del = client.send_with_dispatch(pulse.TestRequest.get("/api/v1/tasks/1"))?
+        assert(after_del.status() == 404u16)
+
+        // 9. OpenAPI 3.1 JSON + Swagger UI HTML
+        let spec = client.send_with_dispatch(pulse.TestRequest.get("/openapi.json"))?
+        assert(spec.status() == 200u16)
+        let spec_doc = std.json.Doc.parse(spec.text()?)?
+        assert(spec_doc.root().get("openapi") is .Some(_))
+        let docs = client.send_with_dispatch(pulse.TestRequest.get("/docs"))?
+        assert(docs.status() == 200u16)
+        assert(docs.text()?.contains("SwaggerUIBundle"))
+    }
+}
