@@ -1,0 +1,23 @@
+# Blood build & toolchain artifacts
+.blood/
+benchmarks/_bench_entry_tmp.blood
+
+# Native binaries & object files
+*.exe
+*.dll
+*.dylib
+*.so
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.out
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
