@@ -1,0 +1,363 @@
+namespace pulse
+
+/// Fluent in-memory HTTP request builder for `pulse.test_app(...)` over `http.Call.Loopback`.
+pub struct TestRequest {
+    priv method: http.Method
+    priv path: str
+    priv headers: Vec<(str, str)>
+    priv body: http.ClientBody
+}
+
+/// Creates a `TestRequest` with explicit HTTP method and target path (including optional `?query`).
+pub fn TestRequest.new(method: http.Method, path: str) -> TestRequest {
+    TestRequest {
+        method,
+        path: path.clone(),
+        headers: [],
+        body: http.ClientBody.Empty,
+    }
+}
+
+/// Creates a `GET` test request.
+pub fn TestRequest.get(path: str) -> TestRequest { TestRequest.new(http.Method.Get, path) }
+
+/// Creates a `POST` test request.
+pub fn TestRequest.post(path: str) -> TestRequest { TestRequest.new(http.Method.Post, path) }
+
+/// Creates a `PUT` test request.
+pub fn TestRequest.put(path: str) -> TestRequest { TestRequest.new(http.Method.Put, path) }
+
+/// Creates a `PATCH` test request.
+pub fn TestRequest.patch(path: str) -> TestRequest { TestRequest.new(http.Method.Patch, path) }
+
+/// Creates a `DELETE` test request.
+pub fn TestRequest.delete(path: str) -> TestRequest { TestRequest.new(http.Method.Delete, path) }
+
+/// Creates a `HEAD` test request.
+pub fn TestRequest.head(path: str) -> TestRequest { TestRequest.new(http.Method.Head, path) }
+
+/// Creates an `OPTIONS` test request.
+pub fn TestRequest.options(path: str) -> TestRequest { TestRequest.new(http.Method.Options, path) }
+
+/// Adds a request header.
+pub fn TestRequest.header(move r: TestRequest, name: str, value: str) -> TestRequest {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+/// Sets `Authorization: Bearer <token>`.
+pub fn TestRequest.bearer(move r: TestRequest, token: str) -> TestRequest {
+    r.header("Authorization", "Bearer $token")
+}
+
+/// Sets a `Cookie` header (`name=value`).
+pub fn TestRequest.cookie(move r: TestRequest, name: str, value: str) -> TestRequest {
+    r.header("Cookie", "$name=$value")
+}
+
+/// Sets a JSON request body and `Content-Type: application/json`.
+pub fn TestRequest.json<T: std.Json>(move r: TestRequest, value: T) -> TestRequest {
+    r.body = http.ClientBody.Json(std.json.encode(value))
+    r
+}
+
+/// Sets a raw JSON string body with `Content-Type: application/json`.
+pub fn TestRequest.json_raw(move r: TestRequest, raw_json: str) -> TestRequest {
+    r.body = http.ClientBody.Json(raw_json.clone())
+    r
+}
+
+/// Sets a plain-text request body.
+pub fn TestRequest.text(move r: TestRequest, content: str) -> TestRequest {
+    r.body = http.ClientBody.Text(content.clone())
+    r
+}
+
+/// Sets a raw binary request body.
+pub fn TestRequest.body(move r: TestRequest, move bytes: Vec<u8>) -> TestRequest {
+    r.body = http.ClientBody.Bytes(move bytes)
+    r
+}
+
+priv fn build_client_request(req: TestRequest) -> http.ClientRequest fails { http.ClientError } {
+    let target = if req.path.starts_with("http://") || req.path.starts_with("https://") {
+        req.path.clone()
+    } else if req.path.starts_with("/") {
+        "http://localhost${req.path}"
+    } else {
+        "http://localhost/${req.path}"
+    }
+    let creq = http.ClientRequest.new(req.method, target)
+    for pair in req.headers {
+        creq = try {
+            creq.with_added_header(pair.0, pair.1)?
+        } catch {
+            e => fail http.ClientError.Request {
+                method: req.method,
+                url: target.clone(),
+                kind: http.RequestError.InvalidHeader { err: e },
+            },
+        }
+    }
+    match req.body {
+        .Empty => creq,
+        .Text(s) => creq.with_text_body(s),
+        .Json(s) => creq.with_json_body(s),
+        .Bytes(bs) => creq.with_bytes_body(bs.clone()),
+    }
+}
+
+/// Captured in-memory HTTP response returned by `TestApp` / `TestCall` over `http.Call.Loopback`.
+pub struct TestResponse {
+    pub raw: http.ClientResponse
+}
+
+/// HTTP status code.
+pub fn TestResponse.status(r: TestResponse) -> u16 {
+    r.raw.status
+}
+
+/// Returns true for `2xx` responses.
+pub fn TestResponse.is_ok(r: TestResponse) -> bool {
+    r.raw.is_ok()
+}
+
+/// Reads the first response header matching `name` (ASCII case-insensitive).
+pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> {
+    r.raw.header(name)
+}
+
+/// Reads all response header values matching `name` (ASCII case-insensitive).
+pub fn TestResponse.headers_all(r: TestResponse, name: str) -> Vec<str> {
+    r.raw.headers.get_all(name)
+}
+
+/// Zero-copy view of raw response body bytes.
+pub fn TestResponse.bytes(r: TestResponse) -> [u8] from { r } {
+    r.raw.bytes()
+}
+
+/// Decodes response body as UTF-8 text.
+pub fn TestResponse.text(r: TestResponse) -> str fails { http.ClientError } {
+    r.raw.text()?
+}
+
+/// Decodes response body as typed JSON via `std.Json`.
+pub fn TestResponse.json<T: std.Json>(r: TestResponse) -> T fails { http.ClientError } {
+    r.raw.json<T>()?
+}
+
+/// Reusable in-memory test harness wrapping a `pulse.App` over `http.Call.Loopback`.
+///
+/// Supports both:
+/// - Reusable multi-request mode: `t.send(TestRequest.get("/users"))?` (zero `App` cloning!)
+/// - One-shot fluent builder mode: `pulse.test_app(move app).post("/users").header("X-A", "1").json(v).send()?`
+pub struct TestApp {
+    pub app: App
+}
+
+/// Wraps `app` into a `TestApp` backed by `http.Call.Loopback`.
+pub fn test_app(move app: App) -> TestApp {
+    TestApp { app: move app }
+}
+
+/// Sends `req` against a pure `App` (auto-providing `Dispatch.None`) with zero sockets and zero `App` cloning.
+pub fn TestApp.send(t: TestApp, req: TestRequest) -> TestResponse fails { http.ClientError } {
+    let creq = build_client_request(req)?
+    provide { Dispatch.None, PulseHttpView(t.app), http.Call.Loopback } {
+        TestResponse { raw: http.Call.execute(creq)? }
+    }
+}
+
+/// Sends `req` against an effect-bearing `App` using the caller's provided `pulse.Dispatch` layer.
+pub fn TestApp.send_with_dispatch(t: TestApp, req: TestRequest) -> TestResponse
+    needs { Dispatch }
+    fails { http.ClientError }
+{
+    let creq = build_client_request(req)?
+    provide { PulseHttpView(t.app), http.Call.Loopback } {
+        TestResponse { raw: http.Call.execute(creq)? }
+    }
+}
+
+/// Sends `req` with caller's `std.Log` layer (and `Dispatch.None`) for testing structured request logging.
+pub fn TestApp.send_with_log(t: TestApp, req: TestRequest) -> TestResponse
+    needs { std.Log }
+    fails { http.ClientError }
+{
+    let creq = build_client_request(req)?
+    provide { Dispatch.None, PulseHttpLogView(t.app), http.Call.Loopback } {
+        TestResponse { raw: http.Call.execute(creq)? }
+    }
+}
+
+/// Sends `req` with caller's `Dispatch`, `std.Log`, and `std.tasks.Tasks` (enabling preemptive `Timeout` tests).
+/// Frames the request and response through `pkg/http`'s HTTP/1.1 wire parser/serializer directly
+/// (avoiding any non-`Portable` `fn`-bearing layer on the provider stack during `with_timeout`).
+pub fn TestApp.send_full(t: TestApp, req: TestRequest) -> TestResponse
+    needs { Dispatch, std.Log, std.tasks.Tasks }
+    fails { http.ClientError }
+{
+    let treq = http.TestReq.new(req.method, req.path)
+    for pair in req.headers {
+        treq = treq.header(pair.0, pair.1)
+    }
+    treq = match req.body {
+        .Empty => treq,
+        .Text(s) => treq.body_text(s),
+        .Json(s) => treq.body_json(s),
+        .Bytes(bs) => treq.body_bytes(bs.view_of()),
+    }
+    let raw_wire = try {
+        treq.to_http1_bytes()?
+    } catch {
+        e => fail http.ClientError.Request {
+            method: req.method,
+            url: req.path.clone(),
+            kind: http.RequestError.InvalidUrl { detail: std.text.show(e) },
+        },
+    }
+    let rx = std.bytes.Bytes.from_vec(move raw_wire)
+    let scan: u64 = 0u64
+    let parsed = http.next_request(rx.view_of(), mut scan, 1_048_576u64)
+    let wire = match parsed {
+        .Whole { req: w } => w,
+        _ => fail http.ClientError.Request {
+            method: req.method,
+            url: req.path.clone(),
+            kind: http.RequestError.InvalidUrl { detail: "failed to parse HTTP/1.1 test request" },
+        },
+    }
+    let hreq = http.Request.from_wire(wire, move rx)
+    let hresp = t.app.handle_request_with_tasks(mut hreq)
+
+    let tx = std.bytes.Bytes.new()
+    let date: [u8; 37] = match try std.time.parse_rfc3339("1970-01-01T00:00:00Z") {
+        .Ok(ts) => http.date_header(ts),
+        .Err(_) => [0; 37],
+    }
+    let mode = if req.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    http.write_response(mut tx, move hresp, date, true, mode)
+    let reply = try {
+        http.parse_reply(tx.view_of(), req.method is http.Method.Head)?
+    } catch {
+        http.BadReply { .. } | http.BodyTooLarge { .. } => fail http.ClientError.Response {
+            method: req.method,
+            url: req.path.clone(),
+            status: 0u16,
+            headers: http.ClientHeaders.new(),
+            body: [],
+            kind: http.ResponseError.Malformed { detail: "failed to parse HTTP/1.1 test reply" },
+        },
+    }
+    let hdrs = http.from_fetch_headers(reply.headers)?
+    TestResponse {
+        raw: http.ClientResponse {
+            status: reply.status,
+            headers: move hdrs,
+            body: reply.body,
+            method: req.method,
+            url: req.path.clone(),
+        },
+    }
+}
+
+/// Consumes `TestApp` and returns the inner `App`.
+pub fn TestApp.into_app(move t: TestApp) -> App {
+    t.app
+}
+
+/// One-shot fluent request builder bound to a `TestApp` (supports `.header`, `.json`, `.body`, `.send`).
+pub struct TestCall {
+    priv app: App
+    priv req: TestRequest
+}
+
+/// Starts a fluent `GET` call against `t`.
+pub fn TestApp.get(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.get(path) }
+}
+
+/// Starts a fluent `POST` call against `t`.
+pub fn TestApp.post(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.post(path) }
+}
+
+/// Starts a fluent `PUT` call against `t`.
+pub fn TestApp.put(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.put(path) }
+}
+
+/// Starts a fluent `PATCH` call against `t`.
+pub fn TestApp.patch(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.patch(path) }
+}
+
+/// Starts a fluent `DELETE` call against `t`.
+pub fn TestApp.delete(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.delete(path) }
+}
+
+/// Starts a fluent `HEAD` call against `t`.
+pub fn TestApp.head(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.head(path) }
+}
+
+/// Starts a fluent `OPTIONS` call against `t`.
+pub fn TestApp.options(move t: TestApp, path: str) -> TestCall {
+    TestCall { app: t.app, req: TestRequest.options(path) }
+}
+
+/// Adds a request header on a fluent `TestCall`.
+pub fn TestCall.header(move c: TestCall, name: str, value: str) -> TestCall {
+    TestCall { app: c.app, req: c.req.header(name, value) }
+}
+
+/// Sets `Authorization: Bearer <token>` on a fluent `TestCall`.
+pub fn TestCall.bearer(move c: TestCall, token: str) -> TestCall {
+    TestCall { app: c.app, req: c.req.bearer(token) }
+}
+
+/// Sets a `Cookie` header on a fluent `TestCall`.
+pub fn TestCall.cookie(move c: TestCall, name: str, value: str) -> TestCall {
+    TestCall { app: c.app, req: c.req.cookie(name, value) }
+}
+
+/// Sets a JSON request body on a fluent `TestCall`.
+pub fn TestCall.json<T: std.Json>(move c: TestCall, value: T) -> TestCall {
+    TestCall { app: c.app, req: c.req.json(value) }
+}
+
+/// Sets a plain-text request body on a fluent `TestCall`.
+pub fn TestCall.text(move c: TestCall, content: str) -> TestCall {
+    TestCall { app: c.app, req: c.req.text(content) }
+}
+
+/// Sets a raw binary request body on a fluent `TestCall`.
+pub fn TestCall.body(move c: TestCall, move bytes: Vec<u8>) -> TestCall {
+    TestCall { app: c.app, req: c.req.body(move bytes) }
+}
+
+/// Executes the fluent `TestCall` over `http.Call.Loopback` for pure apps (auto-providing `Dispatch.None`).
+pub fn TestCall.send(move c: TestCall) -> TestResponse fails { http.ClientError } {
+    let t = TestApp { app: c.app }
+    t.send(c.req)?
+}
+
+/// Executes the fluent `TestCall` over `http.Call.Loopback` using the caller's `pulse.Dispatch` layer.
+pub fn TestCall.send_with_dispatch(move c: TestCall) -> TestResponse
+    needs { Dispatch }
+    fails { http.ClientError }
+{
+    let t = TestApp { app: c.app }
+    t.send_with_dispatch(c.req)?
+}
+
+/// Executes the fluent `TestCall` over `http.Call.Loopback` with `Dispatch`, `std.Log`, and `std.tasks.Tasks`.
+pub fn TestCall.send_full(move c: TestCall) -> TestResponse
+    needs { Dispatch, std.Log, std.tasks.Tasks }
+    fails { http.ClientError }
+{
+    let t = TestApp { app: c.app }
+    t.send_full(c.req)?
+}

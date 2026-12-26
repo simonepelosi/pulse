@@ -1,0 +1,1278 @@
+namespace pulse
+
+/// Effect-polymorphic request dispatch service (Mode A — RFC-001 Pillar 4 / Profile 3A).
+///
+/// Applications with domain dependencies (`needs { UserRepo, Clock, ... }`) implement a `layer`
+/// for `pulse.Dispatch` and register routes via `app.get_id("/users/:id", ROUTE_SHOW_USER)`.
+/// The `from {}` contract guarantees zero buffer copies across the dispatch boundary.
+pub shareable service Dispatch default Dispatch.None {
+    fn handle(handler_id: u32, mut c: Context) -> Response from {} fails { HttpError }
+}
+
+/// Default no-op `Dispatch` layer used when all routes use direct pure handlers.
+pub layer Dispatch.None: Dispatch {
+    fn handle(handler_id: u32, mut _c: Context) -> Response fails { HttpError } {
+        fail HttpError.internal_error("no pulse.Dispatch layer provided for handler_id $handler_id")
+    }
+}
+
+@derive(Copy)
+priv enum HandlerSlot {
+    Pure { run: fn(move Context) -> Result<Response, HttpError> }
+    Service { id: u32 }
+    StaticAsset { kind: u8 }
+}
+
+/// Address parsing error for `App.start` / `App.start_with`.
+@derive(Eq, Show)
+pub enum AddrError {
+    InvalidAddr { addr: str, detail: str }
+}
+
+/// Pending route entry inside an `AppGroup` supporting both direct pure handlers and `Dispatch` IDs.
+pub struct AppGroupRoute {
+    pub method: http.Method
+    pub pattern: str
+    priv slot: HandlerSlot
+    pub name: str
+    pub middleware_ids: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+}
+
+/// Nestable route group for `App`, inheriting prefix, scoped middleware IDs, and OpenAPI metadata.
+pub struct AppGroup {
+    pub prefix: str
+    pub middleware_ids: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+    pub entries: Vec<AppGroupRoute>
+}
+
+/// Creates a standalone `AppGroup` rooted at `prefix`.
+pub fn AppGroup.new(prefix: str) -> AppGroup {
+    AppGroup {
+        prefix: join_route_path("", prefix),
+        middleware_ids: [],
+        tags: [],
+        security: [],
+        entries: [],
+    }
+}
+
+/// Appends a scoped middleware ID inherited by child routes and subgroups.
+pub fn AppGroup.use_mw(mut g: AppGroup, mw_id: u32) {
+    g.middleware_ids.push(mw_id)
+}
+
+/// Appends an OpenAPI tag inherited by child routes and subgroups.
+pub fn AppGroup.tag(mut g: AppGroup, tag_name: str) {
+    if !g.tags.contains(tag_name) {
+        g.tags.push(tag_name.clone())
+    }
+}
+
+/// Appends an OpenAPI security scheme inherited by child routes and subgroups.
+pub fn AppGroup.security(mut g: AppGroup, scheme: str) {
+    if !g.security.contains(scheme) {
+        g.security.push(scheme.clone())
+    }
+}
+
+/// Scoped nested group builder inside `AppGroup`.
+pub fn AppGroup.group(mut g: AppGroup, sub_prefix: str, body: (mut AppGroup) -> ()) {
+    let sub = AppGroup {
+        prefix: join_route_path(g.prefix, sub_prefix),
+        middleware_ids: g.middleware_ids.clone(),
+        tags: g.tags.clone(),
+        security: g.security.clone(),
+        entries: [],
+    }
+    body(mut sub)
+    Vec.append_move(mut g.entries, move sub.entries)
+}
+
+priv fn AppGroup.push_slot(mut g: AppGroup, method: http.Method, path: str, slot: HandlerSlot) -> u64 {
+    let idx = g.entries.len()
+    g.entries.push(AppGroupRoute {
+        method,
+        pattern: join_route_path(g.prefix, path),
+        slot,
+        name: "",
+        middleware_ids: g.middleware_ids.clone(),
+        tags: g.tags.clone(),
+        security: g.security.clone(),
+    })
+    idx
+}
+
+/// Registers a pure `GET` handler inside `g`.
+pub fn AppGroup.get(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Get, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `POST` handler inside `g`.
+pub fn AppGroup.post(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Post, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `PUT` handler inside `g`.
+pub fn AppGroup.put(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Put, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `PATCH` handler inside `g`.
+pub fn AppGroup.patch(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Patch, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `DELETE` handler inside `g`.
+pub fn AppGroup.delete(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Delete, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `HEAD` handler inside `g`.
+pub fn AppGroup.head(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Head, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `OPTIONS` handler inside `g`.
+pub fn AppGroup.options(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Options, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a `Dispatch`-backed (`needs`-DI) route inside `g`.
+pub fn AppGroup.route_id(mut g: AppGroup, method: http.Method, path: str, handler_id: u32) -> u64 {
+    g.push_slot(method, path, HandlerSlot.Service { id: handler_id })
+}
+
+/// Registers a `Dispatch`-backed `GET` route inside `g`.
+pub fn AppGroup.get_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Get, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `POST` route inside `g`.
+pub fn AppGroup.post_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Post, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `PUT` route inside `g`.
+pub fn AppGroup.put_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Put, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `PATCH` route inside `g`.
+pub fn AppGroup.patch_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Patch, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `DELETE` route inside `g`.
+pub fn AppGroup.delete_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Delete, path, handler_id)
+}
+
+/// Names the most recently registered route inside `g`.
+pub fn AppGroup.name_last(mut g: AppGroup, name: str) {
+    let n = g.entries.len()
+    if n > 0u64 {
+        g.entries[n - 1u64].name = name.clone()
+    }
+}
+
+/// Names a specific route entry inside `g`.
+pub fn AppGroup.name_entry(mut g: AppGroup, entry_idx: u64, name: str) {
+    if entry_idx < g.entries.len() {
+        g.entries[entry_idx].name = name.clone()
+    }
+}
+
+/// Core `pulse` HTTP web application built over `pkg/http`.
+pub struct App {
+    pub router: Router
+    priv handlers: Vec<HandlerSlot>
+    priv route_docs: Vec<Option<RouteDoc>>
+    priv openapi_cache: Option<OpenApiCache>
+    priv pre_middlewares: Vec<PreMiddleware>
+    priv middlewares: Vec<Middleware>
+    priv req_id_counters: Vec<std.sync.Atomic<u64>>
+    priv rate_tables: Vec<RateLimitTable>
+    priv global_mw_ids: Vec<u32>
+    priv compiled_chains: Vec<Vec<u32>>
+    priv error_handler: fn(move HttpError, move Context, bool) -> Response
+    priv debug: bool
+}
+
+/// Creates a new `pulse.App`.
+pub fn new() -> App {
+    App.new()
+}
+
+/// Creates a new `pulse.App` with the default JSON error handler and debug mode disabled.
+pub fn App.new() -> App {
+    App {
+        router: Router.new(),
+        handlers: [],
+        route_docs: [],
+        openapi_cache: .None,
+        pre_middlewares: [],
+        middlewares: [],
+        req_id_counters: [],
+        rate_tables: [],
+        global_mw_ids: [],
+        compiled_chains: [],
+        error_handler: default_error_handler,
+        debug: false,
+    }
+}
+
+/// Enables or disables debug mode (when true, `HttpError.internal` is included in error JSON).
+pub fn App.set_debug(mut app: App, enabled: bool) {
+    app.debug = enabled
+}
+
+/// Returns whether debug mode is enabled.
+pub fn App.is_debug(app: App) -> bool {
+    app.debug
+}
+
+/// Replaces the global HTTP error handler.
+pub fn App.set_error_handler(
+    mut app: App,
+    handler: fn(move HttpError, move Context, bool) -> Response,
+) {
+    app.error_handler = handler
+}
+
+// --- Middleware Registration & Pre-Composition ---
+
+/// Appends a pre-routing middleware (runs strictly BEFORE radix router lookup).
+pub fn App.pre(mut app: App, move pm: PreMiddleware) {
+    app.pre_middlewares.push(move pm)
+}
+
+/// Registers `RemoveTrailingSlash` pre-routing middleware.
+pub fn App.pre_remove_trailing_slash(mut app: App, cfg: TrailingSlashConfig = TrailingSlashConfig.default()) {
+    app.pre(PreMiddleware.RemoveTrailingSlash(cfg))
+}
+
+/// Registers `AddTrailingSlash` pre-routing middleware.
+pub fn App.pre_add_trailing_slash(mut app: App, cfg: TrailingSlashConfig = TrailingSlashConfig.default()) {
+    app.pre(PreMiddleware.AddTrailingSlash(cfg))
+}
+
+/// Registers rule-based `Rewrite` pre-routing middleware.
+pub fn App.pre_rewrite(mut app: App, move cfg: RewriteConfig) {
+    app.pre(PreMiddleware.Rewrite(move cfg))
+}
+
+/// Registers a custom pure pre-routing function middleware.
+pub fn App.pre_fn(
+    mut app: App,
+    run: fn(move Context) -> (Context, PreOutcome),
+    skipper: Option<fn(Context) -> bool> = .None,
+) {
+    app.pre(PreMiddleware.Custom(PreFn { run, skipper }))
+}
+
+/// Registers a middleware in `app`'s registry and returns its `mw_id` without enabling it globally.
+/// Pass the returned `mw_id` to `AppGroup.use_mw(mw_id)` or `app.use_route_mw_id(route_id, mw_id)`.
+pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
+    let prepared = match move mw {
+        .RequestId(rcfg) => {
+            let cidx = app.req_id_counters.len().to_u32()
+            app.req_id_counters.push(std.sync.Atomic.new<u64>(1u64))
+            Middleware.RequestId(RequestIdConfig { counter_idx: cidx, ..rcfg })
+        },
+        .RateLimit(lcfg) => {
+            let tidx = app.rate_tables.len().to_u32()
+            let table = RateLimitTable.new(lcfg)
+            app.rate_tables.push(move table)
+            Middleware.RateLimit(RateLimitConfig { table_idx: tidx, ..lcfg })
+        },
+        other => move other,
+    }
+    let id = app.middlewares.len().to_u32()
+    app.middlewares.push(move prepared)
+    id
+}
+
+/// Registers a global middleware (`Global Use`, running after router match ahead of group/route middleware)
+/// and updates all pre-composed per-route middleware chains.
+pub fn App.use_mw(mut app: App, move mw: Middleware) -> u32 {
+    let id = app.register_mw(move mw)
+    app.global_mw_ids.push(id)
+    app.compile_chains()
+    id
+}
+
+/// Registers global `RequestID` middleware.
+pub fn App.use_request_id(mut app: App, move cfg: RequestIdConfig = RequestIdConfig.default()) -> u32 {
+    app.use_mw(Middleware.RequestId(move cfg))
+}
+
+/// Registers global structured `Logger` middleware.
+pub fn App.use_logger(mut app: App, move cfg: LoggerConfig = LoggerConfig.default()) -> u32 {
+    app.use_mw(Middleware.Logger(move cfg))
+}
+
+/// Registers global `CORS` middleware (including automatic `OPTIONS` preflight).
+pub fn App.use_cors(mut app: App, move cfg: CorsConfig = CorsConfig.default()) -> u32 {
+    app.use_mw(Middleware.Cors(move cfg))
+}
+
+/// Registers global `BodyLimit` middleware (`413 Payload Too Large`).
+pub fn App.use_body_limit(mut app: App, cfg: BodyLimitConfig = BodyLimitConfig.default()) -> u32 {
+    app.use_mw(Middleware.BodyLimit(cfg))
+}
+
+/// Registers global `RateLimiter` middleware (`429 Too Many Requests` + `Retry-After`).
+pub fn App.use_rate_limit(mut app: App, move cfg: RateLimitConfig = RateLimitConfig.default()) -> u32 {
+    app.use_mw(Middleware.RateLimit(move cfg))
+}
+
+/// Registers global `Timeout` middleware (`504 Gateway Timeout`).
+pub fn App.use_timeout(mut app: App, move cfg: TimeoutConfig = TimeoutConfig.default()) -> u32 {
+    app.use_mw(Middleware.Timeout(move cfg))
+}
+
+/// Registers global `Secure` HTTP security headers middleware.
+pub fn App.use_secure(mut app: App, move cfg: SecureConfig = SecureConfig.default()) -> u32 {
+    app.use_mw(Middleware.Secure(move cfg))
+}
+
+/// Registers global `BasicAuth` middleware (`401 Unauthorized` + `WWW-Authenticate`).
+pub fn App.use_basic_auth(mut app: App, move cfg: BasicAuthConfig) -> u32 {
+    app.use_mw(Middleware.BasicAuth(move cfg))
+}
+
+/// Registers global `KeyAuth` middleware (`401 Unauthorized` + `WWW-Authenticate`).
+pub fn App.use_key_auth(mut app: App, move cfg: KeyAuthConfig) -> u32 {
+    app.use_mw(Middleware.KeyAuth(move cfg))
+}
+
+/// Returns a `http.ServeOptions` whose `config.max_body` reflects the strictest global `BodyLimit`
+/// registered on `app` so `pkg/http` rejects oversized payloads on the wire before full buffering.
+pub fn App.serve_options(app: App, base: http.ServeOptions = http.ServeOptions {}) -> http.ServeOptions {
+    let min_limit: Option<u64> = .None
+    for mid in app.global_mw_ids {
+        let idx = mid.to_u64()
+        if idx < app.middlewares.len() {
+            if app.middlewares[idx] is .BodyLimit(bcfg) {
+                min_limit = match min_limit {
+                    .None => .Some(bcfg.max_bytes),
+                    .Some(prev) => .Some(if bcfg.max_bytes < prev { bcfg.max_bytes } else { prev }),
+                }
+            }
+        }
+    }
+    match min_limit {
+        .Some(lim) => http.ServeOptions {
+            config: http.Config { max_body: lim, ..base.config },
+            ..base
+        },
+        .None => base,
+    }
+}
+
+/// Convenience helper registering a global custom wrapping middleware (`fn(move Context, move Next)`).
+pub fn App.use_fn(
+    mut app: App,
+    run: fn(move Context, move Next) -> Result<Response, HttpError>,
+    skipper: Option<fn(Context) -> bool> = .None,
+) -> u32 {
+    app.use_mw(Middleware.Custom(CustomMiddleware { run, skipper }))
+}
+
+/// Convenience helper registering a global before/after hook middleware (works with both pure and `needs` DI routes).
+pub fn App.use_hook(
+    mut app: App,
+    before: fn(move Context) -> (Context, Result<Option<Response>, HttpError>),
+    after: fn(move Context, move Response) -> Result<Response, HttpError>,
+    skipper: Option<fn(Context) -> bool> = .None,
+) -> u32 {
+    app.use_mw(Middleware.Hook(HookMiddleware { before, after, skipper }))
+}
+
+/// Attaches a registered `mw_id` to a specific `route_id` (`Route Use`) and updates its pre-composed chain.
+pub fn App.use_route_mw_id(mut app: App, route_id: u32, mw_id: u32) fails { RouteError } {
+    app.router.append_route_middleware(route_id, [mw_id])?
+    let idx = route_id.to_u64()
+    if idx < app.compiled_chains.len() {
+        app.compiled_chains[idx].push(mw_id)
+    }
+}
+
+/// Attaches a middleware directly to a specific `route_id` (`Route Use`).
+pub fn App.use_route_mw(mut app: App, route_id: u32, move mw: Middleware) -> u32 fails { RouteError } {
+    let mid = app.register_mw(move mw)
+    app.use_route_mw_id(route_id, mid)?
+    mid
+}
+
+/// Convenience helper attaching a custom wrapping middleware directly to `route_id`.
+pub fn App.use_route_fn(
+    mut app: App,
+    route_id: u32,
+    run: fn(move Context, move Next) -> Result<Response, HttpError>,
+    skipper: Option<fn(Context) -> bool> = .None,
+) -> u32 fails { RouteError } {
+    app.use_route_mw(route_id, Middleware.Custom(CustomMiddleware { run, skipper }))?
+}
+
+/// Recomputes and caches the flattened `Global -> Group -> Route` middleware chain for every route.
+/// Called automatically on route/middleware registration; may also be called explicitly to freeze chains.
+pub fn App.compile_chains(mut app: App) {
+    let n = app.router.len()
+    let chains = Vec.with_capacity<Vec<u32>>(n)
+    for i in 0u64..n {
+        let chain = app.global_mw_ids.clone()
+        if app.router.route_info(i.to_u32()) is .Some(info) {
+            for mid in info.middleware_ids {
+                chain.push(mid)
+            }
+        }
+        chains.push(move chain)
+    }
+    app.compiled_chains = move chains
+}
+
+priv fn App.push_compiled_chain_for(mut app: App, route_id: u32) {
+    let chain = app.global_mw_ids.clone()
+    if app.router.route_info(route_id) is .Some(info) {
+        for mid in info.middleware_ids {
+            chain.push(mid)
+        }
+    }
+    app.compiled_chains.push(move chain)
+}
+
+// --- Route Registration (Mode B: Direct Pure Handlers) ---
+
+/// Registers a pure handler for `(method, path)` and returns its `route_id`.
+pub fn App.route(
+    mut app: App,
+    method: http.Method,
+    path: str,
+    handler: fn(move Context) -> Result<Response, HttpError>,
+) -> u32 fails { RouteError } {
+    let route_id = app.router.add(method, path)?
+    app.handlers.push(HandlerSlot.Pure { run: handler })
+    app.route_docs.push(.None)
+    app.push_compiled_chain_for(route_id)
+    route_id
+}
+
+/// Registers a pure `GET` route.
+pub fn App.get(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Get, path, handler)?
+}
+
+/// Registers a pure `POST` route.
+pub fn App.post(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Post, path, handler)?
+}
+
+/// Registers a pure `PUT` route.
+pub fn App.put(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Put, path, handler)?
+}
+
+/// Registers a pure `PATCH` route.
+pub fn App.patch(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Patch, path, handler)?
+}
+
+/// Registers a pure `DELETE` route.
+pub fn App.delete(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Delete, path, handler)?
+}
+
+/// Registers a pure `HEAD` route.
+pub fn App.head(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Head, path, handler)?
+}
+
+/// Registers a pure `OPTIONS` route.
+pub fn App.options(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u32 fails { RouteError } {
+    app.route(http.Method.Options, path, handler)?
+}
+
+/// Registers a pure handler across all standard HTTP methods.
+pub fn App.any(mut app: App, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> Vec<u32> fails { RouteError } {
+    app.match_methods(standard_methods(), path, handler)?
+}
+
+/// Registers a pure handler across every method in `methods`.
+pub fn App.match_methods(
+    mut app: App,
+    methods: Vec<http.Method>,
+    path: str,
+    handler: fn(move Context) -> Result<Response, HttpError>,
+) -> Vec<u32> fails { RouteError } {
+    let ids = Vec.with_capacity<u32>(methods.len())
+    for m in methods {
+        ids.push(app.route(m, path, handler)?)
+    }
+    ids
+}
+
+// --- Route Registration (Mode A: `needs` DI via `pulse.Dispatch`) ---
+
+/// Registers a `Dispatch`-backed route with explicit `handler_id` and returns its `route_id`.
+pub fn App.route_id(
+    mut app: App,
+    method: http.Method,
+    path: str,
+    handler_id: u32,
+) -> u32 fails { RouteError } {
+    let route_id = app.router.add(method, path, handler_id)?
+    app.handlers.push(HandlerSlot.Service { id: handler_id })
+    app.route_docs.push(.None)
+    app.push_compiled_chain_for(route_id)
+    route_id
+}
+
+/// Registers a `Dispatch`-backed `GET` route.
+pub fn App.get_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Get, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed `POST` route.
+pub fn App.post_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Post, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed `PUT` route.
+pub fn App.put_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Put, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed `PATCH` route.
+pub fn App.patch_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Patch, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed `DELETE` route.
+pub fn App.delete_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Delete, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed `HEAD` route.
+pub fn App.head_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Head, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed `OPTIONS` route.
+pub fn App.options_id(mut app: App, path: str, handler_id: u32) -> u32 fails { RouteError } {
+    app.route_id(http.Method.Options, path, handler_id)?
+}
+
+/// Registers a `Dispatch`-backed route across all standard HTTP methods.
+pub fn App.any_id(mut app: App, path: str, handler_id: u32) -> Vec<u32> fails { RouteError } {
+    let ids = Vec.with_capacity<u32>(7u64)
+    for m in standard_methods() {
+        ids.push(app.route_id(m, path, handler_id)?)
+    }
+    ids
+}
+
+/// Mounts all routes collected in an `AppGroup` onto `app`.
+pub fn App.mount_group(mut app: App, move g: AppGroup) -> Vec<u32> fails { RouteError } {
+    let ids = Vec.with_capacity<u32>(g.entries.len())
+    for entry in move g.entries {
+        let hid = match entry.slot {
+            .Pure { .. } | .StaticAsset { .. } => NO_ROUTE,
+            .Service { id } => id,
+        }
+        let route_id = app.router.add_with_meta(
+            entry.method,
+            entry.pattern,
+            hid,
+            entry.name,
+            move entry.middleware_ids,
+            move entry.tags,
+            move entry.security,
+        )?
+        app.handlers.push(entry.slot)
+        app.route_docs.push(.None)
+        app.push_compiled_chain_for(route_id)
+        ids.push(route_id)
+    }
+    ids
+}
+
+/// Scoped group DSL directly on `App`.
+pub fn App.group(mut app: App, prefix: str, body: (mut AppGroup) -> ()) -> Vec<u32> fails { RouteError } {
+    let g = AppGroup.new(prefix)
+    body(mut g)
+    app.mount_group(move g)?
+}
+
+/// Assigns a unique name to `route_id` for reverse URL generation.
+pub fn App.name_route(mut app: App, route_id: u32, name: str) fails { RouteError } {
+    app.router.name_route(route_id, name)?
+}
+
+/// Generates a concrete URL path from a named route and parameters.
+pub fn App.reverse(app: App, name: str, params: [(str, str)]) -> str fails { ReverseError } {
+    app.router.reverse(name, params)?
+}
+
+/// Read-only view of all registered routes for introspection.
+pub fn App.routes(app: App) -> [RouteInfo] from { app } {
+    app.router.routes()
+}
+
+// --- Opt-In Zero-Overhead OpenAPI 3.1 & Swagger UI / Scalar ---
+
+/// Attaches a `RouteDoc` specification to `route_id` in `App`'s off-hot-path side table.
+pub fn App.doc(mut app: App, route_id: u32, move doc: RouteDoc) {
+    let idx = route_id.to_u64()
+    if idx < app.route_docs.len() {
+        app.route_docs[idx] = .Some(move doc)
+    }
+}
+
+/// Fluent closure DSL for configuring OpenAPI metadata on `route_id`.
+pub fn App.doc_route(mut app: App, route_id: u32, configure: (move RouteDoc) -> RouteDoc) {
+    let idx = route_id.to_u64()
+    if idx < app.route_docs.len() {
+        let existing = match std.mem.replace(mut app.route_docs[idx], .None) {
+            .Some(d) => move d,
+            .None => RouteDoc.new(),
+        }
+        app.route_docs[idx] = .Some(configure(move existing))
+    }
+}
+
+/// Builds the full OpenAPI 3.1.0 JSON document for all currently registered routes.
+pub fn App.build_openapi_json(app: App, cfg: OpenApiConfig) -> str {
+    build_openapi_document(app.router.routes(), app.route_docs.view_of(), cfg)
+}
+
+/// Pre-serializes the OpenAPI 3.1.0 JSON spec and docs HTML page once, caches them on `app`,
+/// and registers `GET cfg.spec_path` (plus `GET cfg.docs_path` when `cfg.ui != DocsUi.None`).
+pub fn App.mount_openapi(mut app: App, cfg: OpenApiConfig) fails { RouteError } {
+    let spec_json = app.build_openapi_json(cfg)
+    let docs_html = match cfg.ui {
+        .Swagger => render_swagger_ui_html(cfg.title, cfg.spec_path),
+        .Scalar => render_scalar_html(cfg.title, cfg.spec_path),
+        .None => "",
+    }
+    let spec_path = cfg.spec_path.clone()
+    let docs_path = cfg.docs_path.clone()
+    app.openapi_cache = .Some(OpenApiCache {
+        spec_path: spec_path.clone(),
+        docs_path: docs_path.clone(),
+        spec_json: move spec_json,
+        docs_html: move docs_html,
+    })
+
+    let spec_rid = app.router.add(http.Method.Get, spec_path)?
+    app.handlers.push(HandlerSlot.StaticAsset { kind: ASSET_OPENAPI_SPEC })
+    app.route_docs.push(.None)
+    app.push_compiled_chain_for(spec_rid)
+
+    if !(cfg.ui is .None) {
+        let docs_rid = app.router.add(http.Method.Get, docs_path)?
+        app.handlers.push(HandlerSlot.StaticAsset { kind: ASSET_OPENAPI_DOCS })
+        app.route_docs.push(.None)
+        app.push_compiled_chain_for(docs_rid)
+    }
+}
+
+/// Returns the cached OpenAPI 3.1.0 JSON spec if `mount_openapi` has been called.
+pub fn App.openapi_spec_json(app: App) -> Option<str> {
+    match app.openapi_cache {
+        .Some(c) => .Some(c.spec_json.clone()),
+        .None => .None,
+    }
+}
+
+// --- Core Request Dispatch ---
+
+priv fn empty_http_request() -> http.Request {
+    let zero_span = std.bytes.Span { off: 0u32, len: 0u32 }
+    http.Request {
+        head: http.RequestHead {
+            method: http.Method.Get,
+            target: zero_span,
+            path_len: 0u32,
+            minor: 1u8,
+            headers: zero_span,
+            header_count: 0u32,
+            content_length: 0u64,
+            chunked: false,
+            keep_alive: false,
+        },
+        body_span: zero_span,
+        rx: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn clone_http_request(req: http.Request) -> http.Request {
+    let src = req.rx.view_of()
+    let rx_copy = std.bytes.Bytes.with_capacity(src.len())
+    rx_copy.push_bytes(src)
+    http.Request {
+        head: req.head,
+        body_span: req.body_span,
+        rx: move rx_copy,
+    }
+}
+
+/// Dispatches one `pkg/http` `http.Request` through `Pre` middleware -> radix router ->
+/// pre-composed `Global -> Group -> Route` middleware -> handler -> `ErrorHandler`.
+/// Uses `std.Log.Null` when caller does not supply a `std.Log` layer.
+pub fn App.handle_request(app: App, mut req: http.Request) -> http.Response needs { Dispatch } {
+    provide { std.Log.Null } {
+        app.handle_request_with_log(mut req)
+    }
+}
+
+/// Dispatches one `http.Request` forwarding structured `Logger` events to caller's `std.Log` layer.
+/// Preserves `req.rx` and `req.head` unmodified so `pkg/http`'s `Reactor` keeps HTTP/1.1 keep-alive connections open.
+pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Response needs { Dispatch, std.Log } {
+    let owned_req = clone_http_request(req)
+    app.handle_owned_request_with_log(move owned_req)
+}
+
+priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request) -> http.Response needs { Dispatch, std.Log } {
+    let path_override: str = ""
+
+    if !app.pre_middlewares.is_empty() {
+        let pre_ctx = Context.new(move owned_req)
+        for pm in app.pre_middlewares {
+            let (next_ctx, pre_out) = pm.apply(move pre_ctx)
+            pre_ctx = move next_ctx
+            match move pre_out {
+                .Continue => {},
+                .Rewrite { path } => {
+                    path_override = path.clone()
+                    let raw_inner = pre_ctx.into_raw_request()
+                    pre_ctx = Context.new(move raw_inner, NO_ROUTE, "", [], MatchedParams.empty(), path)
+                },
+                .Respond { response } => {
+                    return response.into_raw()
+                },
+            }
+        }
+        owned_req = pre_ctx.into_raw_request()
+    }
+
+    let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let outcome = if !path_override.is_empty() {
+        let pbytes: [u8] = path_override
+        app.router.lookup_into(owned_req.method(), pbytes, mut spans)
+    } else {
+        app.router.lookup_into(owned_req.method(), owned_req.path(), mut spans)
+    }
+
+    let (ctx, chain_slice, slot_opt, allow_mask, is_405) = match outcome {
+        .Found { route_id, param_count, .. } => {
+            let ridx = route_id.to_u64()
+            let c = match app.router.route_info(route_id) {
+                .Some(info) => {
+                    let pn_len = info.param_names.len()
+                    if pn_len == 0u64 {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            "",
+                            "",
+                            [],
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    } else if pn_len == 1u64 {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            info.param_names[0].clone(),
+                            "",
+                            [],
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    } else if pn_len == 2u64 {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            info.param_names[0].clone(),
+                            info.param_names[1].clone(),
+                            [],
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    } else {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            "",
+                            "",
+                            info.param_names.clone(),
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    }
+                },
+                .None => context_new_inline(
+                    move owned_req,
+                    route_id,
+                    "",
+                    "",
+                    "",
+                    [],
+                    MatchedParams { spans, count: param_count },
+                    path_override,
+                ),
+            }
+            let slot: Option<HandlerSlot> = if ridx < app.handlers.len() {
+                .Some(app.handlers[ridx])
+            } else {
+                .None
+            }
+            let ch: [u32] = if ridx < app.compiled_chains.len() {
+                app.compiled_chains[ridx].view_of()
+            } else {
+                app.global_mw_ids.view_of()
+            }
+            (move c, ch, slot, 0u16, false)
+        },
+        .MethodNotAllowed { allow_mask } => {
+            let c = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), path_override)
+            let none_slot: Option<HandlerSlot> = .None
+            (move c, app.global_mw_ids.view_of(), none_slot, allow_mask, true)
+        },
+        .NotFound => {
+            let c = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), path_override)
+            let none_slot: Option<HandlerSlot> = .None
+            (move c, app.global_mw_ids.view_of(), none_slot, 0u16, false)
+        },
+    }
+
+    if chain_slice.len() == 0u64 {
+        match slot_opt {
+            .Some(.Pure { run }) => {
+                let rid = ctx.route_id()
+                match run(move ctx) {
+                    .Ok(resp) => resp.into_raw(),
+                    .Err(err) => {
+                        let rpat = match app.router.route_info(rid) {
+                            .Some(info) => info.pattern.clone(),
+                            .None => "",
+                        }
+                        let err_ctx = Context.new(empty_http_request(), rid, rpat)
+                        let err_fn = app.error_handler
+                        err_fn(move err, move err_ctx, app.debug).into_raw()
+                    },
+                }
+            },
+            .Some(.Service { id }) => {
+                match try Dispatch.handle(id, mut ctx) {
+                    .Ok(resp) => resp.into_raw(),
+                    .Err(err) => {
+                        let err_fn = app.error_handler
+                        err_fn(move err, move ctx, app.debug).into_raw()
+                    },
+                }
+            },
+            .Some(.StaticAsset { kind }) => {
+                match serve_openapi_asset(app.openapi_cache, kind) {
+                    .Ok(resp) => resp.into_raw(),
+                    .Err(err) => {
+                        let err_fn = app.error_handler
+                        err_fn(move err, move ctx, app.debug).into_raw()
+                    },
+                }
+            },
+            .None => {
+                let err = if is_405 {
+                    HttpError.method_not_allowed(format_allow_header(allow_mask))
+                } else {
+                    HttpError.not_found("not found")
+                }
+                let err_fn = app.error_handler
+                err_fn(move err, move ctx, app.debug).into_raw()
+            },
+        }
+    } else {
+        let (_final_ctx, resp) = execute_pipeline(
+            app.middlewares.view_of(),
+            app.req_id_counters.view_of(),
+            app.rate_tables.view_of(),
+            chain_slice,
+            move ctx,
+            slot_opt,
+            app.openapi_cache,
+            allow_mask,
+            is_405,
+            app.error_handler,
+            app.debug,
+        )
+        resp.into_raw()
+    }
+}
+
+/// Dispatches one `http.Request` with preemptive `Timeout` enforcement (`std.tasks.with_timeout`)
+/// and structured `std.Log` emission.
+/// Preserves `req.rx` and `req.head` unmodified so `pkg/http`'s `Reactor` keeps HTTP/1.1 keep-alive connections open.
+pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Response
+    needs { Dispatch, std.Log, std.tasks.Tasks }
+{
+    let owned_req = clone_http_request(req)
+    let path_override: str = ""
+
+    if !app.pre_middlewares.is_empty() {
+        let pre_ctx = Context.new(move owned_req)
+        for pm in app.pre_middlewares {
+            let (next_ctx, pre_out) = pm.apply(move pre_ctx)
+            pre_ctx = move next_ctx
+            match move pre_out {
+                .Continue => {},
+                .Rewrite { path } => {
+                    path_override = path.clone()
+                    let raw_inner = pre_ctx.into_raw_request()
+                    pre_ctx = Context.new(move raw_inner, NO_ROUTE, "", [], MatchedParams.empty(), path)
+                },
+                .Respond { response } => {
+                    return response.into_raw()
+                },
+            }
+        }
+        owned_req = pre_ctx.into_raw_request()
+    }
+
+    let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let outcome = if !path_override.is_empty() {
+        let pbytes: [u8] = path_override
+        app.router.lookup_into(owned_req.method(), pbytes, mut spans)
+    } else {
+        app.router.lookup_into(owned_req.method(), owned_req.path(), mut spans)
+    }
+
+    let (ctx, chain_slice, slot_opt, allow_mask, is_405) = match outcome {
+        .Found { route_id, param_count, .. } => {
+            let ridx = route_id.to_u64()
+            let c = match app.router.route_info(route_id) {
+                .Some(info) => {
+                    let pn_len = info.param_names.len()
+                    if pn_len == 0u64 {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            "",
+                            "",
+                            [],
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    } else if pn_len == 1u64 {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            info.param_names[0].clone(),
+                            "",
+                            [],
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    } else if pn_len == 2u64 {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            info.param_names[0].clone(),
+                            info.param_names[1].clone(),
+                            [],
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    } else {
+                        context_new_inline(
+                            move owned_req,
+                            route_id,
+                            info.pattern.clone(),
+                            "",
+                            "",
+                            info.param_names.clone(),
+                            MatchedParams { spans, count: param_count },
+                            path_override,
+                        )
+                    }
+                },
+                .None => context_new_inline(
+                    move owned_req,
+                    route_id,
+                    "",
+                    "",
+                    "",
+                    [],
+                    MatchedParams { spans, count: param_count },
+                    path_override,
+                ),
+            }
+            let slot: Option<HandlerSlot> = if ridx < app.handlers.len() {
+                .Some(app.handlers[ridx])
+            } else {
+                .None
+            }
+            let ch: [u32] = if ridx < app.compiled_chains.len() {
+                app.compiled_chains[ridx].view_of()
+            } else {
+                app.global_mw_ids.view_of()
+            }
+            (move c, ch, slot, 0u16, false)
+        },
+        .MethodNotAllowed { allow_mask } => {
+            let c = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), path_override)
+            let none_slot: Option<HandlerSlot> = .None
+            (move c, app.global_mw_ids.view_of(), none_slot, allow_mask, true)
+        },
+        .NotFound => {
+            let c = Context.new(move owned_req, NO_ROUTE, "", [], MatchedParams.empty(), path_override)
+            let none_slot: Option<HandlerSlot> = .None
+            (move c, app.global_mw_ids.view_of(), none_slot, 0u16, false)
+        },
+    }
+
+    let (_final_ctx, resp) = execute_pipeline_tasks(
+        app.middlewares.view_of(),
+        app.req_id_counters.view_of(),
+        app.rate_tables.view_of(),
+        chain_slice,
+        move ctx,
+        slot_opt,
+        app.openapi_cache,
+        allow_mask,
+        is_405,
+        app.error_handler,
+        app.debug,
+    )
+    resp.into_raw()
+}
+
+// --- pkg/http App Bridge Layers ---
+
+/// Owning `http.App` layer wrapping a `pulse.App` (for server lifecycle and standalone wiring).
+pub layer PulseHttp(move app: App): http.App needs { Dispatch } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        app.handle_request(mut req)
+    }
+}
+
+/// Borrowing `http.App` layer over `view App` (zero-clone reuse across multiple loopback test calls).
+pub layer PulseHttpView(app: view App): http.App needs { Dispatch } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        app.handle_request(mut req)
+    }
+}
+
+/// Borrowing `http.App` layer forwarding structured `std.Log` events without requiring `Tasks`.
+pub layer PulseHttpLogView(app: view App): http.App needs { Dispatch, std.Log } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        app.handle_request_with_log(mut req)
+    }
+}
+
+// --- Server Lifecycle & Address Parsing ---
+
+/// Parses a listen address (`":8080"`, `"127.0.0.1:8080"`, `"0.0.0.0:3000"`, `"localhost:8080"`)
+/// into `(ipv4_host_order, port)`.
+pub fn parse_listen_addr(addr: str) -> (u32, u16) fails { AddrError } {
+    let raw: [u8] = addr
+    let n = raw.len()
+    let colon = std.bytes.find_byte(raw, 0u64, n, ':')
+    if colon >= n {
+        fail AddrError.InvalidAddr { addr: addr.clone(), detail: "expected host:port or :port" }
+    }
+    let host = std.text.from_utf8_slice(raw[0..colon]) ?? ""
+    let port_str = std.text.from_utf8_slice(raw[(colon + 1u64)..n]) ?? ""
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail AddrError.InvalidAddr {
+            addr: addr.clone(),
+            detail: "invalid port number",
+        },
+    }
+    if port_u64 > 65535u64 {
+        fail AddrError.InvalidAddr { addr: addr.clone(), detail: "port out of range 0..65535" }
+    }
+    let ip: u32 = if host.is_empty() || host == "0.0.0.0" {
+        http.ANY_ADDR
+    } else if host == "localhost" || host == "127.0.0.1" {
+        http.LOOPBACK
+    } else {
+        parse_ipv4_literal(host, addr)?
+    }
+    (ip, port_u64.to_u16())
+}
+
+priv fn parse_ipv4_literal(host: str, full_addr: str) -> u32 fails { AddrError } {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        fail AddrError.InvalidAddr { addr: full_addr.clone(), detail: "expected IPv4 dotted quad" }
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let octet = try {
+            std.num.parse_u64(parts[i])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail AddrError.InvalidAddr {
+                addr: full_addr.clone(),
+                detail: "invalid IPv4 octet",
+            },
+        }
+        if octet > 255u64 {
+            fail AddrError.InvalidAddr { addr: full_addr.clone(), detail: "IPv4 octet > 255" }
+        }
+        acc = (acc << 8u32) | octet.to_u32()
+    }
+    acc
+}
+
+/// Starts the HTTP server bound to `addr` (e.g. `"127.0.0.1:8080"` or `":8080"`) with default
+/// `http.ServeOptions` and clean graceful shutdown on `SIGINT`/`SIGTERM`.
+pub fn App.start(move app: App, addr: str)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let (ip, port) = parse_listen_addr(addr)?
+    let opts = http.ServeOptions { addr: ip }
+    app.start_port_with(port, opts)?
+}
+
+/// Starts the HTTP server bound to `addr` using custom `http.ServeOptions` and graceful OS-signal shutdown.
+pub fn App.start_with(move app: App, addr: str, options: http.ServeOptions)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let (ip, port) = parse_listen_addr(addr)?
+    let merged = http.ServeOptions { addr: ip, ..options }
+    app.start_port_with(port, merged)?
+}
+
+/// Starts the HTTP server on `options.addr:port` with graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn App.start_port_with(move app: App, port: u16, options: http.ServeOptions = http.ServeOptions {})
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let listener = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, options) { _ms => http.TickAction.Continue }?
+}
+
+/// Starts the HTTP server on a caller-owned `listener` and `signals` watcher with custom tick hook.
+/// Ideal for deterministic graceful shutdown testing with `std.sys.Signals.Test` and `.Stop`.
+pub fn App.start_on_signals(
+    move app: App,
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    options: http.ServeOptions,
+    on_tick: (u64) -> http.TickAction,
+)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { PulseHttp(move app) } {
+        http.serve_on_signals(listener, signals, options, on_tick)?
+    }
+}
+
+/// Starts the HTTP server bound to `addr` with `SO_REUSEPORT` enabled for multi-process horizontal
+/// scaling (e.g. launching N independent worker processes bound to the same port) and graceful
+/// `SIGINT`/`SIGTERM` shutdown.
+pub fn App.start_reuseport(move app: App, addr: str, options: http.ServeOptions = http.ServeOptions {})
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let (ip, port) = parse_listen_addr(addr)?
+    let merged = http.ServeOptions { addr: ip, ..options }
+    let listener = http.listen_reuseport_on(ip, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, merged) { _ms => http.TickAction.Continue }?
+}
+
+/// Low-level `http.Handler` adapter wrapping a pure `pulse.App` for multi-core sharded serving via
+/// `http.listen_shards` + `http.serve_sharded_until<pulse.PulseHandler>`.
+///
+/// Each shard thread constructs and owns its own `PulseHandler` (shared-nothing architecture),
+/// giving lock-free multi-core scaling with zero cross-thread contention on routing or handlers.
+pub struct PulseHandler {
+    pub app: App
+    pub max_body: u64 = 1_048_576u64
+}
+
+/// Converts a `pulse.App` into a `PulseHandler` honoring its configured `BodyLimit` (`serve_options`).
+pub fn App.into_handler(move app: App) -> PulseHandler {
+    let opts = app.serve_options()
+    PulseHandler { app: move app, max_body: opts.config.max_body }
+}
+
+impl http.Handler for PulseHandler {
+    fn check_head(mut h: PulseHandler, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if head.content_length > h.max_body {
+            let date_arr: [u8; 37] = [0; 37]
+            if date.len() == 37u64 {
+                for i in 0u64..37u64 {
+                    date_arr[i] = date[i]
+                }
+            }
+            let err_resp = Response.text(413u16, "{\"error\":{\"code\":\"payload_too_large\",\"message\":\"request body exceeds limit\"}}")
+                .with_content_type("application/json; charset=utf-8")
+                .into_raw()
+            http.write_response(mut tx, move err_resp, date_arr, true, http.BodyMode.Full)
+            return false
+        }
+        true
+    }
+
+    fn handle(mut h: PulseHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        let buf = std.bytes.Bytes.with_capacity(rx.len())
+        buf.push_bytes(rx)
+        let hreq = http.Request.from_wire(req, move buf)
+        let hresp = provide { Dispatch.None, std.Log.Null } {
+            h.app.handle_owned_request_with_log(move hreq)
+        }
+        let date_arr: [u8; 37] = [0; 37]
+        if date.len() == 37u64 {
+            for i in 0u64..37u64 {
+                date_arr[i] = date[i]
+            }
+        }
+        http.write_response(mut tx, move hresp, date_arr, close, mode)
+    }
+}
+
+/// Starts the HTTP server using `http.serve_with` and a caller-provided tick hook (no `Signals` service needed).
+pub fn App.start_with_tick(
+    move app: App,
+    port: u16,
+    options: http.ServeOptions,
+    on_tick: (u64) -> http.TickAction,
+)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { PulseHttp(move app) } {
+        http.serve_with(port, options, on_tick)?
+    }
+}

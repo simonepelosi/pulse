@@ -1,0 +1,392 @@
+namespace pulse
+
+@derive(std.Json, Eq, Show)
+priv struct UserDto {
+    pub id: u64
+    pub name: str
+    pub role: str
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CreateUserReq {
+    pub name: str
+}
+
+@derive(Eq, Show)
+priv enum DomainUserError {
+    NotFound { id: u64 }
+    Forbidden { reason: str }
+    DbFailure { sql_err: str }
+}
+
+impl IntoHttpError for DomainUserError {
+    fn into_http_error(move e: Self) -> HttpError {
+        match move e {
+            .NotFound { id } => HttpError.new(404u16, "USER_NOT_FOUND", "user $id does not exist"),
+            .Forbidden { reason } => HttpError.forbidden(reason),
+            .DbFailure { sql_err } => HttpError.internal_error(sql_err),
+        }
+    }
+}
+
+priv shareable service MockUserRepo {
+    fn find(id: u64) -> UserDto fails { DomainUserError }
+}
+
+priv layer MockUserRepo.Memory: MockUserRepo {
+    fn find(id: u64) -> UserDto fails { DomainUserError } {
+        if id == 1u64 {
+            UserDto { id: 1u64, name: "Ada", role: "admin" }
+        } else if id == 403u64 {
+            fail DomainUserError.Forbidden { reason: "account suspended" }
+        } else if id == 500u64 {
+            fail DomainUserError.DbFailure { sql_err: "pg_conn_refused: secret_host:5432" }
+        } else {
+            fail DomainUserError.NotFound { id }
+        }
+    }
+}
+
+priv const H_GET_USER: u32 = 1u32
+priv const H_CLOCK_PING: u32 = 2u32
+
+priv fn show_user_handler(mut c: Context) -> Response needs { MockUserRepo } fails { DomainUserError } {
+    c.set_request_id("req-di-99")
+    let raw_id = c.param("id") ?? "0"
+    let id = std.num.parse_u64(raw_id) ?? 0u64
+    let user = MockUserRepo.find(id)?
+    c.json(200u16, user).with_header("X-Request-ID", c.request_id_cloned())
+}
+
+priv fn clock_ping_handler(c: Context) -> Response needs { std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    c.text(200u16, "ts:$ts")
+}
+
+priv layer TestApiDispatch: Dispatch needs { MockUserRepo, std.sys.Clock } {
+    fn handle(handler_id: u32, mut c: Context) -> Response fails { HttpError } {
+        if handler_id == H_GET_USER {
+            map_err(try show_user_handler(mut c))?
+        } else if handler_id == H_CLOCK_PING {
+            clock_ping_handler(c)
+        } else {
+            fail HttpError.not_found("unknown handler")
+        }
+    }
+}
+
+priv fn h_echo_inspect(move c: Context) -> Result<Response, HttpError> {
+    c.set("actor", "tester")
+    let id = c.param("id") ?? ""
+    let q = c.query("filter") ?? "none"
+    let hdr = c.header("X-Custom") ?? "missing"
+    let ck = c.cookie("session") ?? "no-cookie"
+    let ip = c.real_ip()
+    let actor = c.get_cloned("actor") ?? ""
+    let body = "id=$id|q=$q|hdr=$hdr|ck=$ck|ip=$ip|actor=$actor"
+    let opts = http.CookieOptions { http_only: true, secure: false, same_site: http.SameSite.Lax, path: "/" }
+    .Ok(
+        c.text(200u16, move body)
+            .with_header("X-Echoed", hdr)
+            .with_cookie("sid", "tok123", opts),
+    )
+}
+
+priv fn h_create_user(move c: Context) -> Result<Response, HttpError> {
+    let req: CreateUserReq = adapt(try std.json.decode_bytes<CreateUserReq>(c.body_bytes()))?
+    .Ok(c.json(201u16, UserDto { id: 7u64, name: req.name, role: "member" }))
+}
+
+priv fn h_blob(move c: Context) -> Result<Response, HttpError> {
+    let raw: Vec<u8> = b"\x00\x01\x02PULSE"
+    .Ok(c.blob(200u16, "application/octet-stream", move raw))
+}
+
+priv fn h_no_content(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.no_content(204u16))
+}
+
+priv fn h_redirect(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.redirect(302u16, "/new-home"))
+}
+
+priv fn h_stream(move c: Context) -> Result<Response, HttpError> {
+    let c1: Vec<u8> = b"part1-"
+    let c2: Vec<u8> = b"part2"
+    .Ok(c.stream(200u16, "text/plain", [move c1, move c2]))
+}
+
+priv fn h_sse(move c: Context) -> Result<Response, HttpError> {
+    let events: Vec<SseMessage> = [
+        SseMessage { event: .Some("tick"), id: .Some("1"), data: "hello", retry_ms: .Some(3000u64) },
+        SseMessage.data("world"),
+    ]
+    .Ok(c.sse(events))
+}
+
+priv fn h_ws_inspect(move c: Context) -> Result<Response, HttpError> {
+    let head = adapt(try c.websocket_upgrade_head(.Some("chat")))?
+    let accept = head.header("Sec-WebSocket-Accept") ?? ""
+    let proto = head.header("Sec-WebSocket-Protocol") ?? ""
+    .Ok(c.text(200u16, "ws:$accept:$proto"))
+}
+
+priv fn custom_err_handler(move err: HttpError, move c: Context, _debug: bool) -> Response {
+    c.text(err.status, "CUSTOM:${err.code}:${err.message}")
+}
+
+test "core: end-to-end Loopback round-trips for Context, Response builders, groups, 404 and 405" {
+    let app = pulse.new()
+    let _ = app.group("/api/v1") { mut v1 =>
+        let _ = v1.get("/users/:id", h_echo_inspect)
+        v1.name_last("users.inspect")
+        let _ = v1.post("/users", h_create_user)
+        let _ = v1.get("/blob", h_blob)
+        let _ = v1.delete("/items/:id", h_no_content)
+        let _ = v1.get("/old", h_redirect)
+        let _ = v1.get("/stream", h_stream)
+    }?
+
+    assert app.reverse("users.inspect", [("id", "42")])? == "/api/v1/users/42"
+    let t = test_app(move app)
+
+    // 1. Inspect params, query decoding, header, cookie, real_ip, meta store, Set-Cookie
+    let r1 = t.send(
+        TestRequest.get("/api/v1/users/john%20doe?filter=a+b%21&extra=1")
+            .header("X-Custom", "val1")
+            .header("X-Forwarded-For", "203.0.113.5, 10.0.0.1")
+            .cookie("session", "xyz"),
+    )?
+    assert r1.status() == 200u16
+    assert r1.text()? == "id=john doe|q=a b!|hdr=val1|ck=xyz|ip=203.0.113.5|actor=tester"
+    assert r1.header("X-Echoed") == .Some("val1")
+    let set_cookie = r1.header("Set-Cookie") ?? ""
+    assert set_cookie.contains("sid=tok123") && set_cookie.contains("HttpOnly")
+
+    // 2. JSON POST round-trip
+    let r2 = t.send(TestRequest.post("/api/v1/users").json(CreateUserReq { name: "Grace" }))?
+    assert r2.status() == 201u16
+    let dto: UserDto = r2.json<UserDto>()?
+    assert dto == UserDto { id: 7u64, name: "Grace", role: "member" }
+
+    // 3. Invalid JSON body maps std.json.Bad via IntoHttpError -> 400 JSON envelope
+    let r_bad = t.send(TestRequest.post("/api/v1/users").json_raw("{broken"))?
+    assert r_bad.status() == 400u16
+    let bad_env: ErrorEnvelope = r_bad.json<ErrorEnvelope>()?
+    assert bad_env.error.code == "BAD_REQUEST"
+
+    // 4. Blob, 204 No Content, 302 Redirect, Stream
+    let r3 = t.send(TestRequest.get("/api/v1/blob"))?
+    assert r3.status() == 200u16 && r3.bytes().len() == 8u64
+
+    let r4 = t.send(TestRequest.delete("/api/v1/items/9"))?
+    assert r4.status() == 204u16 && r4.bytes().len() == 0u64
+
+    let r5 = t.send(TestRequest.get("/api/v1/old"))?
+    assert r5.status() == 302u16 && r5.header("Location") == .Some("/new-home")
+
+    let r6 = t.send(TestRequest.get("/api/v1/stream"))?
+    assert r6.status() == 200u16 && r6.text()? == "part1-part2"
+
+    // 5. Automatic 404 Not Found JSON envelope
+    let r404 = t.send(TestRequest.get("/api/v1/nope"))?
+    assert r404.status() == 404u16
+    let env404: ErrorEnvelope = r404.json<ErrorEnvelope>()?
+    assert env404.error.code == "NOT_FOUND"
+
+    // 6. Automatic 405 Method Not Allowed JSON envelope + Allow header
+    let r405 = t.send(TestRequest.put("/api/v1/users"))?
+    assert r405.status() == 405u16
+    assert r405.header("Allow") == .Some("POST")
+    let env405: ErrorEnvelope = r405.json<ErrorEnvelope>()?
+    assert env405.error.code == "METHOD_NOT_ALLOWED"
+}
+
+test "core: Mode A needs DI via pulse.Dispatch, IntoHttpError domain errors, and debug gating" {
+    let app = pulse.new()
+    let _ = app.get_id("/users/:id", H_GET_USER)?
+    let _ = app.get_id("/ping", H_CLOCK_PING)?
+
+    provide { MockUserRepo.Memory, std.sys.Clock.Fixed, TestApiDispatch } {
+        let t = test_app(move app)
+
+        // Success with UserRepo
+        let ok = t.send_with_dispatch(TestRequest.get("/users/1"))?
+        assert ok.status() == 200u16
+        assert ok.header("X-Request-ID") == .Some("req-di-99")
+        let u: UserDto = ok.json<UserDto>()?
+        assert u == UserDto { id: 1u64, name: "Ada", role: "admin" }
+
+        // Success with Clock
+        let ping = t.send_with_dispatch(TestRequest.get("/ping"))?
+        assert ping.status() == 200u16 && ping.text()? == "ts:0"
+
+        // Domain NotFound -> 404 JSON envelope carrying request_id
+        let nf = t.send_with_dispatch(TestRequest.get("/users/42"))?
+        assert nf.status() == 404u16
+        let nf_env: ErrorEnvelope = nf.json<ErrorEnvelope>()?
+        assert nf_env.error.code == "USER_NOT_FOUND"
+        assert nf_env.error.message == "user 42 does not exist"
+        assert nf_env.error.request_id == "req-di-99"
+
+        // Domain Forbidden -> 403
+        let fb = t.send_with_dispatch(TestRequest.get("/users/403"))?
+        assert fb.status() == 403u16
+
+        // Production mode (debug=false): internal detail MUST NOT leak!
+        let err500 = t.send_with_dispatch(TestRequest.get("/users/500"))?
+        assert err500.status() == 500u16
+        let body500 = err500.text()?
+        assert !body500.contains("secret_host")
+        assert !body500.contains("pg_conn_refused")
+        let env500: ErrorEnvelope = err500.json<ErrorEnvelope>()?
+        assert env500.error.code == "INTERNAL_ERROR"
+
+        // Debug mode (debug=true): internal detail IS exposed!
+        let dbg_app = t.into_app()
+        dbg_app.set_debug(true)
+        let td = test_app(move dbg_app)
+        let dbg500 = td.send_with_dispatch(TestRequest.get("/users/500"))?
+        assert dbg500.status() == 500u16
+        let dbg_env: DebugErrorEnvelope = dbg500.json<DebugErrorEnvelope>()?
+        assert dbg_env.error.internal == "pg_conn_refused: secret_host:5432"
+        assert dbg_env.error.request_id == "req-di-99"
+    }
+}
+
+test "core: one-shot fluent test_app builder and custom global ErrorHandler" {
+    let app = pulse.new()
+    app.set_error_handler(custom_err_handler)
+    let _ = app.post("/echo", h_create_user)?
+
+    let res = test_app(move app).post("/echo").json(CreateUserReq { name: "Linus" }).send()?
+    assert res.status() == 201u16
+    let u: UserDto = res.json<UserDto>()?
+    assert u.name == "Linus"
+
+    let app2 = pulse.new()
+    app2.set_error_handler(custom_err_handler)
+    let miss = test_app(move app2).get("/absent").send()?
+    assert miss.status() == 404u16
+    assert miss.text()? == "CUSTOM:NOT_FOUND:not found"
+}
+
+test "core: SSE and WebSocket escape hatches delegate cleanly to pkg/http" {
+    let app = pulse.new()
+    let _ = app.get("/events", h_sse)?
+    let _ = app.get("/ws", h_ws_inspect)?
+    let t = test_app(move app)
+
+    // SSE response parsed back with pkg/http's SseParser
+    let sse_res = t.send(TestRequest.get("/events"))?
+    assert sse_res.status() == 200u16
+    assert sse_res.header("Cache-Control") == .Some("no-cache")
+    let parser = http.SseParser.new()
+    let at: u64 = 0u64
+    let raw = sse_res.bytes()
+    let ev1 = parser.step(raw, mut at)?
+    let ev2 = parser.step(raw, mut at)?
+    assert match ev1 {
+        .Some(e) => e.event == "tick" && e.id == "1" && e.data == "hello",
+        .None => false,
+    }
+    assert match ev2 {
+        .Some(e) => e.data == "world",
+        .None => false,
+    }
+
+    // WebSocket RFC 6455 handshake validation & Sec-WebSocket-Accept key derivation
+    // (Using http.call_req directly so HTTP/1.1 keep-alive/Upgrade isn't forced to Connection: close by Call.Loopback.)
+    let ws_ok = provide { Dispatch.None, PulseHttpView(t.app) } {
+        http.call_req(
+            http.TestReq.get("/ws")
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        )
+    }
+    assert ws_ok.status == 200u16
+    assert ws_ok.body_text()? == "ws:s3pPLMBiTxaQ9kYGzzhZRbK+xOo=:chat"
+
+    // Missing upgrade headers -> 400
+    let ws_bad = t.send(TestRequest.get("/ws"))?
+    assert ws_bad.status() == 400u16
+
+    // WebSocket frame encode/decode thin wrappers
+    let frame_bytes = ws_encode_text("hello pulse")
+    let decoded = ws_decode(frame_bytes.view_of())
+    assert match decoded {
+        .Frame { frame, .. } => frame.fin && frame.opcode == http.WS_OPCODE_TEXT
+            && std.text.from_utf8_lossy(frame.payload.view_of()) == "hello pulse",
+        _ => false,
+    }
+}
+
+test "core: listen address parsing and graceful start_on_signals lifecycle" {
+    assert parse_listen_addr(":8080")? == (http.ANY_ADDR, 8080u16)
+    assert parse_listen_addr("127.0.0.1:3000")? == (http.LOOPBACK, 3000u16)
+    assert parse_listen_addr("localhost:9000")? == (http.LOOPBACK, 9000u16)
+    assert parse_listen_addr("0.0.0.0:80")? == (http.ANY_ADDR, 80u16)
+    assert (try parse_listen_addr("missing-port")) is .Err(.InvalidAddr { .. })
+    assert (try parse_listen_addr("127.0.0.1:99999")) is .Err(.InvalidAddr { .. })
+    assert (try parse_listen_addr("999.0.0.1:80")) is .Err(.InvalidAddr { .. })
+
+    let app = pulse.new()
+    let _ = app.get("/health", h_no_content)?
+
+    provide { Dispatch.None, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test } {
+        let listener = http.listen_on(http.LOOPBACK, 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let opts = http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 50u64 }
+        app.start_on_signals(listener, watcher, opts) { _ms => http.TickAction.Stop }?
+        assert true
+    }
+}
+
+test "core: handle_request preserves HTTP/1.1 keep_alive flag across bare, middleware, and error paths" {
+    let app = pulse.new()
+    let _ = app.get("/ok", h_no_content)?
+
+    let raw = "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let parsed = http.next_request(rx.view_of(), mut scan, 65_536u64)
+    let wire = match parsed {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let hreq = http.Request.from_wire(wire, move rx)
+    let orig_len = hreq.rx.len()
+    assert hreq.head.keep_alive
+    provide { Dispatch.None } {
+        let resp = app.handle_request(mut hreq)
+        assert resp.status == 204u16
+        assert hreq.head.keep_alive
+        assert hreq.rx.len() == orig_len
+    }
+
+    // Also verify with middleware enabled and on 404 error path
+    let _ = app.use_request_id()
+    let _ = app.use_secure()
+    let raw404 = "GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+    let rx2 = std.bytes.Bytes.with_capacity(raw404.len())
+    rx2.push_str(raw404)
+    let scan2: u64 = 0u64
+    let wire2 = match http.next_request(rx2.view_of(), mut scan2, 65_536u64) {
+        .Whole { req: w } => w,
+        _ => { assert false; return () },
+    }
+    let hreq2 = http.Request.from_wire(wire2, move rx2)
+    let orig_len2 = hreq2.rx.len()
+    assert hreq2.head.keep_alive
+    provide { Dispatch.None } {
+        let resp2 = app.handle_request(mut hreq2)
+        assert resp2.status == 404u16
+        assert hreq2.head.keep_alive
+        assert hreq2.rx.len() == orig_len2
+    }
+}
