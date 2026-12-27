@@ -319,11 +319,21 @@ pub fn rate_limit_apply_headers(dec: RateLimitDecision, move res: Response) -> R
     }
 }
 
-priv fn rate_limit_apply_headers_compiled(comp: CompiledRateLimit, dec: RateLimitDecision, move res: Response) -> Response {
+priv fn rate_limit_apply_headers_compiled(
+    comp: CompiledRateLimit,
+    dec: RateLimitDecision,
+    fast_append: bool,
+    move res: Response,
+) -> Response {
     match dec {
         .Allowed { remaining, limit } => {
-            if !comp.limit_header_line.is_empty() && res.raw.headers.is_empty() {
-                return response_with_prevalidated_headers(move res, "${comp.limit_header_line}X-RateLimit-Remaining: $remaining\r\n")
+            if fast_append && !comp.limit_header_line.is_empty() {
+                let raw = res.raw
+                raw.headers.push(comp.limit_header_line)
+                raw.headers.push("X-RateLimit-Remaining: ")
+                std.text.push_u64(mut raw.headers, remaining)
+                raw.headers.push("\r\n")
+                return Response { raw: move raw }
             }
             rate_limit_apply_headers(RateLimitDecision.Allowed { remaining, limit }, move res)
         },

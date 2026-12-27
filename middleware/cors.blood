@@ -24,9 +24,11 @@ priv struct CompiledCors {
     joined_expose: str
     max_age_str: str
     wildcard_simple: bool
+    single_exact_origin: str
+    single_exact_headers: str
 }
 
-/// Pre-computes joined CORS header values once at `App.register_mw` time to avoid per-request allocations.
+/// Pre-computes joined CORS header values and pre-baked CRLF blocks once at `App.register_mw` time.
 priv fn compile_cors(move cfg: CorsConfig) -> CompiledCors {
     let jm = if !cfg.allow_methods.is_empty() { std.text.join(cfg.allow_methods, ", ") } else { "" }
     let jh = if !cfg.allow_headers.is_empty() { std.text.join(cfg.allow_headers, ", ") } else { "" }
@@ -40,6 +42,26 @@ priv fn compile_cors(move cfg: CorsConfig) -> CompiledCors {
         && cfg.expose_headers.is_empty()
         && cfg.allow_origins.len() == 1u64
         && cfg.allow_origins[0] == "*"
+
+    let exact_orig: str = ""
+    let exact_hdrs: str = ""
+    if (cfg.allow_origin_func is .None) && cfg.allow_origins.len() == 1u64 {
+        let only = cfg.allow_origins[0]
+        if !only.is_empty() && only != "*" && !only.contains("*") {
+            let tmp = Response.no_content(200u16)
+                .with_added_header("Vary", "Origin")
+                .with_added_header("Access-Control-Allow-Origin", only)
+            if cfg.allow_credentials {
+                tmp = tmp.with_added_header("Access-Control-Allow-Credentials", "true")
+            }
+            if !je.is_empty() {
+                tmp = tmp.with_added_header("Access-Control-Expose-Headers", je)
+            }
+            exact_orig = only.clone()
+            exact_hdrs = tmp.raw.headers
+        }
+    }
+
     CompiledCors {
         cfg: move cfg,
         joined_methods: move jm,
@@ -47,6 +69,8 @@ priv fn compile_cors(move cfg: CorsConfig) -> CompiledCors {
         joined_expose: move je,
         max_age_str: move ma,
         wildcard_simple: wsimple,
+        single_exact_origin: move exact_orig,
+        single_exact_headers: move exact_hdrs,
     }
 }
 
@@ -193,18 +217,30 @@ priv fn cors_preflight_check_compiled(comp: CompiledCors, c: Context) -> Option<
 
 /// Applies CORS headers onto a non-preflight response.
 pub fn cors_apply_response(cfg: CorsConfig, origin_opt: Option<str>, move res: Response) -> Response {
-    cors_apply_response_compiled(compile_cors(cfg.clone()), origin_opt, move res)
+    let fast = res.raw.headers.is_empty()
+    cors_apply_response_compiled(compile_cors(cfg.clone()), origin_opt, fast, move res)
 }
 
-priv fn cors_apply_response_compiled(comp: CompiledCors, origin_opt: Option<str>, move res: Response) -> Response {
-    let cfg = comp.cfg
-    if res.raw.headers.is_empty() {
+priv fn cors_apply_response_compiled(
+    comp: CompiledCors,
+    origin_opt: Option<str>,
+    fast_append: bool,
+    move res: Response,
+) -> Response {
+    if fast_append {
         match origin_opt {
             .None => return response_with_prevalidated_headers(move res, "Vary: Origin\r\n"),
             .Some(origin) => {
+                if !comp.single_exact_origin.is_empty() {
+                    if origin == comp.single_exact_origin {
+                        return response_with_prevalidated_headers(move res, comp.single_exact_headers)
+                    }
+                    return response_with_prevalidated_headers(move res, "Vary: Origin\r\n")
+                }
                 if comp.wildcard_simple && !origin.is_empty() {
                     return response_with_prevalidated_headers(move res, "Vary: Origin\r\nAccess-Control-Allow-Origin: *\r\n")
                 }
+                let cfg = comp.cfg
                 let (allowed, is_wild) = cors_origin_allowed(cfg, origin)
                 if !allowed {
                     return response_with_prevalidated_headers(move res, "Vary: Origin\r\n")
@@ -224,6 +260,7 @@ priv fn cors_apply_response_compiled(comp: CompiledCors, origin_opt: Option<str>
             },
         }
     }
+    let cfg = comp.cfg
     res = append_vary(move res, "Origin")
     let .Some(origin) = origin_opt else { return res }
     let (allowed, is_wild) = cors_origin_allowed(cfg, origin)

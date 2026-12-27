@@ -96,6 +96,8 @@ pub fn request_id_before(
     request_id_before_compiled(
         CompiledRequestId { cfg: cfg.clone(), header_valid: false, prefix_hex: "00000000" },
         counters,
+        .None,
+        false,
         mut c,
     )
 }
@@ -103,19 +105,25 @@ pub fn request_id_before(
 priv fn request_id_before_compiled(
     comp: CompiledRequestId,
     counters: [std.sync.Atomic<u64>],
+    pre_incoming: Option<str>,
+    pre_scanned: bool,
     mut c: Context,
 ) -> str {
-    let cfg = comp.cfg
-    if c.header(cfg.header_name) is .Some(incoming) {
+    let incoming_opt = if pre_scanned {
+        pre_incoming
+    } else {
+        c.header(comp.cfg.header_name)
+    }
+    if incoming_opt is .Some(incoming) {
         if is_safe_request_id(incoming) {
-            context_set_request_id_with_header(mut c, incoming, cfg.header_name)
+            context_set_request_id_with_header(mut c, incoming, comp.cfg.header_name)
             return incoming
         }
     }
-    let id = match cfg.generator {
+    let id = match comp.cfg.generator {
         .Some(gen) => gen(),
         .None => {
-            let idx = cfg.counter_idx.to_u64()
+            let idx = comp.cfg.counter_idx.to_u64()
             let seq = if idx < counters.len() {
                 counters[idx].fetch_add(1u64, std.sync.Ordering.Relaxed)
             } else {
@@ -124,7 +132,7 @@ priv fn request_id_before_compiled(
             format_seq_request_id(comp.prefix_hex, seq)
         },
     }
-    context_set_request_id_with_header(mut c, id, cfg.header_name)
+    context_set_request_id_with_header(mut c, id, comp.cfg.header_name)
     id
 }
 
@@ -137,12 +145,22 @@ pub fn request_id_after(cfg: RequestIdConfig, id: str, move res: Response) -> Re
     }
 }
 
-priv fn request_id_after_compiled(comp: CompiledRequestId, id: str, move res: Response) -> Response {
+priv fn request_id_after_compiled(
+    comp: CompiledRequestId,
+    id: str,
+    fast_append: bool,
+    move res: Response,
+) -> Response {
     if id.is_empty() {
         return res
     }
-    if comp.header_valid && is_safe_request_id(id) && res.raw.headers.is_empty() {
-        return response_with_prevalidated_headers(move res, "${comp.cfg.header_name}: $id\r\n")
+    if fast_append && comp.header_valid && is_safe_request_id(id) {
+        let raw = res.raw
+        raw.headers.push(comp.cfg.header_name)
+        raw.headers.push(": ")
+        raw.headers.push(id)
+        raw.headers.push("\r\n")
+        return Response { raw: move raw }
     }
     res.with_header(comp.cfg.header_name, id)
 }

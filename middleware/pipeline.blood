@@ -135,27 +135,216 @@ pub enum Middleware {
     Hook(HookMiddleware)
 }
 
-/// Internal pre-compiled middleware entry stored in `App.middlewares` with pre-joined/pre-validated headers.
-priv enum CompiledMiddleware {
-    RequestId(CompiledRequestId)
-    Logger(LoggerConfig)
-    Cors(CompiledCors)
-    BodyLimit(BodyLimitConfig)
-    RateLimit(CompiledRateLimit)
-    Timeout(TimeoutConfig)
-    Secure(CompiledSecure)
-    BasicAuth(BasicAuthConfig)
-    KeyAuth(KeyAuthConfig)
-    Jwt(JwtConfig)
-    Csrf(CompiledCsrf)
-    Compress(CompressConfig)
-    Decompress(DecompressConfig)
-    Etag(EtagConfig)
-    BodyDump(BodyDumpConfig)
+/// Compact `@derive(Copy)` middleware slot referencing typed side-tables in `MwStore` so
+/// per-request `before`/`after` dispatch never copies `Vec`/`str`-bearing config structs.
+@derive(Copy)
+priv enum MwSlot {
+    RequestId(u32)
+    Logger(u32)
+    Cors(u32)
+    BodyLimit(u32)
+    RateLimit(u32)
+    Timeout(u32)
+    Secure(u32)
+    BasicAuth(u32)
+    KeyAuth(u32)
+    Jwt(u32)
+    Csrf(u32)
+    Compress(u32)
+    Decompress(u32)
+    Etag(u32)
+    BodyDump(u32)
     ConcurrencyLimit(CompiledConcurrencyLimit)
-    Metrics(CompiledMetrics)
+    Metrics(u32)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
+}
+
+/// Typed zero-copy middleware configuration store owned by `App`.
+priv struct MwStore {
+    slots: Vec<MwSlot>
+    request_ids: Vec<CompiledRequestId>
+    loggers: Vec<LoggerConfig>
+    cors: Vec<CompiledCors>
+    body_limits: Vec<BodyLimitConfig>
+    rate_limits: Vec<CompiledRateLimit>
+    timeouts: Vec<TimeoutConfig>
+    secures: Vec<CompiledSecure>
+    basic_auths: Vec<BasicAuthConfig>
+    key_auths: Vec<KeyAuthConfig>
+    jwts: Vec<JwtConfig>
+    csrfs: Vec<CompiledCsrf>
+    compresses: Vec<CompressConfig>
+    decompresses: Vec<DecompressConfig>
+    etags: Vec<EtagConfig>
+    body_dumps: Vec<BodyDumpConfig>
+    metrics: Vec<CompiledMetrics>
+}
+
+priv fn mw_store_new() -> MwStore {
+    MwStore {
+        slots: [],
+        request_ids: [],
+        loggers: [],
+        cors: [],
+        body_limits: [],
+        rate_limits: [],
+        timeouts: [],
+        secures: [],
+        basic_auths: [],
+        key_auths: [],
+        jwts: [],
+        csrfs: [],
+        compresses: [],
+        decompresses: [],
+        etags: [],
+        body_dumps: [],
+        metrics: [],
+    }
+}
+
+priv const RF_HAS_CUSTOM: u8 = 1u8
+priv const RF_DUP_HDR_MW: u8 = 2u8
+priv const RF_PRESCAN_HDRS: u8 = 4u8
+
+priv fn compute_chain_flags(store: MwStore, chain: [u32]) -> u8 {
+    let flags: u8 = 0u8
+    let seen_rid = false
+    let seen_cors = false
+    let seen_sec = false
+    let seen_rl = false
+    let hdr_readers: u64 = 0u64
+    for mid_u32 in chain {
+        let mid = mid_u32.to_u64()
+        if mid >= store.slots.len() {
+            continue
+        }
+        match store.slots[mid] {
+            .RequestId(_) => {
+                if seen_rid { flags = flags | RF_DUP_HDR_MW }
+                seen_rid = true
+                hdr_readers += 1u64
+            },
+            .Cors(_) => {
+                if seen_cors { flags = flags | RF_DUP_HDR_MW }
+                seen_cors = true
+                hdr_readers += 1u64
+            },
+            .Secure(_) => {
+                if seen_sec { flags = flags | RF_DUP_HDR_MW }
+                seen_sec = true
+            },
+            .RateLimit(_) => {
+                if seen_rl { flags = flags | RF_DUP_HDR_MW }
+                seen_rl = true
+            },
+            .Compress(_) | .Etag(_) => {
+                hdr_readers += 1u64
+            },
+            .Custom(_) => {
+                flags = flags | RF_HAS_CUSTOM
+            },
+            _ => {},
+        }
+    }
+    if hdr_readers >= 2u64 {
+        flags = flags | RF_PRESCAN_HDRS
+    }
+    flags
+}
+
+priv struct PrescannedHeaders {
+    origin: Option<str>
+    accept_encoding: Option<str>
+    if_none_match: Option<str>
+    request_id: Option<str>
+}
+
+@inline
+priv fn slice_eq_ascii_ci(a: [u8], lower_b: [u8]) -> bool {
+    if a.len() != lower_b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ch = a[i]
+        let lc = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        if lc != lower_b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn prescan_mw_headers(c: Context) -> PrescannedHeaders {
+    let raw_req = c.raw_request()
+    let rx = raw_req.rx.view_of()
+    let hspan = raw_req.head.headers
+    let start = hspan.off.to_u64()
+    let len = hspan.len.to_u64()
+    let out = PrescannedHeaders {
+        origin: .None,
+        accept_encoding: .None,
+        if_none_match: .None,
+        request_id: .None,
+    }
+    if start > rx.len() || len > rx.len() - start || len == 0u64 {
+        return out
+    }
+    let end = start + len
+    let pos = start
+    while pos < end {
+        let lf = std.bytes.find_byte(rx, pos, end, '\n')
+        let line_end = if lf > pos && lf <= end && rx[lf - 1u64] == '\r' {
+            lf - 1u64
+        } else {
+            lf
+        }
+        if line_end > pos {
+            let colon = std.bytes.find_byte(rx, pos, line_end, ':')
+            if colon > pos && colon < line_end {
+                let nlen = colon - pos
+                if nlen == 6u64 || nlen == 12u64 || nlen == 13u64 || nlen == 15u64 {
+                    let name = rx[pos..colon]
+                    let match_kind: u8 = if nlen == 6u64 && (out.origin is .None) && slice_eq_ascii_ci(name, b"origin") {
+                        1u8
+                    } else if nlen == 12u64 && (out.request_id is .None) && slice_eq_ascii_ci(name, b"x-request-id") {
+                        2u8
+                    } else if nlen == 13u64 && (out.if_none_match is .None) && slice_eq_ascii_ci(name, b"if-none-match") {
+                        3u8
+                    } else if nlen == 15u64 && (out.accept_encoding is .None) && slice_eq_ascii_ci(name, b"accept-encoding") {
+                        4u8
+                    } else {
+                        0u8
+                    }
+                    if match_kind != 0u8 {
+                        let vstart = colon + 1u64
+                        while vstart < line_end && (rx[vstart] == ' ' || rx[vstart] == '\t') {
+                            vstart += 1u64
+                        }
+                        let vend = line_end
+                        while vend > vstart && (rx[vend - 1u64] == ' ' || rx[vend - 1u64] == '\t') {
+                            vend -= 1u64
+                        }
+                        let val = std.text.from_utf8_lossy(rx[vstart..vend])
+                        if match_kind == 1u8 {
+                            out.origin = .Some(move val)
+                        } else if match_kind == 2u8 {
+                            out.request_id = .Some(move val)
+                        } else if match_kind == 3u8 {
+                            out.if_none_match = .Some(move val)
+                        } else {
+                            out.accept_encoding = .Some(move val)
+                        }
+                    }
+                }
+            }
+        }
+        if lf >= end {
+            break
+        }
+        pos = lf + 1u64
+    }
+    out
 }
 /// Maximum number of pre-composed wrapping middleware steps held inline on the stack in `Next`.
 pub const MAX_PURE_CHAIN: u64 = 16u64
@@ -287,19 +476,25 @@ priv struct PipelineBeforeState {
 }
 
 priv fn run_before_phase(
-    registry: [CompiledMiddleware],
+    store: MwStore,
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
     chain: [u32],
+    route_flags: u8,
     move c: Context,
 ) -> PipelineBeforeState {
     let req_method = c.method()
     let req_path: str = ""
     let req_remote_ip: str = ""
-    let req_origin: Option<str> = .None
-    let req_if_none_match: Option<str> = .None
+    let do_prescan = (route_flags & RF_PRESCAN_HDRS) != 0u8
+    let (req_origin, pre_ae, req_if_none_match, pre_rid): (Option<str>, Option<str>, Option<str>, Option<str>) = if do_prescan {
+        let ps = prescan_mw_headers(c)
+        (move ps.origin, move ps.accept_encoding, move ps.if_none_match, move ps.request_id)
+    } else {
+        (.None, .None, .None, .None)
+    }
     let csrf_minted: Option<str> = .None
     let dump_req_body: Vec<u8> = []
 
@@ -315,21 +510,24 @@ priv fn run_before_phase(
     for i in 0u64..chain.len() {
         let mid_u32 = chain[i]
         let mid = mid_u32.to_u64()
-        if mid >= registry.len() {
+        if mid >= store.slots.len() {
             continue
         }
-        match registry[mid] {
-            .RequestId(comp) => {
-                if !should_skip(comp.cfg.skipper, c) {
-                    let _ = request_id_before_compiled(comp, req_id_counters, mut c)
+        match store.slots[mid] {
+            .RequestId(idx) => {
+                let ri = idx.to_u64()
+                if !should_skip(store.request_ids[ri].cfg.skipper, c) {
+                    let use_pre = do_prescan && store.request_ids[ri].cfg.header_name.eq_ignore_ascii_case("X-Request-ID")
+                    let _ = request_id_before_compiled(store.request_ids[ri], req_id_counters, pre_rid, use_pre, mut c)
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep { mw_id: mid_u32, start_ns: 0u64, rate_decision: .None, compress_enc: ContentEncoding.Identity }
                         executed_len += 1u64
                     }
                 }
             },
-            .Logger(cfg) => {
-                if !should_skip(cfg.skipper, c) {
+            .Logger(idx) => {
+                let li = idx.to_u64()
+                if !should_skip(store.loggers[li].skipper, c) {
                     if req_path.is_empty() {
                         req_path = c.path()
                     }
@@ -347,14 +545,17 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Cors(comp) => {
-                if !should_skip(comp.cfg.skipper, c) {
-                    if req_origin is .None {
+            .Cors(idx) => {
+                let ci = idx.to_u64()
+                if !should_skip(store.cors[ci].cfg.skipper, c) {
+                    if !do_prescan && (req_origin is .None) {
                         req_origin = c.header("Origin")
                     }
-                    if cors_preflight_check_compiled(comp, c) is .Some(preflight_res) {
-                        early_result = .Some(.Ok(move preflight_res))
-                        break
+                    if req_method is http.Method.Options {
+                        if cors_preflight_check_compiled(store.cors[ci], c) is .Some(preflight_res) {
+                            early_result = .Some(.Ok(move preflight_res))
+                            break
+                        }
                     }
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep { mw_id: mid_u32, start_ns: 0u64, rate_decision: .None, compress_enc: ContentEncoding.Identity }
@@ -362,17 +563,19 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .BodyLimit(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    if (try body_limit_check(cfg, c)) is .Err(err) {
+            .BodyLimit(idx) => {
+                let bi = idx.to_u64()
+                if !should_skip(store.body_limits[bi].skipper, c) {
+                    if (try body_limit_check(store.body_limits[bi], c)) is .Err(err) {
                         early_result = .Some(.Err(move err))
                         break
                     }
                 }
             },
-            .RateLimit(comp) => {
-                if !should_skip(comp.cfg.skipper, c) {
-                    let dec = rate_limit_check(comp.cfg, rate_tables, c)
+            .RateLimit(idx) => {
+                let rli = idx.to_u64()
+                if !should_skip(store.rate_limits[rli].cfg.skipper, c) {
+                    let dec = rate_limit_check(store.rate_limits[rli].cfg, rate_tables, c)
                     match dec {
                         .Allowed { .. } => {
                             if executed_len < MAX_EXECUTED_STEPS {
@@ -392,57 +595,63 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Timeout(cfg) => {
-                if !should_skip(cfg.skipper, c) {
+            .Timeout(idx) => {
+                let ti = idx.to_u64()
+                if !should_skip(store.timeouts[ti].skipper, c) {
                     let keep = match active_timeout {
                         .None => true,
-                        .Some(prev) => cfg.timeout_ms < prev.timeout_ms,
+                        .Some(prev) => store.timeouts[ti].timeout_ms < prev.timeout_ms,
                     }
                     if keep {
                         active_timeout = .Some(TimeoutConfig {
-                            timeout_ms: cfg.timeout_ms,
-                            message: cfg.message.clone(),
-                            skipper: cfg.skipper,
+                            timeout_ms: store.timeouts[ti].timeout_ms,
+                            message: store.timeouts[ti].message.clone(),
+                            skipper: store.timeouts[ti].skipper,
                         })
                         timeout_start_ns = std.perf.now_ns()
                     }
                 }
             },
-            .Secure(comp) => {
-                if !should_skip(comp.cfg.skipper, c) {
+            .Secure(idx) => {
+                let si = idx.to_u64()
+                if !should_skip(store.secures[si].cfg.skipper, c) {
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep { mw_id: mid_u32, start_ns: 0u64, rate_decision: .None, compress_enc: ContentEncoding.Identity }
                         executed_len += 1u64
                     }
                 }
             },
-            .BasicAuth(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    if (try basic_auth_check(cfg, mut c)) is .Err(err) {
+            .BasicAuth(idx) => {
+                let bai = idx.to_u64()
+                if !should_skip(store.basic_auths[bai].skipper, c) {
+                    if (try basic_auth_check(store.basic_auths[bai], mut c)) is .Err(err) {
                         early_result = .Some(.Err(move err))
                         break
                     }
                 }
             },
-            .KeyAuth(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    if (try key_auth_check(cfg, mut c)) is .Err(err) {
+            .KeyAuth(idx) => {
+                let kai = idx.to_u64()
+                if !should_skip(store.key_auths[kai].skipper, c) {
+                    if (try key_auth_check(store.key_auths[kai], mut c)) is .Err(err) {
                         early_result = .Some(.Err(move err))
                         break
                     }
                 }
             },
-            .Jwt(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    if (try jwt_auth_check(cfg, mut c)) is .Err(err) {
+            .Jwt(idx) => {
+                let ji = idx.to_u64()
+                if !should_skip(store.jwts[ji].skipper, c) {
+                    if (try jwt_auth_check(store.jwts[ji], mut c)) is .Err(err) {
                         early_result = .Some(.Err(move err))
                         break
                     }
                 }
             },
-            .Csrf(comp) => {
-                if !should_skip(comp.cfg.skipper, c) {
-                    match try csrf_before_compiled(comp, req_id_counters, mut c) {
+            .Csrf(idx) => {
+                let csi = idx.to_u64()
+                if !should_skip(store.csrfs[csi].cfg.skipper, c) {
+                    match try csrf_before_compiled(store.csrfs[csi], req_id_counters, mut c) {
                         .Ok(minted) => {
                             if minted is .Some(tok) {
                                 csrf_minted = .Some(move tok)
@@ -464,11 +673,19 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Compress(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    let enc = match c.header("Accept-Encoding") {
-                        .Some(ae) => negotiate_encoding(cfg, ae),
-                        .None => ContentEncoding.Identity,
+            .Compress(idx) => {
+                let cpi = idx.to_u64()
+                if !should_skip(store.compresses[cpi].skipper, c) {
+                    let enc = if do_prescan {
+                        match pre_ae {
+                            .Some(ae) => negotiate_encoding(store.compresses[cpi], ae),
+                            .None => ContentEncoding.Identity,
+                        }
+                    } else {
+                        match c.header("Accept-Encoding") {
+                            .Some(ae) => negotiate_encoding(store.compresses[cpi], ae),
+                            .None => ContentEncoding.Identity,
+                        }
                     }
                     if !(enc is .Identity) && executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep {
@@ -481,17 +698,19 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Decompress(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    if (try decompress_request_body(cfg, mut c)) is .Err(err) {
+            .Decompress(idx) => {
+                let di = idx.to_u64()
+                if !should_skip(store.decompresses[di].skipper, c) {
+                    if (try decompress_request_body(store.decompresses[di], mut c)) is .Err(err) {
                         early_result = .Some(.Err(move err))
                         break
                     }
                 }
             },
-            .Etag(cfg) => {
-                if !should_skip(cfg.skipper, c) {
-                    if req_if_none_match is .None {
+            .Etag(idx) => {
+                let ei = idx.to_u64()
+                if !should_skip(store.etags[ei].skipper, c) {
+                    if !do_prescan && (req_if_none_match is .None) {
                         req_if_none_match = c.header("If-None-Match")
                     }
                     if executed_len < MAX_EXECUTED_STEPS {
@@ -505,12 +724,13 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .BodyDump(cfg) => {
-                if !should_skip(cfg.skipper, c) {
+            .BodyDump(idx) => {
+                let bdi = idx.to_u64()
+                if !should_skip(store.body_dumps[bdi].skipper, c) {
                     if req_path.is_empty() {
                         req_path = c.path()
                     }
-                    dump_req_body = slice_copy_capped(c.body_bytes(), cfg.max_capture_bytes)
+                    dump_req_body = slice_copy_capped(c.body_bytes(), store.body_dumps[bdi].max_capture_bytes)
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep {
                             mw_id: mid_u32,
@@ -543,9 +763,10 @@ priv fn run_before_phase(
                     }
                 }
             },
-            .Metrics(comp) => {
-                if !should_skip(comp.cfg.skipper, c) {
-                    let started = metrics_begin(metrics_registries, comp.reg_idx)
+            .Metrics(idx) => {
+                let mi = idx.to_u64()
+                if !should_skip(store.metrics[mi].cfg.skipper, c) {
+                    let started = metrics_begin(metrics_registries, store.metrics[mi].reg_idx)
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep {
                             mw_id: mid_u32,
@@ -779,10 +1000,11 @@ priv fn run_terminal_pure_or_dispatch(
 }
 
 priv fn finalize_response_and_unwind(
-    registry: [CompiledMiddleware],
+    store: MwStore,
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
     executed: [ExecutedStep],
+    route_flags: u8,
     move meta: TerminalMeta,
     move result: Result<Response, HttpError>,
     req_method: http.Method,
@@ -811,43 +1033,47 @@ priv fn finalize_response_and_unwind(
         },
     }
 
-    // Unwind executed middleware `after` steps in strict LIFO order so RequestID, CORS, Secure,
-    // RateLimit headers, Hook.after, and Logger ALL observe both normal and error responses!
+    // Track whether the response started with zero custom headers and no duplicate header MWs exist:
+    // allows CORS, Secure, RequestID, and RateLimit to append pre-validated CRLF blocks directly
+    // without running O(H) `strip_header_lines` rescans on every header in the LIFO unwind!
+    let fast_hdrs = resp.raw.headers.is_empty() && (route_flags & RF_DUP_HDR_MW) == 0u8
+
     let k = executed.len()
     while k > 0u64 {
         k -= 1u64
         let step = executed[k]
         let mid = step.mw_id.to_u64()
-        if mid >= registry.len() {
+        if mid >= store.slots.len() {
             continue
         }
-        match registry[mid] {
-            .RequestId(comp) => {
-                resp = request_id_after_compiled(comp, rid, move resp)
+        match store.slots[mid] {
+            .RequestId(idx) => {
+                resp = request_id_after_compiled(store.request_ids[idx.to_u64()], rid, fast_hdrs, move resp)
             },
-            .Cors(comp) => {
-                resp = cors_apply_response_compiled(comp, req_origin, move resp)
+            .Cors(idx) => {
+                resp = cors_apply_response_compiled(store.cors[idx.to_u64()], req_origin, fast_hdrs, move resp)
             },
-            .RateLimit(comp) => {
+            .RateLimit(idx) => {
                 if step.rate_decision is .Some(dec) {
-                    resp = rate_limit_apply_headers_compiled(comp, dec, move resp)
+                    resp = rate_limit_apply_headers_compiled(store.rate_limits[idx.to_u64()], dec, fast_hdrs, move resp)
                 }
             },
-            .Secure(comp) => {
-                resp = secure_apply_compiled(comp, move resp)
+            .Secure(idx) => {
+                resp = secure_apply_compiled(store.secures[idx.to_u64()], fast_hdrs, move resp)
             },
-            .Csrf(comp) => {
-                resp = csrf_after_compiled(comp, csrf_minted, move resp)
+            .Csrf(idx) => {
+                resp = csrf_after_compiled(store.csrfs[idx.to_u64()], csrf_minted, move resp)
             },
-            .Compress(cfg) => {
-                resp = compress_apply(cfg, step.compress_enc, req_method, move resp)
+            .Compress(idx) => {
+                resp = compress_apply(store.compresses[idx.to_u64()], step.compress_enc, req_method, move resp)
             },
-            .Etag(cfg) => {
-                resp = etag_apply(cfg, req_method, req_if_none_match, move resp)
+            .Etag(idx) => {
+                resp = etag_apply(store.etags[idx.to_u64()], req_method, req_if_none_match, move resp)
             },
-            .BodyDump(cfg) => {
-                let dump_fn = cfg.on_dump
-                let resp_bytes = response_body_copy_capped(resp, cfg.max_capture_bytes)
+            .BodyDump(idx) => {
+                let bdi = idx.to_u64()
+                let dump_fn = store.body_dumps[bdi].on_dump
+                let resp_bytes = response_body_copy_capped(resp, store.body_dumps[bdi].max_capture_bytes)
                 dump_fn(BodyDumpRecord {
                     method: method_name(req_method),
                     path: eff_path.clone(),
@@ -859,12 +1085,12 @@ priv fn finalize_response_and_unwind(
             .ConcurrencyLimit(comp) => {
                 concurrency_release(comp, concurrency_counters)
             },
-            .Metrics(comp) => {
-                metrics_record(metrics_registries, comp.reg_idx, step.start_ns, resp.status(), !error_code.is_empty())
+            .Metrics(idx) => {
+                metrics_record(metrics_registries, store.metrics[idx.to_u64()].reg_idx, step.start_ns, resp.status(), !error_code.is_empty())
             },
-            .Logger(cfg) => {
+            .Logger(idx) => {
                 logger_finish(
-                    cfg,
+                    store.loggers[idx.to_u64()],
                     req_method,
                     req_path,
                     req_remote_ip,
@@ -875,6 +1101,7 @@ priv fn finalize_response_and_unwind(
                 )
             },
             .Hook(hk) => {
+                fast_hdrs = false
                 let snap = context_snapshot(route_id, rpat.clone(), rid.clone(), rid_hdr.clone(), false)
                 let after = hk.after
                 match after(move snap, move resp) {
@@ -898,13 +1125,14 @@ priv fn finalize_response_and_unwind(
 /// Executes the pre-composed middleware pipeline without requiring `std.tasks.Tasks`.
 /// Enforces cooperative `Timeout` checks after completion; use `execute_pipeline_tasks` for preemptive `with_timeout`.
 priv fn execute_pipeline(
-    registry: [CompiledMiddleware],
+    store: MwStore,
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
     static_bundles: [StaticAssetBundle],
     chain: [u32],
+    route_flags: u8,
     move c: Context,
     slot: Option<HandlerSlot>,
     openapi_cache: Option<OpenApiCache>,
@@ -915,7 +1143,7 @@ priv fn execute_pipeline(
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
 ) -> Response needs { Dispatch, std.Log } {
-    let st = run_before_phase(registry, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, move c)
+    let st = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, route_flags, move c)
     let (meta, res) = match move st.early_result {
         .Some(early) => {
             let m = TerminalMeta {
@@ -954,10 +1182,11 @@ priv fn execute_pipeline(
         },
     }
     finalize_response_and_unwind(
-        registry,
+        store,
         concurrency_counters,
         metrics_registries,
         st.executed[0..st.executed_len],
+        route_flags,
         move meta,
         move res,
         st.req_method,
@@ -995,13 +1224,14 @@ priv fn run_timed_service(
 
 /// Executes the pre-composed middleware pipeline with true preemptive `with_timeout` via `std.tasks.Tasks`.
 priv fn execute_pipeline_tasks(
-    registry: [CompiledMiddleware],
+    store: MwStore,
     req_id_counters: [std.sync.Atomic<u64>],
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
     static_bundles: [StaticAssetBundle],
     chain: [u32],
+    route_flags: u8,
     move c: Context,
     slot: Option<HandlerSlot>,
     openapi_cache: Option<OpenApiCache>,
@@ -1029,7 +1259,7 @@ priv fn execute_pipeline_tasks(
         csrf_minted,
         dump_req_body,
         early_result,
-    } = run_before_phase(registry, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, move c)
+    } = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, route_flags, move c)
 
     let (meta, res) = match move early_result {
         .Some(early) => {
@@ -1117,10 +1347,11 @@ priv fn execute_pipeline_tasks(
         },
     }
     finalize_response_and_unwind(
-        registry,
+        store,
         concurrency_counters,
         metrics_registries,
         executed[0..executed_len],
+        route_flags,
         move meta,
         move res,
         req_method,

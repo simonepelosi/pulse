@@ -195,14 +195,16 @@ pub struct App {
     priv route_docs: Vec<Option<RouteDoc>>
     priv openapi_cache: Option<OpenApiCache>
     priv pre_middlewares: Vec<PreMiddleware>
-    priv middlewares: Vec<CompiledMiddleware>
+    priv mw_store: MwStore
     priv req_id_counters: Vec<std.sync.Atomic<u64>>
     priv rate_tables: Vec<RateLimitTable>
     priv concurrency_counters: Vec<std.sync.Atomic<u64>>
     priv metrics_registries: Vec<MetricsRegistry>
     priv static_bundles: Vec<StaticAssetBundle>
     priv global_mw_ids: Vec<u32>
+    priv global_mw_flags: u8
     priv compiled_chains: Vec<Vec<u32>>
+    priv route_flags: Vec<u8>
     priv error_handler: fn(move HttpError, move Context, bool) -> Response
     priv not_found_handler: Option<fn(move Context) -> Response>
     priv method_not_allowed_handler: Option<fn(move Context, move str) -> Response>
@@ -225,14 +227,16 @@ pub fn App.new() -> App {
         route_docs: [],
         openapi_cache: .None,
         pre_middlewares: [],
-        middlewares: [],
+        mw_store: mw_store_new(),
         req_id_counters: [],
         rate_tables: [],
         concurrency_counters: [],
         metrics_registries: [],
         static_bundles: [],
         global_mw_ids: [],
+        global_mw_flags: 0u8,
         compiled_chains: [],
+        route_flags: [],
         error_handler: default_error_handler,
         not_found_handler: .None,
         method_not_allowed_handler: .None,
@@ -361,50 +365,106 @@ pub fn App.pre_fn(
 /// Registers a middleware in `app`'s registry and returns its `mw_id` without enabling it globally.
 /// Pass the returned `mw_id` to `AppGroup.use_mw(mw_id)` or `app.use_route_mw_id(route_id, mw_id)`.
 pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
-    let prepared = match move mw {
+    let slot = match move mw {
         .RequestId(rcfg) => {
             let cidx = app.req_id_counters.len().to_u32()
             app.req_id_counters.push(std.sync.Atomic.new<u64>(1u64))
-            CompiledMiddleware.RequestId(compile_request_id(move rcfg, cidx))
+            let idx = app.mw_store.request_ids.len().to_u32()
+            app.mw_store.request_ids.push(compile_request_id(move rcfg, cidx))
+            MwSlot.RequestId(idx)
         },
-        .Logger(lcfg) => CompiledMiddleware.Logger(move lcfg),
-        .Cors(ccfg) => CompiledMiddleware.Cors(compile_cors(move ccfg)),
-        .BodyLimit(bcfg) => CompiledMiddleware.BodyLimit(bcfg),
+        .Logger(lcfg) => {
+            let idx = app.mw_store.loggers.len().to_u32()
+            app.mw_store.loggers.push(move lcfg)
+            MwSlot.Logger(idx)
+        },
+        .Cors(ccfg) => {
+            let idx = app.mw_store.cors.len().to_u32()
+            app.mw_store.cors.push(compile_cors(move ccfg))
+            MwSlot.Cors(idx)
+        },
+        .BodyLimit(bcfg) => {
+            let idx = app.mw_store.body_limits.len().to_u32()
+            app.mw_store.body_limits.push(bcfg)
+            MwSlot.BodyLimit(idx)
+        },
         .RateLimit(lcfg) => {
             let tidx = app.rate_tables.len().to_u32()
             let table = RateLimitTable.new(lcfg)
             app.rate_tables.push(move table)
-            CompiledMiddleware.RateLimit(compile_rate_limit(move lcfg, tidx))
+            let idx = app.mw_store.rate_limits.len().to_u32()
+            app.mw_store.rate_limits.push(compile_rate_limit(move lcfg, tidx))
+            MwSlot.RateLimit(idx)
         },
-        .Timeout(tcfg) => CompiledMiddleware.Timeout(move tcfg),
-        .Secure(scfg) => CompiledMiddleware.Secure(compile_secure(move scfg)),
-        .BasicAuth(bacfg) => CompiledMiddleware.BasicAuth(move bacfg),
-        .KeyAuth(kacfg) => CompiledMiddleware.KeyAuth(move kacfg),
-        .Jwt(jcfg) => CompiledMiddleware.Jwt(move jcfg),
+        .Timeout(tcfg) => {
+            let idx = app.mw_store.timeouts.len().to_u32()
+            app.mw_store.timeouts.push(move tcfg)
+            MwSlot.Timeout(idx)
+        },
+        .Secure(scfg) => {
+            let idx = app.mw_store.secures.len().to_u32()
+            app.mw_store.secures.push(compile_secure(move scfg))
+            MwSlot.Secure(idx)
+        },
+        .BasicAuth(bacfg) => {
+            let idx = app.mw_store.basic_auths.len().to_u32()
+            app.mw_store.basic_auths.push(move bacfg)
+            MwSlot.BasicAuth(idx)
+        },
+        .KeyAuth(kacfg) => {
+            let idx = app.mw_store.key_auths.len().to_u32()
+            app.mw_store.key_auths.push(move kacfg)
+            MwSlot.KeyAuth(idx)
+        },
+        .Jwt(jcfg) => {
+            let idx = app.mw_store.jwts.len().to_u32()
+            app.mw_store.jwts.push(move jcfg)
+            MwSlot.Jwt(idx)
+        },
         .Csrf(ccfg) => {
             let cidx = app.req_id_counters.len().to_u32()
             app.req_id_counters.push(std.sync.Atomic.new<u64>(1u64))
-            CompiledMiddleware.Csrf(compile_csrf(move ccfg, cidx))
+            let idx = app.mw_store.csrfs.len().to_u32()
+            app.mw_store.csrfs.push(compile_csrf(move ccfg, cidx))
+            MwSlot.Csrf(idx)
         },
-        .Compress(ccfg) => CompiledMiddleware.Compress(ccfg),
-        .Decompress(dcfg) => CompiledMiddleware.Decompress(dcfg),
-        .Etag(ecfg) => CompiledMiddleware.Etag(ecfg),
-        .BodyDump(bdcfg) => CompiledMiddleware.BodyDump(bdcfg),
+        .Compress(ccfg) => {
+            let idx = app.mw_store.compresses.len().to_u32()
+            app.mw_store.compresses.push(ccfg)
+            MwSlot.Compress(idx)
+        },
+        .Decompress(dcfg) => {
+            let idx = app.mw_store.decompresses.len().to_u32()
+            app.mw_store.decompresses.push(dcfg)
+            MwSlot.Decompress(idx)
+        },
+        .Etag(ecfg) => {
+            let idx = app.mw_store.etags.len().to_u32()
+            app.mw_store.etags.push(ecfg)
+            MwSlot.Etag(idx)
+        },
+        .BodyDump(bdcfg) => {
+            let idx = app.mw_store.body_dumps.len().to_u32()
+            app.mw_store.body_dumps.push(bdcfg)
+            MwSlot.BodyDump(idx)
+        },
         .ConcurrencyLimit(clcfg) => {
             let cidx = app.concurrency_counters.len().to_u32()
             app.concurrency_counters.push(std.sync.Atomic.new<u64>(0u64))
-            CompiledMiddleware.ConcurrencyLimit(CompiledConcurrencyLimit { cfg: clcfg, counter_idx: cidx })
+            MwSlot.ConcurrencyLimit(CompiledConcurrencyLimit { cfg: clcfg, counter_idx: cidx })
         },
         .Metrics(mcfg) => {
             let ridx = app.metrics_registries.len().to_u32()
             app.metrics_registries.push(MetricsRegistry.new(mcfg.namespace_prefix))
-            CompiledMiddleware.Metrics(CompiledMetrics { cfg: move mcfg, reg_idx: ridx })
+            let idx = app.mw_store.metrics.len().to_u32()
+            app.mw_store.metrics.push(CompiledMetrics { cfg: move mcfg, reg_idx: ridx })
+            MwSlot.Metrics(idx)
         },
-        .Custom(cm) => CompiledMiddleware.Custom(cm),
-        .Hook(hk) => CompiledMiddleware.Hook(hk),
+        .Custom(cm) => MwSlot.Custom(cm),
+        .Hook(hk) => MwSlot.Hook(hk),
     }
-    let id = app.middlewares.len().to_u32()
-    app.middlewares.push(move prepared)
+    let id = app.mw_store.slots.len().to_u32()
+    app.mw_store.slots.push(slot)
     id
 }
 
@@ -551,11 +611,12 @@ pub fn App.serve_options(app: App, base: http.ServeOptions = http.ServeOptions {
     let min_limit: Option<u64> = .None
     for mid in app.global_mw_ids {
         let idx = mid.to_u64()
-        if idx < app.middlewares.len() {
-            if app.middlewares[idx] is .BodyLimit(bcfg) {
+        if idx < app.mw_store.slots.len() {
+            if app.mw_store.slots[idx] is .BodyLimit(bi) {
+                let lim = app.mw_store.body_limits[bi.to_u64()].max_bytes
                 min_limit = match min_limit {
-                    .None => .Some(bcfg.max_bytes),
-                    .Some(prev) => .Some(if bcfg.max_bytes < prev { bcfg.max_bytes } else { prev }),
+                    .None => .Some(lim),
+                    .Some(prev) => .Some(if lim < prev { lim } else { prev }),
                 }
             }
         }
@@ -594,6 +655,9 @@ pub fn App.use_route_mw_id(mut app: App, route_id: u32, mw_id: u32) fails { Rout
     let idx = route_id.to_u64()
     if idx < app.compiled_chains.len() {
         app.compiled_chains[idx].push(mw_id)
+        if idx < app.route_flags.len() {
+            app.route_flags[idx] = compute_chain_flags(app.mw_store, app.compiled_chains[idx].view_of())
+        }
     }
 }
 
@@ -617,8 +681,10 @@ pub fn App.use_route_fn(
 /// Recomputes and caches the flattened `Global -> Group -> Route` middleware chain for every route.
 /// Called automatically on route/middleware registration; may also be called explicitly to freeze chains.
 pub fn App.compile_chains(mut app: App) {
+    app.global_mw_flags = compute_chain_flags(app.mw_store, app.global_mw_ids.view_of())
     let n = app.router.len()
     let chains = Vec.with_capacity<Vec<u32>>(n)
+    let flags = Vec.with_capacity<u8>(n)
     for i in 0u64..n {
         let chain = app.global_mw_ids.clone()
         if app.router.route_info(i.to_u32()) is .Some(info) {
@@ -626,9 +692,11 @@ pub fn App.compile_chains(mut app: App) {
                 chain.push(mid)
             }
         }
+        flags.push(compute_chain_flags(app.mw_store, chain.view_of()))
         chains.push(move chain)
     }
     app.compiled_chains = move chains
+    app.route_flags = move flags
 }
 
 priv fn App.push_compiled_chain_for(mut app: App, route_id: u32) {
@@ -638,7 +706,9 @@ priv fn App.push_compiled_chain_for(mut app: App, route_id: u32) {
             chain.push(mid)
         }
     }
+    let rf = compute_chain_flags(app.mw_store, chain.view_of())
     app.compiled_chains.push(move chain)
+    app.route_flags.push(rf)
 }
 
 // --- Route Registration (Mode B: Direct Pure Handlers) ---
@@ -927,9 +997,213 @@ pub fn App.handle_request(app: App, mut req: http.Request) -> http.Response need
 
 /// Dispatches one `http.Request` forwarding structured `Logger` events to caller's `std.Log` layer.
 /// Preserves `req.rx` and `req.head` unmodified so `pkg/http`'s `Reactor` keeps HTTP/1.1 keep-alive connections open.
+/// Uses zero-copy `req.rx` swap-in/swap-out on zero-middleware `StaticAsset`, `StaticBundle`, `MetricsAsset`,
+/// and Mode A `Dispatch` routes to eliminate per-request `rx` cloning completely.
 pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Response needs { Dispatch, std.Log } {
+    if app.pre_middlewares.is_empty() {
+        let req_method = req.method()
+        let is_head = req_method is http.Method.Head
+        let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+        let first = app.router.lookup_into(req_method, req.path(), mut spans)
+        let outcome = if app.auto_head && is_head && !(first is .Found { .. }) {
+            let get_hit = app.router.lookup_into(http.Method.Get, req.path(), mut spans)
+            if get_hit is .Found { .. } { get_hit } else { first }
+        } else {
+            first
+        }
+        if outcome is .Found { route_id, param_count, .. } {
+            let ridx = route_id.to_u64()
+            let chain_slice = app.chain_for(route_id)
+            if ridx < app.handlers.len() {
+                if chain_slice.len() == 0u64 {
+                    match app.handlers[ridx] {
+                        .StaticAsset { kind } => {
+                            if serve_openapi_asset(app.openapi_cache, kind) is .Ok(resp) {
+                                let raw = resp.into_raw()
+                                return if is_head { strip_head_body(move raw) } else { raw }
+                            }
+                        },
+                        .MetricsAsset { reg_idx } => {
+                            let ri = reg_idx.to_u64()
+                            if ri < app.metrics_registries.len() {
+                                let raw = Response.text(200u16, app.metrics_registries[ri].render_prometheus())
+                                    .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+                                    .into_raw()
+                                return if is_head { strip_head_body(move raw) } else { raw }
+                            }
+                        },
+                        .StaticBundle { bundle_idx } => {
+                            let bidx = bundle_idx.to_u64()
+                            if bidx < app.static_bundles.len() {
+                                let rel = if param_count > 0u8 {
+                                    percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(req.path(), 0u64))
+                                } else {
+                                    ""
+                                }
+                                let res = static_bundle_serve_parts(
+                                    app.static_bundles[bidx],
+                                    req_method,
+                                    rel,
+                                    req.header("If-None-Match"),
+                                    req.header("Accept-Encoding"),
+                                )
+                                if res is .Ok(resp) {
+                                    let raw = resp.into_raw()
+                                    return if is_head { strip_head_body(move raw) } else { raw }
+                                }
+                            }
+                        },
+                        .Service { id } => {
+                            // Zero-copy swap of `req.rx` into `Context` and restore before returning
+                            let saved_rx = std.mem.replace(mut req.rx, std.bytes.Bytes.new())
+                            let moved_req = http.Request { head: req.head, body_span: req.body_span, rx: move saved_rx }
+                            let ctx = build_matched_context(app, move moved_req, route_id, spans, param_count, "")
+                            let res = try Dispatch.handle(id, mut ctx)
+                            let raw = match move res {
+                                .Ok(resp) => {
+                                    let restored = ctx.into_raw_request()
+                                    req.rx = move restored.rx
+                                    resp.into_raw()
+                                },
+                                .Err(err) => {
+                                    let rid_val = ctx.request_id_cloned()
+                                    let rid_hdr = ctx.request_id_header_cloned()
+                                    let rpat = ctx.route_pattern().to_owned()
+                                    let rpath = ctx.path()
+                                    let restored = ctx.into_raw_request()
+                                    req.rx = move restored.rx
+                                    let err_ctx = context_snapshot(route_id, move rpat, move rid_val, move rid_hdr, app.proxy_cfg.trust_proxy, rpath)
+                                    let err_fn = app.error_handler
+                                    err_fn(move err, move err_ctx, app.debug).into_raw()
+                                },
+                            }
+                            return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
+                        },
+                        .Pure { run } => {
+                            let owned_req = clone_http_request(req)
+                            let ctx = build_matched_context(app, move owned_req, route_id, spans, param_count, "")
+                            let raw = match run(move ctx) {
+                                .Ok(resp) => resp.into_raw(),
+                                .Err(err) => {
+                                    let rpat = match app.router.route_info(route_id) {
+                                        .Some(info) => info.pattern.clone(),
+                                        .None => "",
+                                    }
+                                    let err_ctx = context_snapshot(route_id, move rpat, "", "X-Request-ID", app.proxy_cfg.trust_proxy)
+                                    let err_fn = app.error_handler
+                                    err_fn(move err, move err_ctx, app.debug).into_raw()
+                                },
+                            }
+                            return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
+                        },
+                    }
+                } else {
+                    // Single-lookup middleware pipeline fast path (avoids second router lookup + PreparedDispatch copy)
+                    let owned_req = clone_http_request(req)
+                    let ctx = build_matched_context(app, move owned_req, route_id, spans, param_count, "")
+                    let rflags = app.chain_flags_for(route_id)
+                    let resp = execute_pipeline(
+                        app.mw_store,
+                        app.req_id_counters.view_of(),
+                        app.rate_tables.view_of(),
+                        app.concurrency_counters.view_of(),
+                        app.metrics_registries.view_of(),
+                        app.static_bundles.view_of(),
+                        chain_slice,
+                        rflags,
+                        move ctx,
+                        .Some(app.handlers[ridx]),
+                        app.openapi_cache,
+                        0u16,
+                        false,
+                        app.not_found_handler,
+                        app.method_not_allowed_handler,
+                        app.error_handler,
+                        app.debug,
+                    )
+                    let raw = resp.into_raw()
+                    return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
+                }
+            }
+        }
+    }
     let owned_req = clone_http_request(req)
     app.handle_owned_request_with_log(move owned_req)
+}
+
+priv fn build_matched_context(
+    app: App,
+    move owned_req: http.Request,
+    route_id: u32,
+    spans: [ParamSpan; 16],
+    param_count: u8,
+    move path_override: str,
+) -> Context {
+    match app.router.route_info(route_id) {
+        .Some(info) => {
+            let pn_len = info.param_names.len()
+            if pn_len == 0u64 {
+                context_new_inline(
+                    move owned_req,
+                    route_id,
+                    info.pattern.clone(),
+                    "",
+                    "",
+                    [],
+                    MatchedParams { spans, count: param_count },
+                    move path_override,
+                    fast_proxy_cfg(app.proxy_cfg),
+                )
+            } else if pn_len == 1u64 {
+                context_new_inline(
+                    move owned_req,
+                    route_id,
+                    info.pattern.clone(),
+                    info.param_names[0].clone(),
+                    "",
+                    [],
+                    MatchedParams { spans, count: param_count },
+                    move path_override,
+                    fast_proxy_cfg(app.proxy_cfg),
+                )
+            } else if pn_len == 2u64 {
+                context_new_inline(
+                    move owned_req,
+                    route_id,
+                    info.pattern.clone(),
+                    info.param_names[0].clone(),
+                    info.param_names[1].clone(),
+                    [],
+                    MatchedParams { spans, count: param_count },
+                    move path_override,
+                    fast_proxy_cfg(app.proxy_cfg),
+                )
+            } else {
+                context_new_inline(
+                    move owned_req,
+                    route_id,
+                    info.pattern.clone(),
+                    "",
+                    "",
+                    info.param_names.clone(),
+                    MatchedParams { spans, count: param_count },
+                    move path_override,
+                    fast_proxy_cfg(app.proxy_cfg),
+                )
+            }
+        },
+        .None => context_new_inline(
+            move owned_req,
+            route_id,
+            "",
+            "",
+            "",
+            [],
+            MatchedParams { spans, count: param_count },
+            move path_override,
+            fast_proxy_cfg(app.proxy_cfg),
+        ),
+    }
 }
 
 priv enum PreparedDispatch {
@@ -1019,71 +1293,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                     }
                 }
             }
-            let c = match app.router.route_info(route_id) {
-                .Some(info) => {
-                    let pn_len = info.param_names.len()
-                    if pn_len == 0u64 {
-                        context_new_inline(
-                            move owned_req,
-                            route_id,
-                            info.pattern.clone(),
-                            "",
-                            "",
-                            [],
-                            MatchedParams { spans, count: param_count },
-                            move path_override,
-                            fast_proxy_cfg(app.proxy_cfg),
-                        )
-                    } else if pn_len == 1u64 {
-                        context_new_inline(
-                            move owned_req,
-                            route_id,
-                            info.pattern.clone(),
-                            info.param_names[0].clone(),
-                            "",
-                            [],
-                            MatchedParams { spans, count: param_count },
-                            move path_override,
-                            fast_proxy_cfg(app.proxy_cfg),
-                        )
-                    } else if pn_len == 2u64 {
-                        context_new_inline(
-                            move owned_req,
-                            route_id,
-                            info.pattern.clone(),
-                            info.param_names[0].clone(),
-                            info.param_names[1].clone(),
-                            [],
-                            MatchedParams { spans, count: param_count },
-                            move path_override,
-                            fast_proxy_cfg(app.proxy_cfg),
-                        )
-                    } else {
-                        context_new_inline(
-                            move owned_req,
-                            route_id,
-                            info.pattern.clone(),
-                            "",
-                            "",
-                            info.param_names.clone(),
-                            MatchedParams { spans, count: param_count },
-                            move path_override,
-                            fast_proxy_cfg(app.proxy_cfg),
-                        )
-                    }
-                },
-                .None => context_new_inline(
-                    move owned_req,
-                    route_id,
-                    "",
-                    "",
-                    "",
-                    [],
-                    MatchedParams { spans, count: param_count },
-                    move path_override,
-                    fast_proxy_cfg(app.proxy_cfg),
-                ),
-            }
+            let c = build_matched_context(app, move owned_req, route_id, spans, param_count, move path_override)
             PreparedDispatch.Matched {
                 ctx: move c,
                 chain_route_id: route_id,
@@ -1128,6 +1338,16 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
             }
         },
     }
+}
+
+priv fn App.chain_flags_for(app: App, route_id: u32) -> u8 {
+    if route_id != NO_ROUTE {
+        let ridx = route_id.to_u64()
+        if ridx < app.route_flags.len() {
+            return app.route_flags[ridx]
+        }
+    }
+    app.global_mw_flags
 }
 
 priv fn App.chain_for(app: App, route_id: u32) -> [u32] from { app } {
@@ -1247,14 +1467,16 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             },
         }
     } else {
+        let rflags = app.chain_flags_for(chain_route_id)
         let resp = execute_pipeline(
-            app.middlewares.view_of(),
+            app.mw_store,
             app.req_id_counters.view_of(),
             app.rate_tables.view_of(),
             app.concurrency_counters.view_of(),
             app.metrics_registries.view_of(),
             app.static_bundles.view_of(),
             chain_slice,
+            rflags,
             move ctx,
             slot_opt,
             app.openapi_cache,
@@ -1283,15 +1505,17 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         .Matched { ctx, chain_route_id, slot_opt, allow_mask, is_405 } => (move ctx, chain_route_id, slot_opt, allow_mask, is_405),
     }
     let chain_slice = app.chain_for(chain_route_id)
+    let rflags = app.chain_flags_for(chain_route_id)
 
     let resp = execute_pipeline_tasks(
-        app.middlewares.view_of(),
+        app.mw_store,
         app.req_id_counters.view_of(),
         app.rate_tables.view_of(),
         app.concurrency_counters.view_of(),
         app.metrics_registries.view_of(),
         app.static_bundles.view_of(),
         chain_slice,
+        rflags,
         move ctx,
         slot_opt,
         app.openapi_cache,
@@ -1550,6 +1774,44 @@ pub fn App.into_handler(move app: App) -> PulseHandler {
     }
 }
 
+priv fn wire_find_header_ci(head: http.RequestHead, rx: [u8], lower_name: [u8]) -> Option<str> {
+    let hspan = head.headers
+    let start = hspan.off.to_u64()
+    let len = hspan.len.to_u64()
+    if start > rx.len() || len > rx.len() - start || len == 0u64 {
+        return .None
+    }
+    let end = start + len
+    let pos = start
+    while pos < end {
+        let lf = std.bytes.find_byte(rx, pos, end, '\n')
+        let line_end = if lf > pos && lf <= end && rx[lf - 1u64] == '\r' {
+            lf - 1u64
+        } else {
+            lf
+        }
+        if line_end > pos {
+            let colon = std.bytes.find_byte(rx, pos, line_end, ':')
+            if colon > pos && colon < line_end && slice_eq_ascii_ci(rx[pos..colon], lower_name) {
+                let vstart = colon + 1u64
+                while vstart < line_end && (rx[vstart] == ' ' || rx[vstart] == '\t') {
+                    vstart += 1u64
+                }
+                let vend = line_end
+                while vend > vstart && (rx[vend - 1u64] == ' ' || rx[vend - 1u64] == '\t') {
+                    vend -= 1u64
+                }
+                return .Some(std.text.from_utf8_lossy(rx[vstart..vend]))
+            }
+        }
+        if lf >= end {
+            break
+        }
+        pos = lf + 1u64
+    }
+    .None
+}
+
 impl http.Handler for PulseHandler {
     fn check_head(mut h: PulseHandler, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         if !head.chunked && head.content_length > h.max_body {
@@ -1565,27 +1827,48 @@ impl http.Handler for PulseHandler {
     fn handle(mut h: PulseHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
 
-        // Zero-alloc / zero-copy fast path for pre-baked static OpenAPI assets when no pre-mw or route-mw applies.
-        if h.app.pre_middlewares.is_empty() && (req.head.method is http.Method.Get) {
+        // Zero-alloc / zero-copy fast paths for pre-baked static OpenAPI assets & StaticAssetBundle
+        // when no pre-mw or route-mw applies.
+        if h.app.pre_middlewares.is_empty() && (req.head.method is http.Method.Get | http.Method.Head) {
             let toff = req.head.target.off.to_u64()
             let plen = req.head.path_len.to_u64()
             if toff <= rx.len() && plen <= rx.len() - toff {
+                let pslice = rx[toff..(toff + plen)]
                 let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
-                if h.app.router.lookup_into(req.head.method, rx[toff..(toff + plen)], mut spans) is .Found { route_id, .. } {
+                if h.app.router.lookup_into(req.head.method, pslice, mut spans) is .Found { route_id, param_count, .. } {
                     let ridx = route_id.to_u64()
                     if ridx < h.app.handlers.len() && h.app.chain_for(route_id).len() == 0u64 {
-                        if h.app.handlers[ridx] is .StaticAsset { kind } {
-                            if kind == ASSET_OPENAPI_SPEC {
-                                if std.mem.replace(mut h.spec_reply, .None) is .Some(sr) {
-                                    sr.write(mut tx, date, close, mode)
-                                    h.spec_reply = .Some(move sr)
+                        match h.app.handlers[ridx] {
+                            .StaticAsset { kind } if (req.head.method is http.Method.Get) => {
+                                if kind == ASSET_OPENAPI_SPEC {
+                                    if std.mem.replace(mut h.spec_reply, .None) is .Some(sr) {
+                                        sr.write(mut tx, date, close, mode)
+                                        h.spec_reply = .Some(move sr)
+                                        return
+                                    }
+                                } else if std.mem.replace(mut h.docs_reply, .None) is .Some(dr) {
+                                    dr.write(mut tx, date, close, mode)
+                                    h.docs_reply = .Some(move dr)
                                     return
                                 }
-                            } else if std.mem.replace(mut h.docs_reply, .None) is .Some(dr) {
-                                dr.write(mut tx, date, close, mode)
-                                h.docs_reply = .Some(move dr)
-                                return
-                            }
+                            },
+                            .StaticBundle { bundle_idx } => {
+                                let bidx = bundle_idx.to_u64()
+                                if bidx < h.app.static_bundles.len() {
+                                    let rel = if param_count > 0u8 {
+                                        percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(pslice, 0u64))
+                                    } else {
+                                        ""
+                                    }
+                                    let inm = wire_find_header_ci(req.head, rx, b"if-none-match")
+                                    let ae = wire_find_header_ci(req.head, rx, b"accept-encoding")
+                                    if static_bundle_serve_parts(h.app.static_bundles[bidx], req.head.method, rel, inm, ae) is .Ok(resp) {
+                                        http.write_response(mut tx, resp.into_raw(), date, close, mode)
+                                        return
+                                    }
+                                }
+                            },
+                            _ => {},
                         }
                     }
                 }
