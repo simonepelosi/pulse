@@ -1,0 +1,464 @@
+namespace pulse
+
+priv fn cache_counter_handler(move c: Context) -> Result<Response, HttpError> {
+    let tag = c.query("v") ?? "base"
+    .Ok(Response.text(200u16, "cached:$tag"))
+}
+
+priv fn cache_private_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "secret").with_header("Cache-Control", "private, no-store"))
+}
+
+priv fn cache_cookie_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "with-cookie").with_header("Set-Cookie", "sid=1; Path=/"))
+}
+
+priv fn cache_created_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(201u16, "created"))
+}
+
+priv fn cache_post_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "posted"))
+}
+
+priv fn rl_custom_key(c: Context) -> str {
+    c.header("X-Client") ?? "anon"
+}
+
+priv layer FixedRateLimitStore: RateLimitStore {
+    fn check(key: str, limit: u64, _rate_per_sec: u64) -> RateLimitDecision {
+        if key == "blocked" {
+            RateLimitDecision.Denied { retry_after_secs: 42u64, limit }
+        } else {
+            RateLimitDecision.Allowed {
+                remaining: if limit > 0u64 { limit - 1u64 } else { 0u64 },
+                limit,
+                reset_secs: 15u64,
+            }
+        }
+    }
+}
+
+priv fn jwt_claims_handler(move c: Context) -> Result<Response, HttpError> {
+    let sub = c.get("jwt_sub") ?? ""
+    .Ok(Response.text(200u16, "sub:$sub"))
+}
+
+priv fn jwt_fixed_clock() -> i64 {
+    1_900_000_000
+}
+
+priv fn parse_raw_http_request(raw: str) -> http.Request {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_str(raw)
+    let consumed: u64 = 0u64
+    match http.next_request(buf.view_of(), mut consumed, 4096u64) {
+        .Whole { req: w } => http.Request.from_wire(w, move buf),
+        _ => empty_http_request(),
+    }
+}
+
+test "jwt ES256 sign verify public key and tamper detection" {
+    let priv_scalar: [u8; 32] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x19u8, 0x2Au8, 0x3Bu8, 0x4Cu8, 0x5Du8, 0x6Eu8, 0x7Fu8, 0x01u8,
+        0x12u8, 0x23u8, 0x34u8, 0x45u8, 0x56u8, 0x67u8, 0x78u8, 0x89u8,
+        0x9Au8, 0xABu8, 0xBCu8, 0xCDu8, 0xDEu8, 0xEFu8, 0x02u8, 0x13u8,
+    ]
+    let pub_key = jwt_es256_public_key(priv_scalar)
+    assert pub_key.len() == 65u64
+    assert pub_key[0] == 0x04u8
+
+    let claims = "{\"sub\":\"alice-es256\",\"iss\":\"pulse-auth\",\"aud\":\"api\",\"exp\":2000000000}"
+    let token = jwt_sign(JwtAlg.ES256, priv_scalar, claims)?
+    let cfg = JwtConfig.es256(pub_key.view_of())
+    let verified = jwt_verify(cfg, token, .Some(1_900_000_000))?
+    assert verified.sub == "alice-es256"
+    assert verified.iss == "pulse-auth"
+
+    // Tampered token fails signature check
+    let tampered = "${token}x"
+    assert (try jwt_verify(cfg, tampered, .Some(1_900_000_000))) is .Err(_)
+
+    // Wrong public key fails signature check
+    let other_scalar: [u8; 32] = [0x33u8; 32]
+    let other_pub = jwt_es256_public_key(other_scalar)
+    let wrong_cfg = JwtConfig.es256(other_pub.view_of())
+    assert (try jwt_verify(wrong_cfg, token, .Some(1_900_000_000))) is .Err(_)
+
+    // Invalid scalar length on jwt_sign fails cleanly
+    let short_key: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    assert (try jwt_sign(JwtAlg.ES256, short_key, claims)) is .Err(_)
+
+    // End-to-end ES256 middleware test via TestApp
+    let app = App.new()
+    let _ = app.use_jwt(JwtConfig { clock_fn: .Some(jwt_fixed_clock), ..JwtConfig.es256(pub_key.view_of()) })
+    let _ = app.get("/me", jwt_claims_handler)?
+    let ta = test_app(move app)
+    let ok = ta.send(TestRequest.get("/me").bearer(token))?
+    assert ok.status() == 200u16
+    assert ok.text()? == "sub:alice-es256"
+}
+
+test "jwt multi-key kid rotation and JWKS parsing for oct OKP and EC" {
+    let hmac_bytes: [u8] = "pulse-test-hmac-key-v1"
+    let ed_seed: [u8; 32] = [0x21u8; 32]
+    let ed_pub = std.crypto.ed25519_public(ed_seed)
+    let ec_priv: [u8; 32] = [0x42u8; 32]
+    let ec_pub = jwt_es256_public_key(ec_priv)
+
+    let k_b64 = std.enc.base64_str(hmac_bytes, std.enc.Base64.UrlNoPad)
+    let ed_x = std.enc.base64_str(ed_pub, std.enc.Base64.UrlNoPad)
+    let ec_x = std.enc.base64_str(ec_pub.view_of()[1..33], std.enc.Base64.UrlNoPad)
+    let ec_y = std.enc.base64_str(ec_pub.view_of()[33..65], std.enc.Base64.UrlNoPad)
+
+    let jwks: str = "{\"keys\":["
+    jwks.push("{\"kty\":\"oct\",\"kid\":\"k-hs256\",\"alg\":\"HS256\",\"k\":\"$k_b64\"},")
+    jwks.push("{\"kty\":\"oct\",\"kid\":\"k-hs384\",\"alg\":\"HS384\",\"k\":\"$k_b64\"},")
+    jwks.push("{\"kty\":\"oct\",\"kid\":\"k-hs512\",\"alg\":\"HS512\",\"k\":\"$k_b64\"},")
+    jwks.push("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k-ed\",\"x\":\"$ed_x\"},")
+    jwks.push("{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k-ec\",\"x\":\"$ec_x\",\"y\":\"$ec_y\"},")
+    jwks.push("{\"kty\":\"RSA\",\"kid\":\"skip-me\"}")
+    jwks.push("]}")
+
+    let keys = jwt_keys_from_jwks(jwks)?
+    assert keys.len() == 5u64
+    let cfg = JwtConfig.with_key_set(move keys)
+
+    let claims = "{\"sub\":\"bob\",\"exp\":2000000000}"
+    let t_hs = jwt_sign_with_kid(JwtAlg.HS256, hmac_bytes, "k-hs256", claims)?
+    let t_ed = jwt_sign_with_kid(JwtAlg.EdDSA, ed_seed, "k-ed", claims)?
+    let t_ec = jwt_sign_with_kid(JwtAlg.ES256, ec_priv, "k-ec", claims)?
+    let t_unknown = jwt_sign_with_kid(JwtAlg.HS256, hmac_bytes, "k-missing", claims)?
+
+    assert jwt_verify(cfg, t_hs, .Some(1_900_000_000))?.sub == "bob"
+    assert jwt_verify(cfg, t_ed, .Some(1_900_000_000))?.sub == "bob"
+    assert jwt_verify(cfg, t_ec, .Some(1_900_000_000))?.sub == "bob"
+    assert (try jwt_verify(cfg, t_unknown, .Some(1_900_000_000))) is .Err(_)
+
+    // Single-key fallback when token omits kid
+    let single_key: Vec<JwtKeyEntry> = [JwtKeyEntry {
+        kid: "only-key",
+        alg: JwtAlg.HS256,
+        key: std.bytes.of_str("pulse-test-hmac-key-v1"),
+    }]
+    let single_cfg = JwtConfig.with_key_set(move single_key)
+    let t_no_kid = jwt_sign(JwtAlg.HS256, hmac_bytes, claims)?
+    assert jwt_verify(single_cfg, t_no_kid, .Some(1_900_000_000))?.sub == "bob"
+
+    // Malformed JWKS errors cleanly
+    assert (try jwt_keys_from_jwks("not-json")) is .Err(_)
+    assert (try jwt_keys_from_jwks("{}")) is .Err(_)
+}
+
+test "stateless AES-GCM cookie sessions and SessionData flash lifecycle" {
+    let default_cfg = SessionConfig.default()
+    assert default_cfg.cookie_name == "pulse_session"
+    assert default_cfg.http_only
+
+    let key: [u8; 32] = [0x5Au8; 32]
+    let cfg = SessionConfig.with_key(key, 1800u64)
+    let nonce: [u8; 12] = [0x11u8; 12]
+
+    // Generate CSPRNG session ID
+    provide { std.sys.Random.Live } {
+        let sid = generate_session_id()?
+        assert sid.len() == 32u64
+    }
+
+    // Create, mutate, flash, regenerate ID
+    let s = SessionData.new("sid-1", 1000, 1800)
+    assert !s.is_expired(1500)
+    assert s.is_expired(3000)
+    s.set("user", "alice")
+    s.set("role", "admin")
+    assert s.get("user") == .Some("alice")
+    s.delete("role")
+    assert s.get("role") == .None
+    assert s.take_flashes().is_empty()
+    s.add_flash("info", "welcome")
+    s.regenerate_id("sid-2")
+    assert s.id == "sid-2"
+
+    // Save with explicit nonce -> Set-Cookie header
+    let saved_res = session_save_cookie(cfg, s, Response.text(200u16, "ok"), nonce)?
+    let set_cookie = saved_res.header("Set-Cookie") ?? ""
+    assert set_cookie.starts_with("pulse_session=")
+    let cookie_pair = set_cookie.split(";")[0]
+
+    // Roundtrip load from Cookie header
+    let req_raw = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: $cookie_pair\r\n\r\n")
+    let ctx = context_new_inline(move req_raw, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+    let loaded = session_load_cookie(cfg, ctx, 1200)
+    assert loaded.id == "sid-2"
+    assert loaded.get("user") == .Some("alice")
+    assert !loaded.modified
+    let flashes = loaded.take_flashes()
+    assert flashes.len() == 1u64
+    assert flashes[0].kind == "info"
+    assert flashes[0].message == "welcome"
+    assert loaded.modified
+
+    // Unmodified session save is a no-op
+    let fresh_unmod = SessionData { id: "x", modified: false }
+    let noop_res = session_save_cookie(cfg, fresh_unmod, Response.text(200u16, "ok"), nonce)?
+    assert noop_res.header("Set-Cookie") == .None
+
+    // Expired load returns fresh session
+    let expired_loaded = session_load_cookie(cfg, ctx, 5000, "fallback")
+    assert expired_loaded.id == "fallback"
+    assert expired_loaded.get("user") == .None
+
+    // Random-nonce save & destroy
+    provide { std.sys.Random.Live } {
+        let s_rand = SessionData.new("sid-r", 1000, 600)
+        let r_ok = session_save_cookie_random(cfg, s_rand, Response.text(200u16, "ok"))?
+        assert r_ok.header("Set-Cookie") is .Some(_)
+
+        let s_noop = SessionData { id: "sid-n", modified: false }
+        let r_noop = session_save_cookie_random(cfg, s_noop, Response.text(200u16, "ok"))?
+        assert r_noop.header("Set-Cookie") == .None
+
+        s_rand.destroy()
+        let r_del = session_save_cookie_random(cfg, s_rand, Response.text(200u16, "bye"))?
+        let del_hdr = r_del.header("Set-Cookie") ?? ""
+        assert del_hdr.contains("Max-Age=0")
+    }
+
+    // Explicit-nonce destroy clears cookie
+    s.destroy()
+    let del_res = session_save_cookie(cfg, s, Response.text(200u16, "bye"), nonce)?
+    assert (del_res.header("Set-Cookie") ?? "").contains("Max-Age=0")
+}
+
+test "stateful server-side sessions with MemorySessionStore and SessionStore.None" {
+    let cfg = SessionConfig.default()
+
+    // Default SessionStore.None no-op layer
+    provide { SessionStore.None } {
+        let req_none = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: pulse_session=abc\r\n\r\n")
+        let ctx_none = context_new_inline(move req_none, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        let loaded = session_load_store(cfg, ctx_none, 100, "fb")
+        assert loaded.id == "fb"
+        let s0 = SessionData.new("abc", 100, 300)
+        let _ = session_save_store(cfg, move s0, Response.text(200u16, "ok"), "old-abc")
+    }
+
+    // Thread-safe MemorySessionStore lifecycle: save -> load -> rotate -> destroy
+    provide { MemorySessionStore() } {
+        let s = SessionData.new("sess-1", 1000, 600)
+        s.set("cart", "3")
+        let res1 = session_save_store(cfg, move s, Response.text(200u16, "saved"))
+        let sc1 = res1.header("Set-Cookie") ?? ""
+        assert sc1.starts_with("pulse_session=sess-1")
+
+        let req2 = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: pulse_session=sess-1\r\n\r\n")
+        let ctx2 = context_new_inline(move req2, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        let loaded = session_load_store(cfg, ctx2, 1100)
+        assert loaded.id == "sess-1"
+        assert loaded.get("cart") == .Some("3")
+
+        // Unmodified save is no-op
+        let noop = session_save_store(cfg, loaded.clone(), Response.text(200u16, "noop"))
+        assert noop.header("Set-Cookie") == .None
+
+        // Rotate ID invalidates previous entry
+        loaded.regenerate_id("sess-2")
+        let res2 = session_save_store(cfg, move loaded, Response.text(200u16, "rotated"), "sess-1")
+        assert (res2.header("Set-Cookie") ?? "").starts_with("pulse_session=sess-2")
+
+        // Old ID no longer resolves
+        let old_check = session_load_store(cfg, ctx2, 1100, "fresh")
+        assert old_check.id == "fresh"
+
+        // New ID resolves and expires after TTL
+        let req3 = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: pulse_session=sess-2\r\n\r\n")
+        let ctx3 = context_new_inline(move req3, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        let active = session_load_store(cfg, ctx3, 1200)
+        assert active.id == "sess-2"
+        assert active.get("cart") == .Some("3")
+        let exp = session_load_store(cfg, ctx3, 2000, "expired")
+        assert exp.id == "expired"
+
+        // Destroy removes entry and clears cookie
+        active.destroy()
+        let bye = session_save_store(cfg, move active, Response.text(200u16, "bye"))
+        assert (bye.header("Set-Cookie") ?? "").contains("Max-Age=0")
+        assert session_load_store(cfg, ctx3, 1200, "gone").id == "gone"
+    }
+}
+
+test "rate limiter X-RateLimit-Reset and distributed RateLimitStore service" {
+    let cfg_default = RateLimitConfig.new(2u64, 4u64)
+    let cfg_keyed = cfg_default.with_key_extractor(rl_custom_key)
+
+    // Default RateLimitStore.None allows requests
+    provide { RateLimitStore.None } {
+        let req = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let ctx = context_new_inline(move req, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        let dec = rate_limit_check_store(RateLimitConfig.new(5u64, 10u64), ctx)
+        assert dec is RateLimitDecision.Allowed { remaining: 9u64, limit: 10u64, reset_secs: 0u64 }
+    }
+
+    // Custom RateLimitStore layer + X-RateLimit-Reset header (empty & non-empty response headers)
+    provide { FixedRateLimitStore } {
+        let req_ok = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nX-Client: good\r\n\r\n")
+        let ctx_ok = context_new_inline(move req_ok, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        let dec_ok = rate_limit_check_store(cfg_keyed, ctx_ok)
+        let r1 = rate_limit_apply_headers(dec_ok, Response.text(200u16, "ok"))
+        assert r1.header("X-RateLimit-Limit") == .Some("4")
+        assert r1.header("X-RateLimit-Remaining") == .Some("3")
+        assert r1.header("X-RateLimit-Reset") == .Some("15")
+
+        let r2 = rate_limit_apply_headers(dec_ok, Response.text(200u16, "ok").with_header("X-Other", "1"))
+        assert r2.header("X-RateLimit-Reset") == .Some("15")
+
+        let req_bad = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nX-Client: blocked\r\n\r\n")
+        let ctx_bad = context_new_inline(move req_bad, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        let dec_bad = rate_limit_check_store(cfg_keyed, ctx_bad)
+        assert dec_bad is RateLimitDecision.Denied { retry_after_secs: 42u64, limit: 4u64 }
+    }
+
+    // Pipeline fast-append X-RateLimit-Reset header
+    let app = App.new()
+    let _ = app.use_rate_limit(RateLimitConfig.new(1u64, 3u64))
+    let _ = app.get("/rl", cache_post_handler)?
+    let ta = test_app(move app)
+    let hit = ta.send(TestRequest.get("/rl"))?
+    assert hit.status() == 200u16
+    assert hit.header("X-RateLimit-Reset") == .Some("1")
+}
+
+test "response cache middleware hit miss bypass eviction and CacheStore.None" {
+    let default_cc = CacheConfig.default()
+    assert default_cc.ttl_ms == 60_000u64
+
+    // Direct ResponseCacheTable unit test: put, hit, overwrite, TTL expiry, ring eviction, clear
+    let table = ResponseCacheTable.new(CacheConfig {
+        ttl_ms: 100u64,
+        max_entries: 2u64,
+        max_body_bytes: 1024u64,
+        slab_bytes: 2048u64,
+    })
+    table.put_at("k1", Response.text(200u16, "v1").with_header("X-Tag", "a"), 1_000_000_000u64)
+    let h1 = table.get_at("k1", 1_050_000_000u64)
+    assert h1 is .Some(_)
+    if h1 is .Some(resp1) {
+        assert resp1.header("X-Cache") == .Some("HIT")
+        assert resp1.header("X-Tag") == .Some("a")
+    }
+    // Expired lookup misses
+    assert table.get_at("k1", 1_200_000_000u64) is .None
+
+    // Overwrite existing key + Bytes body + empty body + ring eviction
+    table.put_at("k1", Response.blob(200u16, "application/octet-stream", [1u8, 2u8, 3u8]), 2_000_000_000u64)
+    table.put_at("k2", Response.no_content(), 2_000_000_000u64)
+    table.put_at("k3", Response.text(200u16, "evicts-k1"), 2_000_000_000u64)
+    assert table.get_at("k3", 2_010_000_000u64) is .Some(_)
+    table.clear()
+    assert table.get_at("k3", 2_010_000_000u64) is .None
+
+    // CacheStore.None default layer
+    provide { CacheStore.None } {
+        assert CacheStore.get("missing") is .None
+        CacheStore.put("k", CachedResponse { status: 200u16, content_type: "text/plain", headers: "", body: [], expires_ns: 0u64 })
+        CacheStore.invalidate("k")
+    }
+
+    // End-to-end middleware integration via App.use_response_cache
+    let app = App.new()
+    let _ = app.use_response_cache(CacheConfig.with_ttl(5_000u64, 16u64))
+    let _ = app.get("/items", cache_counter_handler)?
+    let _ = app.get("/private", cache_private_handler)?
+    let _ = app.get("/cookie", cache_cookie_handler)?
+    let _ = app.get("/created", cache_created_handler)?
+    let _ = app.post("/items", cache_post_handler)?
+    let ta = test_app(move app)
+
+    let r1 = ta.send(TestRequest.get("/items?v=1"))?
+    assert r1.status() == 200u16
+    assert r1.text()? == "cached:1"
+    assert r1.header("X-Cache") == .Some("MISS")
+
+    let r2 = ta.send(TestRequest.get("/items?v=1"))?
+    assert r2.status() == 200u16
+    assert r2.text()? == "cached:1"
+    assert r2.header("X-Cache") == .Some("HIT")
+
+    // Cache-Control: no-cache bypasses cache
+    let r_bypass = ta.send(TestRequest.get("/items?v=1").header("Cache-Control", "no-cache"))?
+    assert r_bypass.status() == 200u16
+    assert r_bypass.header("X-Cache") == .None
+
+    // Non-cacheable responses (private/no-store, Set-Cookie, non-200, POST)
+    assert ta.send(TestRequest.get("/private"))?.header("X-Cache") == .None
+    assert ta.send(TestRequest.get("/cookie"))?.header("X-Cache") == .None
+    assert ta.send(TestRequest.get("/created"))?.header("X-Cache") == .None
+    assert ta.send(TestRequest.post("/items"))?.header("X-Cache") == .None
+}
+
+test "static bundle RFC 9110 byte Range 206 Partial Content and 416 handling" {
+    assert parse_byte_range("bytes=0-4", 10u64) == ByteRangeOutcome.Partial { start: 0u64, end: 4u64 }
+    assert parse_byte_range("bytes=6-", 10u64) == ByteRangeOutcome.Partial { start: 6u64, end: 9u64 }
+    assert parse_byte_range("bytes=-4", 10u64) == ByteRangeOutcome.Partial { start: 6u64, end: 9u64 }
+    assert parse_byte_range("bytes=2-999", 10u64) == ByteRangeOutcome.Partial { start: 2u64, end: 9u64 }
+    assert parse_byte_range("bytes=10-20", 10u64) == ByteRangeOutcome.Unsatisfiable
+    assert parse_byte_range("bytes=-0", 10u64) == ByteRangeOutcome.Unsatisfiable
+    assert parse_byte_range("bytes=0-1", 0u64) == ByteRangeOutcome.Unsatisfiable
+    assert parse_byte_range("items=0-1", 10u64) == ByteRangeOutcome.Ignore
+    assert parse_byte_range("bytes=0-1, 2-3", 10u64) == ByteRangeOutcome.Ignore
+    assert parse_byte_range("bytes=5-2", 10u64) == ByteRangeOutcome.Ignore
+    assert parse_byte_range("bytes=abc-def", 10u64) == ByteRangeOutcome.Ignore
+    assert parse_byte_range("bytes=-", 10u64) == ByteRangeOutcome.Ignore
+
+    let bundle = StaticAssetBundle.new()
+    bundle.add_bytes("hello.txt", "text/plain", std.bytes.of_str("0123456789abcdef"))
+    let app = App.new()
+    app.mount_static_assets("/assets", move bundle)?
+    let ta = test_app(move app)
+
+    let full = ta.send(TestRequest.get("/assets/hello.txt"))?
+    assert full.status() == 200u16
+    assert full.header("Accept-Ranges") == .Some("bytes")
+    assert full.text()? == "0123456789abcdef"
+
+    let p1 = ta.send(TestRequest.get("/assets/hello.txt").header("Range", "bytes=0-3"))?
+    assert p1.status() == 206u16
+    assert p1.header("Content-Range") == .Some("bytes 0-3/16")
+    assert p1.text()? == "0123"
+
+    let p2 = ta.send(TestRequest.get("/assets/hello.txt").header("Range", "bytes=-4"))?
+    assert p2.status() == 206u16
+    assert p2.header("Content-Range") == .Some("bytes 12-15/16")
+    assert p2.text()? == "cdef"
+
+    let bad = ta.send(TestRequest.get("/assets/hello.txt").header("Range", "bytes=100-200"))?
+    assert bad.status() == 416u16
+    assert bad.header("Content-Range") == .Some("bytes */16")
+    assert bad.text()? == ""
+
+    // Wire-level PulseHandler Range fast path
+    let b2 = StaticAssetBundle.new()
+    b2.add_bytes("vid.bin", "application/octet-stream", std.bytes.of_str("abcdefghij"))
+    let app2 = App.new()
+    app2.mount_static_assets("/media", move b2)?
+    let h = app2.into_handler()
+    let raw_req = "GET /media/vid.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\n\r\n"
+    let rx = std.bytes.Bytes.with_capacity(raw_req.len())
+    rx.push_str(raw_req)
+    let consumed: u64 = 0u64
+    let w = match http.next_request(rx.view_of(), mut consumed, 4096u64) {
+        .Whole { req: wr } => wr,
+        _ => { assert false; return () },
+    }
+    let date: [u8; 37] = match try std.time.parse_rfc3339("1970-01-01T00:00:00Z") {
+        .Ok(ts) => http.date_header(ts),
+        .Err(_) => [0; 37],
+    }
+    let tx = std.bytes.Bytes.new()
+    http.Handler.handle(mut h, w, rx.view_of(), date, false, mut tx)
+    let wire_str = tx.to_str()?
+    assert wire_str.starts_with("HTTP/1.1 206 ")
+    assert wire_str.contains("Content-Range: bytes 2-5/10\r\n")
+    assert wire_str.ends_with("cdef")
+}

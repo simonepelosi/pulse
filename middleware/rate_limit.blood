@@ -3,7 +3,7 @@ namespace pulse
 /// Result of a single token-bucket rate-limit check.
 @derive(Copy, Eq, Show)
 pub enum RateLimitDecision {
-    Allowed { remaining: u64, limit: u64 }
+    Allowed { remaining: u64, limit: u64, reset_secs: u64 = 0u64 }
     Denied { retry_after_secs: u64, limit: u64 }
 }
 
@@ -227,9 +227,19 @@ pub fn RateLimitTable.check_at(
         )
         if claimed {
             states[target_idx].store(pack_bucket(now_ms, initial_rem), std.sync.Ordering.Release)
+            let def_m = cap_milli - initial_rem
+            let r_ms = if def_m == 0u64 {
+                0u64
+            } else if rate >= def_m {
+                1u64
+            } else {
+                1u64 + (def_m - 1u64) / rate
+            }
+            let r_s = if def_m == 0u64 { 0u64 } else { (r_ms + 999u64) / 1000u64 }
             return RateLimitDecision.Allowed {
                 remaining: initial_rem / MILLI_PER_TOKEN,
                 limit: eff_burst,
+                reset_secs: r_s,
             }
         }
         // Lost claim race: if another thread claimed the same tag, fall through to CAS loop below.
@@ -237,6 +247,7 @@ pub fn RateLimitTable.check_at(
             return RateLimitDecision.Allowed {
                 remaining: initial_rem / MILLI_PER_TOKEN,
                 limit: eff_burst,
+                reset_secs: 1u64,
             }
         }
     }
@@ -264,9 +275,19 @@ pub fn RateLimitTable.check_at(
                 std.sync.Ordering.Acquire,
             )
             if swapped {
+                let def_m = cap_milli - next_milli
+                let r_ms = if def_m == 0u64 {
+                    0u64
+                } else if rate >= def_m {
+                    1u64
+                } else {
+                    1u64 + (def_m - 1u64) / rate
+                }
+                let r_s = if def_m == 0u64 { 0u64 } else { (r_ms + 999u64) / 1000u64 }
                 return RateLimitDecision.Allowed {
                     remaining: next_milli / MILLI_PER_TOKEN,
                     limit: eff_burst,
+                    reset_secs: r_s,
                 }
             }
         } else {
@@ -301,19 +322,61 @@ pub fn rate_limit_check(
     tables[idx].check_at(cfg, key, std.perf.now_ns())
 }
 
-/// Applies `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers to an allowed response.
+/// Pluggable distributed rate-limit store service (e.g. Redis sliding-window or token-bucket).
+pub shareable service RateLimitStore default RateLimitStore.None {
+    fn check(key: str, limit: u64, rate_per_sec: u64) -> RateLimitDecision from {}
+}
+
+/// Default fail-open `RateLimitStore` layer allowing requests up to `limit`.
+pub layer RateLimitStore.None: RateLimitStore {
+    fn check(_key: str, limit: u64, _rate_per_sec: u64) -> RateLimitDecision {
+        RateLimitDecision.Allowed {
+            remaining: if limit > 0u64 { limit - 1u64 } else { 0u64 },
+            limit,
+            reset_secs: 0u64,
+        }
+    }
+}
+
+/// Checks rate limit for request `c` against a caller-provided distributed `RateLimitStore` layer.
+pub fn rate_limit_check_store(
+    cfg: RateLimitConfig,
+    c: Context,
+) -> RateLimitDecision needs { RateLimitStore } {
+    let key = match cfg.key_extractor {
+        .Some(extract) => extract(c).clone(),
+        .None => c.real_ip(),
+    }
+    RateLimitStore.check(key, cfg.burst, cfg.rate_per_sec)
+}
+
+/// Applies `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and optional `X-RateLimit-Reset` headers
+/// to an allowed response.
 pub fn rate_limit_apply_headers(dec: RateLimitDecision, move res: Response) -> Response {
     match dec {
-        .Allowed { remaining, limit } => {
+        .Allowed { remaining, limit, reset_secs } => {
             if res.raw.headers.is_empty() {
+                if reset_secs > 0u64 {
+                    return response_with_prevalidated_headers(
+                        move res,
+                        "X-RateLimit-Limit: $limit\r\nX-RateLimit-Remaining: $remaining\r\nX-RateLimit-Reset: $reset_secs\r\n",
+                    )
+                }
                 return response_with_prevalidated_headers(move res, "X-RateLimit-Limit: $limit\r\nX-RateLimit-Remaining: $remaining\r\n")
             }
             let s_lim: str = ""
             std.text.push_u64(mut s_lim, limit)
             let s_rem: str = ""
             std.text.push_u64(mut s_rem, remaining)
-            res.with_header("X-RateLimit-Limit", s_lim)
+            let updated = res.with_header("X-RateLimit-Limit", s_lim)
                 .with_header("X-RateLimit-Remaining", s_rem)
+            if reset_secs > 0u64 {
+                let s_rst: str = ""
+                std.text.push_u64(mut s_rst, reset_secs)
+                updated.with_header("X-RateLimit-Reset", s_rst)
+            } else {
+                updated
+            }
         },
         .Denied { .. } => res,
     }
@@ -326,16 +389,21 @@ priv fn rate_limit_apply_headers_compiled(
     move res: Response,
 ) -> Response {
     match dec {
-        .Allowed { remaining, limit } => {
+        .Allowed { remaining, limit, reset_secs } => {
             if fast_append && !comp.limit_header_line.is_empty() {
                 let raw = res.raw
                 raw.headers.push(comp.limit_header_line)
                 raw.headers.push("X-RateLimit-Remaining: ")
                 std.text.push_u64(mut raw.headers, remaining)
                 raw.headers.push("\r\n")
+                if reset_secs > 0u64 {
+                    raw.headers.push("X-RateLimit-Reset: ")
+                    std.text.push_u64(mut raw.headers, reset_secs)
+                    raw.headers.push("\r\n")
+                }
                 return Response { raw: move raw }
             }
-            rate_limit_apply_headers(RateLimitDecision.Allowed { remaining, limit }, move res)
+            rate_limit_apply_headers(RateLimitDecision.Allowed { remaining, limit, reset_secs }, move res)
         },
         .Denied { .. } => res,
     }

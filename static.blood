@@ -167,7 +167,7 @@ pub fn StaticAssetBundle.add_bytes(
         .None
     }
 
-    let base_hdrs = "ETag: $etag\r\nX-Content-Type-Options: nosniff\r\nVary: Accept-Encoding\r\n"
+    let base_hdrs = "ETag: $etag\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nVary: Accept-Encoding\r\n"
     let h304 = "ETag: $etag\r\nVary: Accept-Encoding\r\n"
     if !b.cache_control.is_empty() {
         let cc_line = Response.no_content(200u16).with_added_header("Cache-Control", b.cache_control).raw.headers
@@ -241,6 +241,75 @@ priv fn StaticAssetBundle.find_entry_idx(b: StaticAssetBundle, rel_path: str) ->
     .None
 }
 
+/// Parsed single HTTP `Range: bytes=...` outcome per RFC 9110 §14.1.2.
+@derive(Copy, Eq, Show)
+pub enum ByteRangeOutcome {
+    /// Range header absent, malformed, or multi-range -> ignore and serve full `200 OK`.
+    Ignore
+    /// Inclusive byte bounds `[start, end]` valid within total length -> serve `206 Partial Content`.
+    Partial { start: u64, end: u64 }
+    /// Byte range falls outside total length -> serve `416 Range Not Satisfiable`.
+    Unsatisfiable
+}
+
+/// Parses a single RFC 9110 `Range: bytes=start-end` / `bytes=start-` / `bytes=-suffix` header.
+pub fn parse_byte_range(range_hdr: str, total_len: u64) -> ByteRangeOutcome {
+    let trimmed = range_hdr.trim()
+    if !trimmed.starts_with("bytes=") {
+        return ByteRangeOutcome.Ignore
+    }
+    let raw: [u8] = trimmed
+    let spec = std.text.from_utf8_lossy(raw[6..raw.len()]).trim()
+    if spec.is_empty() || spec.contains(",") {
+        return ByteRangeOutcome.Ignore
+    }
+    let sbytes: [u8] = spec
+    let dash = std.bytes.find_byte(sbytes, 0u64, sbytes.len(), '-')
+    if dash >= sbytes.len() {
+        return ByteRangeOutcome.Ignore
+    }
+    if total_len == 0u64 {
+        return ByteRangeOutcome.Unsatisfiable
+    }
+    let left = std.text.from_utf8_lossy(sbytes[0..dash]).trim()
+    let right = std.text.from_utf8_lossy(sbytes[(dash + 1u64)..sbytes.len()]).trim()
+
+    if left.is_empty() {
+        if right.is_empty() {
+            return ByteRangeOutcome.Ignore
+        }
+        let suffix_opt: Option<u64> = try std.num.parse_u64(right)
+        let .Some(suffix) = suffix_opt else {
+            return ByteRangeOutcome.Ignore
+        }
+        if suffix == 0u64 {
+            return ByteRangeOutcome.Unsatisfiable
+        }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return ByteRangeOutcome.Partial { start, end: total_len - 1u64 }
+    }
+
+    let start_opt: Option<u64> = try std.num.parse_u64(left)
+    let .Some(start) = start_opt else {
+        return ByteRangeOutcome.Ignore
+    }
+    if start >= total_len {
+        return ByteRangeOutcome.Unsatisfiable
+    }
+    if right.is_empty() {
+        return ByteRangeOutcome.Partial { start, end: total_len - 1u64 }
+    }
+    let end_opt: Option<u64> = try std.num.parse_u64(right)
+    let .Some(end_raw) = end_opt else {
+        return ByteRangeOutcome.Ignore
+    }
+    if end_raw < start {
+        return ByteRangeOutcome.Ignore
+    }
+    let end = if end_raw >= total_len { total_len - 1u64 } else { end_raw }
+    ByteRangeOutcome.Partial { start, end }
+}
+
 /// Zero-Context static bundle lookup & response builder used by both `StaticAssetBundle.serve`
 /// and `PulseHandler`'s wire-level fast path (avoiding `Context`/`http.Request` allocation).
 priv fn static_bundle_serve_parts(
@@ -249,6 +318,7 @@ priv fn static_bundle_serve_parts(
     rel_path: str,
     if_none_match: Option<str>,
     accept_encoding: Option<str>,
+    range_hdr: Option<str> = .None,
 ) -> Result<Response, HttpError> {
     if !(method is http.Method.Get | http.Method.Head) {
         return .Err(HttpError.method_not_allowed("GET, HEAD"))
@@ -268,11 +338,52 @@ priv fn static_bundle_serve_parts(
         }
     }
 
+    let is_head = method is http.Method.Head
+    if !is_head {
+        if range_hdr is .Some(rh) {
+            let total_len = b.entries[idx].raw.len()
+            match parse_byte_range(rh, total_len) {
+                .Partial { start, end } => {
+                    let count = (end - start) + 1u64
+                    let slice = Vec.with_capacity<u8>(count)
+                    for k in start..(end + 1u64) {
+                        slice.push(b.entries[idx].raw[k])
+                    }
+                    let hdrs = b.entries[idx].headers_raw.clone()
+                    hdrs.push("Content-Range: bytes ")
+                    std.text.push_u64(mut hdrs, start)
+                    hdrs.push("-")
+                    std.text.push_u64(mut hdrs, end)
+                    hdrs.push("/")
+                    std.text.push_u64(mut hdrs, total_len)
+                    hdrs.push("\r\n")
+                    return .Ok(Response.from_raw(http.Response {
+                        status: 206u16,
+                        content_type: b.entries[idx].content_type.clone(),
+                        headers: move hdrs,
+                        body: http.Body.Bytes(move slice),
+                    }))
+                },
+                .Unsatisfiable => {
+                    let hdrs: str = "Content-Range: bytes */"
+                    std.text.push_u64(mut hdrs, total_len)
+                    hdrs.push("\r\n")
+                    return .Ok(Response.from_raw(http.Response {
+                        status: 416u16,
+                        content_type: "",
+                        headers: move hdrs,
+                        body: http.Body.Empty,
+                    }))
+                },
+                .Ignore => {},
+            }
+        }
+    }
+
     let enc = match accept_encoding {
         .Some(ae) => negotiate_encoding(CompressConfig.default(), ae),
         .None => ContentEncoding.Identity,
     }
-    let is_head = method is http.Method.Head
 
     // Select pre-compressed variant by reference (avoiding copying unused variants)
     let use_zstd = (enc is .Zstd) && (b.entries[idx].zstd is .Some(_))
@@ -332,5 +443,12 @@ priv fn static_bundle_serve_parts(
 /// Serves one request from `b` for relative path `rel_path`, supporting `If-None-Match` (`304`),
 /// zero-CPU pre-compressed `zstd`/`gzip` selection, `HEAD`, `Cache-Control`, and `X-Content-Type-Options`.
 pub fn StaticAssetBundle.serve(b: StaticAssetBundle, c: Context, rel_path: str) -> Result<Response, HttpError> {
-    static_bundle_serve_parts(b, c.method(), rel_path, c.header("If-None-Match"), c.header("Accept-Encoding"))
+    static_bundle_serve_parts(
+        b,
+        c.method(),
+        rel_path,
+        c.header("If-None-Match"),
+        c.header("Accept-Encoding"),
+        c.header("Range"),
+    )
 }

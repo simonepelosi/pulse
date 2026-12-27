@@ -1,0 +1,436 @@
+namespace pulse
+
+// ============================================================================
+// HTTP Response Caching Middleware (`middleware/cache.blood`)
+//
+// Affine, thread-safe, bounded atomic circular-slab response cache + pluggable
+// `CacheStore` service. Caches safe `GET`/`HEAD` 200 OK responses honoring
+// `Cache-Control: no-store`, `no-cache`, `private`, `Set-Cookie`,
+// `Vary: Accept-Encoding`, TTL expiration, and `X-Cache: HIT | MISS`.
+// ============================================================================
+
+/// Configuration for `ResponseCache` HTTP response caching middleware.
+@derive(Copy)
+pub struct CacheConfig {
+    /// Cache entry time-to-live in milliseconds (default: 60,000 ms).
+    pub ttl_ms: u64 = 60_000u64
+    /// Maximum entry slots kept in the bounded ring cache (default: 128).
+    pub max_entries: u64 = 128u64
+    /// Responses larger than this byte cap are bypassed without caching (default: 32 KiB).
+    pub max_body_bytes: u64 = 32_768u64
+    /// Fixed circular byte slab capacity (default: 256 KiB; guarantees strict OOM-safe memory cap).
+    pub slab_bytes: u64 = 262_144u64
+    /// Honors incoming `Cache-Control: no-cache` / `no-store` to bypass cache lookup.
+    pub respect_request_no_cache: bool = true
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `CacheConfig` (60s TTL, 128 max entries, 32 KiB max body, 256 KiB fixed ring slab).
+pub fn CacheConfig.default() -> CacheConfig {
+    CacheConfig {}
+}
+
+/// Builds a `CacheConfig` with custom TTL in milliseconds and max entry capacity.
+pub fn CacheConfig.with_ttl(ttl_ms: u64, max_entries: u64 = 128u64) -> CacheConfig {
+    CacheConfig { ttl_ms, max_entries }
+}
+
+/// Cached HTTP response entry for `CacheStore` external cache implementations.
+pub struct CachedResponse {
+    pub status: u16
+    pub content_type: str
+    pub headers: str
+    pub body: Vec<u8>
+    pub expires_ns: u64
+}
+
+priv const CACHE_SLOT_STRIDE: u64 = 5u64
+priv const CACHE_REC_HEADER_LEN: u64 = 16u64
+
+/// Affine, thread-safe, bounded atomic circular-slab HTTP response cache owned by `App`.
+pub struct ResponseCacheTable {
+    priv cfg: CacheConfig
+    priv lock: std.sync.Atomic<u64>
+    priv write_pos: std.sync.Atomic<u64>
+    priv slot_cursor: std.sync.Atomic<u64>
+    priv max_slots: u64
+    priv slab_words: u64
+    priv slot_meta: Vec<std.sync.Atomic<u64>>
+    priv slab: Vec<std.sync.Atomic<u64>>
+}
+
+/// Allocates a new `ResponseCacheTable` with fixed slot table and circular byte slab sized from `cfg`.
+pub fn ResponseCacheTable.new(cfg: CacheConfig) -> ResponseCacheTable {
+    let eff_slots = if cfg.max_entries == 0u64 { 1u64 } else { cfg.max_entries }
+    let eff_slab = if cfg.slab_bytes < 1024u64 { 1024u64 } else { cfg.slab_bytes }
+    let slab_words = (eff_slab + 7u64) / 8u64
+    let meta_len = eff_slots * CACHE_SLOT_STRIDE
+    let slot_meta = Vec.with_capacity<std.sync.Atomic<u64>>(meta_len)
+    for _ in 0u64..meta_len {
+        slot_meta.push(std.sync.Atomic.new<u64>(0u64))
+    }
+    let slab = Vec.with_capacity<std.sync.Atomic<u64>>(slab_words)
+    for _ in 0u64..slab_words {
+        slab.push(std.sync.Atomic.new<u64>(0u64))
+    }
+    ResponseCacheTable {
+        cfg,
+        lock: std.sync.Atomic.new<u64>(0u64),
+        write_pos: std.sync.Atomic.new<u64>(0u64),
+        slot_cursor: std.sync.Atomic.new<u64>(0u64),
+        max_slots: eff_slots,
+        slab_words,
+        slot_meta: move slot_meta,
+        slab: move slab,
+    }
+}
+
+priv struct CompiledCache {
+    cfg: CacheConfig
+    table_idx: u32
+}
+
+@overflow(wrap)
+priv fn cache_fnv1a(s: str) -> u64 {
+    let raw: [u8] = s
+    let h: u64 = 0xcbf29ce484222325u64
+    for b in raw {
+        h = (h ^ b.to_u64()) * 0x100000001b3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn cache_spin_lock(lock: std.sync.Atomic<u64>) {
+    while true {
+        let (_, ok) = lock.compare_exchange(
+            0u64,
+            1u64,
+            std.sync.Ordering.Acquire,
+            std.sync.Ordering.Relaxed,
+        )
+        if ok {
+            return
+        }
+    }
+}
+
+priv fn cache_spin_unlock(lock: std.sync.Atomic<u64>) {
+    lock.store(0u64, std.sync.Ordering.Release)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn slab_write_aligned(slab: [std.sync.Atomic<u64>], start_word: u64, data: [u8]) {
+    let nwords = slab.len()
+    let total = data.len()
+    let wcount = (total + 7u64) / 8u64
+    for w in 0u64..wcount {
+        let base = w * 8u64
+        let word: u64 = 0u64
+        for j in 0u64..8u64 {
+            if base + j < total {
+                word = word | (data[base + j].to_u64() << (j * 8u64))
+            }
+        }
+        slab[(start_word + w) % nwords].store(word, std.sync.Ordering.Relaxed)
+    }
+}
+
+priv fn slab_read_bytes(slab: [std.sync.Atomic<u64>], start_word: u64, byte_len: u64) -> Vec<u8> {
+    let nwords = slab.len()
+    let out = Vec.with_capacity<u8>(byte_len)
+    let wcount = (byte_len + 7u64) / 8u64
+    for w in 0u64..wcount {
+        let word = slab[(start_word + w) % nwords].load(std.sync.Ordering.Relaxed)
+        let base = w * 8u64
+        for j in 0u64..8u64 {
+            if base + j < byte_len {
+                out.push(((word >> (j * 8u64)) & 0xFFu64).to_u8())
+            }
+        }
+    }
+    out
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cache_key_for(c: Context) -> str {
+    let method_s = method_name(c.method())
+    let p = c.path()
+    let qb = c.query_bytes()
+    let ae = c.header("Accept-Encoding") ?? ""
+    if qb.len() == 0u64 {
+        "$method_s:$p|$ae"
+    } else {
+        let qs = std.text.from_utf8_lossy(qb)
+        "$method_s:$p?$qs|$ae"
+    }
+}
+
+priv fn header_has_cache_directive(cc: str, directive: str) -> bool {
+    let raw: [u8] = cc
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let comma = std.bytes.find_byte(raw, pos, n, ',')
+        let token = std.text.from_utf8_slice(raw[pos..comma]) ?? ""
+        let trimmed = token.trim()
+        if trimmed.eq_ignore_ascii_case(directive) {
+            return true
+        }
+        if comma >= n {
+            break
+        }
+        pos = comma + 1u64
+    }
+    false
+}
+
+priv fn request_allows_cache(cfg: CacheConfig, c: Context) -> bool {
+    if !(c.method() is http.Method.Get | http.Method.Head) {
+        return false
+    }
+    if cfg.respect_request_no_cache {
+        if c.header("Cache-Control") is .Some(cc) {
+            if header_has_cache_directive(cc, "no-store") || header_has_cache_directive(cc, "no-cache") {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn response_is_cacheable(cfg: CacheConfig, resp: Response) -> bool {
+    if resp.status() != 200u16 {
+        return false
+    }
+    if resp.header("Set-Cookie") is .Some(_) {
+        return false
+    }
+    if resp.header("Cache-Control") is .Some(cc) {
+        if header_has_cache_directive(cc, "no-store")
+            || header_has_cache_directive(cc, "private")
+            || header_has_cache_directive(cc, "no-cache")
+        {
+            return false
+        }
+    }
+    let blen: u64 = match resp.raw.body {
+        .Empty => 0u64,
+        .Text(s) => s.len(),
+        .Bytes(b) => b.len(),
+        .SizedEmpty(n) => n,
+    }
+    blen <= cfg.max_body_bytes
+}
+
+/// Looks up `key` in `t` at monotonic timestamp `now_ns`, returning a cached `Response` (`X-Cache: HIT`) on hit.
+pub fn ResponseCacheTable.get_at(t: ResponseCacheTable, key: str, now_ns: u64) -> Option<Response> {
+    let h = cache_fnv1a(key)
+    let key_bytes: [u8] = key
+    let slab_cap = t.slab_words * 8u64
+    let meta = t.slot_meta.view_of()
+    let slab = t.slab.view_of()
+
+    cache_spin_lock(t.lock)
+    let wp = t.write_pos.load(std.sync.Ordering.Relaxed)
+    let found: Option<Response> = .None
+
+    for i in 0u64..t.max_slots {
+        let base = i * CACHE_SLOT_STRIDE
+        if meta[base].load(std.sync.Ordering.Relaxed) != h {
+            continue
+        }
+        let exp = meta[base + 1u64].load(std.sync.Ordering.Relaxed)
+        let off = meta[base + 2u64].load(std.sync.Ordering.Relaxed)
+        let rlen = meta[base + 3u64].load(std.sync.Ordering.Relaxed)
+        let status_u64 = meta[base + 4u64].load(std.sync.Ordering.Relaxed)
+        if now_ns > exp || wp < off || (wp - off) > slab_cap || rlen < CACHE_REC_HEADER_LEN || rlen > slab_cap {
+            continue
+        }
+        let start_word = (off / 8u64) % t.slab_words
+        let rec = slab_read_bytes(slab, start_word, rlen)
+        let rview = rec.view_of()
+        let klen = read_u32_le(rview, 0u64).to_u64()
+        let ctlen = read_u32_le(rview, 4u64).to_u64()
+        let hlen = read_u32_le(rview, 8u64).to_u64()
+        let blen = read_u32_le(rview, 12u64).to_u64()
+        if CACHE_REC_HEADER_LEN + klen + ctlen + hlen + blen != rlen {
+            continue
+        }
+        let k_end = CACHE_REC_HEADER_LEN + klen
+        if !bytes_slice_eq(rview[CACHE_REC_HEADER_LEN..k_end], key_bytes) {
+            continue
+        }
+        let ct_end = k_end + ctlen
+        let h_end = ct_end + hlen
+        let b_end = h_end + blen
+        let ct_str = std.text.from_utf8_lossy(rview[k_end..ct_end])
+        let hdr_str = std.text.from_utf8_lossy(rview[ct_end..h_end])
+        let body_vec = Vec.with_capacity<u8>(blen)
+        for bi in h_end..b_end {
+            body_vec.push(rview[bi])
+        }
+        let resp = Response.from_raw(http.Response {
+            status: status_u64.to_u16(),
+            content_type: move ct_str,
+            headers: move hdr_str,
+            body: if body_vec.is_empty() { http.Body.Empty } else { http.Body.Bytes(move body_vec) },
+        }).with_header("X-Cache", "HIT")
+        found = .Some(move resp)
+        break
+    }
+
+    cache_spin_unlock(t.lock)
+    found
+}
+
+/// Inserts or updates `key` in `t` with TTL from `now_ns`, automatically evicting old entries on ring wrap.
+pub fn ResponseCacheTable.put_at(t: ResponseCacheTable, key: str, resp: Response, now_ns: u64) {
+    let key_b: [u8] = key
+    let ct_b: [u8] = resp.raw.content_type
+    let hdr_b: [u8] = resp.raw.headers
+    let body_b: Vec<u8> = match resp.raw.body {
+        .Empty | .SizedEmpty(_) => [],
+        .Text(s) => {
+            let sb: [u8] = s
+            let out = Vec.with_capacity<u8>(sb.len())
+            for b in sb {
+                out.push(b)
+            }
+            out
+        },
+        .Bytes(b) => b.clone(),
+    }
+
+    let total_len = CACHE_REC_HEADER_LEN + key_b.len() + ct_b.len() + hdr_b.len() + body_b.len()
+    let aligned_len = ((total_len + 7u64) / 8u64) * 8u64
+    let slab_cap = t.slab_words * 8u64
+    if aligned_len > slab_cap {
+        return
+    }
+
+    let rec = Vec.with_capacity<u8>(total_len)
+    push_u32_le(mut rec, key_b.len().to_u32())
+    push_u32_le(mut rec, ct_b.len().to_u32())
+    push_u32_le(mut rec, hdr_b.len().to_u32())
+    push_u32_le(mut rec, body_b.len().to_u32())
+    for b in key_b { rec.push(b) }
+    for b in ct_b { rec.push(b) }
+    for b in hdr_b { rec.push(b) }
+    for b in body_b.view_of() { rec.push(b) }
+
+    let h = cache_fnv1a(key)
+    let exp = now_ns + (t.cfg.ttl_ms * 1_000_000u64)
+    let meta = t.slot_meta.view_of()
+    let slab = t.slab.view_of()
+
+    cache_spin_lock(t.lock)
+    let wp = t.write_pos.load(std.sync.Ordering.Relaxed)
+    let start_word = (wp / 8u64) % t.slab_words
+    slab_write_aligned(slab, start_word, rec.view_of())
+    t.write_pos.store(wp + aligned_len, std.sync.Ordering.Relaxed)
+
+    // Reuse slot if hash already present, otherwise advance FIFO ring cursor
+    let target: u64 = t.max_slots
+    for i in 0u64..t.max_slots {
+        if meta[i * CACHE_SLOT_STRIDE].load(std.sync.Ordering.Relaxed) == h {
+            target = i
+            break
+        }
+    }
+    if target >= t.max_slots {
+        let cur = t.slot_cursor.load(std.sync.Ordering.Relaxed)
+        target = cur % t.max_slots
+        t.slot_cursor.store(cur + 1u64, std.sync.Ordering.Relaxed)
+    }
+    let base = target * CACHE_SLOT_STRIDE
+    meta[base].store(h, std.sync.Ordering.Relaxed)
+    meta[base + 1u64].store(exp, std.sync.Ordering.Relaxed)
+    meta[base + 2u64].store(wp, std.sync.Ordering.Relaxed)
+    meta[base + 3u64].store(total_len, std.sync.Ordering.Relaxed)
+    meta[base + 4u64].store(resp.raw.status.to_u64(), std.sync.Ordering.Relaxed)
+    cache_spin_unlock(t.lock)
+}
+
+/// Clears all entries in `t`.
+pub fn ResponseCacheTable.clear(t: ResponseCacheTable) {
+    let meta = t.slot_meta.view_of()
+    cache_spin_lock(t.lock)
+    for i in 0u64..t.max_slots {
+        meta[i * CACHE_SLOT_STRIDE].store(0u64, std.sync.Ordering.Relaxed)
+    }
+    t.write_pos.store(0u64, std.sync.Ordering.Relaxed)
+    t.slot_cursor.store(0u64, std.sync.Ordering.Relaxed)
+    cache_spin_unlock(t.lock)
+}
+
+priv fn cache_before_compiled(
+    comp: CompiledCache,
+    tables: [ResponseCacheTable],
+    c: Context,
+) -> (Option<str>, Option<Response>) {
+    if !request_allows_cache(comp.cfg, c) {
+        return (.None, .None)
+    }
+    let idx = comp.table_idx.to_u64()
+    if idx >= tables.len() {
+        return (.None, .None)
+    }
+    let key = cache_key_for(c)
+    if tables[idx].get_at(key, std.perf.now_ns()) is .Some(hit) {
+        return (.None, .Some(move hit))
+    }
+    (.Some(move key), .None)
+}
+
+priv fn cache_after_compiled(
+    comp: CompiledCache,
+    tables: [ResponseCacheTable],
+    key_opt: Option<str>,
+    move res: Response,
+) -> Response {
+    let .Some(key) = key_opt else { return res }
+    let idx = comp.table_idx.to_u64()
+    if idx >= tables.len() || !response_is_cacheable(comp.cfg, res) {
+        return res
+    }
+    tables[idx].put_at(key, res, std.perf.now_ns())
+    res.with_header("X-Cache", "MISS")
+}
+
+/// Pluggable external cache service (e.g. Redis / Memcached) for distributed multi-pod deployments.
+pub shareable service CacheStore default CacheStore.None {
+    fn get(key: str) -> Option<CachedResponse> from {}
+    fn put(key: str, move entry: CachedResponse) from {}
+    fn invalidate(key: str) from {}
+}
+
+/// Default no-op `CacheStore` layer.
+pub layer CacheStore.None: CacheStore {
+    fn get(_key: str) -> Option<CachedResponse> { .None }
+    fn put(_key: str, move _entry: CachedResponse) {}
+    fn invalidate(_key: str) {}
+}

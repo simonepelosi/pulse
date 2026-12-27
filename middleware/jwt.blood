@@ -1,12 +1,13 @@
 namespace pulse
 
-/// Supported RFC 7519 JSON Web Token signature algorithms (pure Blood `std.crypto`, zero FFI).
+/// Supported RFC 7519 JSON Web Token signature algorithms (pure Blood `std.crypto` + `tls`, zero FFI).
 @derive(Copy, Eq, Show)
 pub enum JwtAlg {
     HS256
     HS384
     HS512
     EdDSA
+    ES256
 }
 
 priv fn JwtAlg.as_str(alg: JwtAlg) -> str {
@@ -15,7 +16,17 @@ priv fn JwtAlg.as_str(alg: JwtAlg) -> str {
         .HS384 => "HS384",
         .HS512 => "HS512",
         .EdDSA => "EdDSA",
+        .ES256 => "ES256",
     }
+}
+
+/// One verification key entry inside a multi-key JWKS / key-rotation set (`kid` lookup).
+@derive(Eq, Show)
+pub struct JwtKeyEntry {
+    pub kid: str
+    pub alg: JwtAlg
+    /// HMAC secret (`HS*`), 32-byte Ed25519 public key (`EdDSA`), or 65-byte uncompressed P-256 point (`ES256`).
+    pub key: Vec<u8>
 }
 
 /// Verified JWT standard claims plus the full decoded JSON claims object.
@@ -34,8 +45,11 @@ pub struct JwtClaims {
 /// Configuration for `JWT` authentication middleware (`401 Unauthorized` + `WWW-Authenticate: Bearer`).
 pub struct JwtConfig {
     pub alg: JwtAlg = JwtAlg.HS256
-    /// HMAC shared secret bytes (for `HS256`/`HS384`/`HS512`) or 32-byte Ed25519 public key (for `EdDSA`).
+    /// HMAC shared secret bytes (for `HS256`/`HS384`/`HS512`), 32-byte Ed25519 public key (`EdDSA`),
+    /// or 65-byte uncompressed P-256 public key `0x04 || x || y` (`ES256`).
     pub secret: Vec<u8> = []
+    /// Optional multi-key rotation set (e.g. parsed via `jwt_keys_from_jwks`) matched by JWT `kid` header.
+    pub key_set: Vec<JwtKeyEntry> = []
     pub lookup: KeyLookup = KeyLookup.Header { name: "Authorization", prefix: "Bearer " }
     pub issuer: str = ""
     pub audience: str = ""
@@ -48,7 +62,7 @@ pub struct JwtConfig {
     pub skipper: Option<fn(Context) -> bool> = .None
 }
 
-/// Default `JwtConfig` (`HS256`, `Authorization: Bearer`, fails closed until `secret` is provided).
+/// Default `JwtConfig` (`HS256`, `Authorization: Bearer`, fails closed until `secret` or `key_set` is provided).
 pub fn JwtConfig.default() -> JwtConfig {
     JwtConfig {}
 }
@@ -71,13 +85,230 @@ pub fn JwtConfig.ed25519(public_key: [u8; 32]) -> JwtConfig {
     JwtConfig { alg: JwtAlg.EdDSA, secret: move key }
 }
 
+/// Builds a `JwtConfig` verifying `ES256` (ECDSA P-256 / SHA-256) tokens with a 65-byte uncompressed public point (`0x04 || x || y`).
+pub fn JwtConfig.es256(public_point: [u8]) -> JwtConfig {
+    let key = Vec.with_capacity<u8>(public_point.len())
+    for b in public_point {
+        key.push(b)
+    }
+    JwtConfig { alg: JwtAlg.ES256, secret: move key }
+}
+
+/// Builds a `JwtConfig` verifying tokens against a multi-key rotation / JWKS set (`kid` lookup).
+pub fn JwtConfig.with_key_set(move key_set: Vec<JwtKeyEntry>) -> JwtConfig {
+    JwtConfig { key_set: move key_set }
+}
+
+/// Derives the 65-byte uncompressed P-256 public key point (`0x04 || x || y`) from a 32-byte private scalar.
+pub fn jwt_es256_public_key(scalar: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(65u64)
+    tls.p256_public(scalar, mut out)
+    out.into_vec()
+}
+
+/// Converts a DER `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` to RFC 7518 64-byte raw `r || s`.
+priv fn ecdsa_der_to_raw64(der: [u8]) -> Option<[u8; 64]> {
+    let r = tls.DerReader.new(der)
+    let seq = match try r.expect(der, 0x30u8) {
+        .Ok(it) => it,
+        .Err(_) => return .None,
+    }
+    let inner = match try r.enter(seq) {
+        .Ok(ir) => ir,
+        .Err(_) => return .None,
+    }
+    let r_item = match try inner.expect(der, 0x02u8) {
+        .Ok(it) => it,
+        .Err(_) => return .None,
+    }
+    let s_item = match try inner.expect(der, 0x02u8) {
+        .Ok(it) => it,
+        .Err(_) => return .None,
+    }
+    let r_span = match try tls.der_int(der, r_item) {
+        .Ok(sp) => sp,
+        .Err(_) => return .None,
+    }
+    let s_span = match try tls.der_int(der, s_item) {
+        .Ok(sp) => sp,
+        .Err(_) => return .None,
+    }
+    let r_off = r_span.off.to_u64()
+    let r_len = r_span.len.to_u64()
+    let s_off = s_span.off.to_u64()
+    let s_len = s_span.len.to_u64()
+    if r_off > der.len() || r_len > der.len() - r_off || s_off > der.len() || s_len > der.len() - s_off {
+        return .None
+    }
+    let r_bytes = der[r_off..(r_off + r_len)]
+    let s_bytes = der[s_off..(s_off + s_len)]
+
+    // Strip optional leading zero sign byte and left-pad to 32 bytes each
+    let rs = if r_bytes.len() == 33u64 && r_bytes[0] == 0u8 { r_bytes[1..33] } else { r_bytes }
+    let ss = if s_bytes.len() == 33u64 && s_bytes[0] == 0u8 { s_bytes[1..33] } else { s_bytes }
+    if rs.len() > 32u64 || ss.len() > 32u64 {
+        return .None
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let r_pad = 32u64 - rs.len()
+    for i in 0u64..rs.len() {
+        out[r_pad + i] = rs[i]
+    }
+    let s_pad = 32u64 - ss.len()
+    for i in 0u64..ss.len() {
+        out[32u64 + s_pad + i] = ss[i]
+    }
+    .Some(out)
+}
+
+priv fn push_der_uint(mut out: std.bytes.Bytes, limb: [u8]) {
+    let start: u64 = 0u64
+    while start + 1u64 < limb.len() && limb[start] == 0u8 {
+        start += 1u64
+    }
+    let need_zero = limb[start] >= 0x80u8
+    let ilen = (limb.len() - start) + (if need_zero { 1u64 } else { 0u64 })
+    out.push_byte(0x02u8)
+    out.push_byte(ilen.to_u8())
+    if need_zero {
+        out.push_byte(0x00u8)
+    }
+    out.push_bytes(limb[start..limb.len()])
+}
+
+/// Converts RFC 7518 JWS `ES256` 64-byte raw `r || s` signature into strict ASN.1 DER for `tls.ecdsa_verify`.
+priv fn ecdsa_raw64_to_der(raw64: [u8]) -> Option<Vec<u8>> {
+    if raw64.len() != 64u64 {
+        return .None
+    }
+    let body = std.bytes.Bytes.with_capacity(70u64)
+    push_der_uint(mut body, raw64[0..32])
+    push_der_uint(mut body, raw64[32..64])
+    let bslice = body.view_of()
+    let seq = std.bytes.Bytes.with_capacity(2u64 + bslice.len())
+    seq.push_byte(0x30u8)
+    seq.push_byte(bslice.len().to_u8())
+    seq.push_bytes(bslice)
+    .Some(seq.into_vec())
+}
+
+/// Parses an RFC 7517 JWKS JSON document (`{"keys":[...]}`) into a `Vec<JwtKeyEntry>` ready for
+/// `JwtConfig.with_key_set(...)`. Supports `oct` (`HS256`/`HS384`/`HS512`), `OKP` (`Ed25519`/`EdDSA`),
+/// and `EC` (`P-256`/`ES256`) public keys.
+pub fn jwt_keys_from_jwks(jwks_json: str) -> Vec<JwtKeyEntry> fails { HttpError } {
+    let doc = try {
+        std.json.Doc.parse(jwks_json)?
+    } catch {
+        std.json.Bad { .. } => fail HttpError.bad_request("invalid JWKS JSON"),
+    }
+    let .Some(keys_node) = doc.root().get("keys") else {
+        fail HttpError.bad_request("JWKS missing 'keys' array")
+    }
+    let out: Vec<JwtKeyEntry> = []
+    let n = keys_node.len()
+    for i in 0u64..n {
+        let .Some(k) = keys_node.at(i) else { continue }
+        let kid = match k.get("kid") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let kty = match k.get("kty") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if kty == "oct" {
+            let alg_s = match k.get("alg") {
+                .Some(v) => v.as_str() ?? "HS256",
+                .None => "HS256",
+            }
+            let alg = if alg_s == "HS512" {
+                JwtAlg.HS512
+            } else if alg_s == "HS384" {
+                JwtAlg.HS384
+            } else {
+                JwtAlg.HS256
+            }
+            if k.get("k") is .Some(kn) {
+                if kn.as_str() is .Some(kb64) {
+                    if (try std.enc.base64_decode_vec(kb64, std.enc.Base64.UrlNoPad)) is .Ok(raw_k) {
+                        out.push(JwtKeyEntry { kid: move kid, alg, key: move raw_k })
+                    }
+                }
+            }
+        } else if kty == "OKP" {
+            let crv = match k.get("crv") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if crv == "Ed25519" {
+                if k.get("x") is .Some(xn) {
+                    if xn.as_str() is .Some(xb64) {
+                        if (try std.enc.base64_decode_vec(xb64, std.enc.Base64.UrlNoPad)) is .Ok(raw_x) {
+                            if raw_x.len() == 32u64 {
+                                out.push(JwtKeyEntry { kid: move kid, alg: JwtAlg.EdDSA, key: move raw_x })
+                            }
+                        }
+                    }
+                }
+            }
+        } else if kty == "EC" {
+            let crv = match k.get("crv") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if crv == "P-256" {
+                if k.get("x") is .Some(xn) {
+                    if k.get("y") is .Some(yn) {
+                        if xn.as_str() is .Some(xb64) {
+                            if yn.as_str() is .Some(yb64) {
+                                if (try std.enc.base64_decode_vec(xb64, std.enc.Base64.UrlNoPad)) is .Ok(rx) {
+                                    if (try std.enc.base64_decode_vec(yb64, std.enc.Base64.UrlNoPad)) is .Ok(ry) {
+                                        if rx.len() == 32u64 && ry.len() == 32u64 {
+                                            let pt = Vec.with_capacity<u8>(65u64)
+                                            pt.push(0x04u8)
+                                            for b in rx { pt.push(b) }
+                                            for b in ry { pt.push(b) }
+                                            out.push(JwtKeyEntry { kid: move kid, alg: JwtAlg.ES256, key: move pt })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Signs a JSON claims payload into a compact RFC 7519 JWT string (`header.payload.signature`).
-/// For `EdDSA`, `key` must be a 32-byte Ed25519 private seed.
+/// For `EdDSA` and `ES256`, `key` must be a 32-byte private seed/scalar.
 pub fn jwt_sign(alg: JwtAlg, key: [u8], claims_json: str) -> str fails { HttpError } {
+    jwt_sign_with_kid(alg, key, "", claims_json)?
+}
+
+/// Signs a JSON claims payload into a compact RFC 7519 JWT with an optional `kid` header for key rotation.
+pub fn jwt_sign_with_kid(
+    alg: JwtAlg,
+    key: [u8],
+    kid: str,
+    claims_json: str,
+) -> str fails { HttpError } {
     if key.len() == 0u64 {
         fail HttpError.internal_error("empty JWT signing key")
     }
-    let header_json = "{\"alg\":\"${alg.as_str()}\",\"typ\":\"JWT\"}"
+    let header_json = if kid.is_empty() {
+        "{\"alg\":\"${alg.as_str()}\",\"typ\":\"JWT\"}"
+    } else {
+        let hb = std.bytes.Bytes.new()
+        hb.push_str("{\"alg\":\"")
+        hb.push_str(alg.as_str())
+        hb.push_str("\",\"typ\":\"JWT\",\"kid\":")
+        std.json.push_str(mut hb, kid)
+        hb.push_byte('}')
+        hb.into_str_lossy()
+    }
     let h_b64 = std.enc.base64_str(header_json, std.enc.Base64.UrlNoPad)
     let p_b64 = std.enc.base64_str(claims_json, std.enc.Base64.UrlNoPad)
     let signing_input = "$h_b64.$p_b64"
@@ -112,6 +343,21 @@ pub fn jwt_sign(alg: JwtAlg, key: [u8], claims_json: str) -> str fails { HttpErr
             }
             let sig = std.crypto.ed25519_sign_bytes(seed, si_bytes)
             std.enc.base64_str(sig, std.enc.Base64.UrlNoPad)
+        },
+        .ES256 => {
+            if key.len() != 32u64 {
+                fail HttpError.internal_error("ES256 signing scalar must be 32 bytes")
+            }
+            let scalar: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                scalar[i] = key[i]
+            }
+            let digest = std.crypto.sha256(si_bytes)
+            let der_sig = tls.ecdsa_p256_sign(scalar, digest)
+            let .Some(raw64) = ecdsa_der_to_raw64(der_sig.view_of()) else {
+                fail HttpError.internal_error("ES256 DER-to-raw64 conversion failed")
+            }
+            std.enc.base64_str(raw64, std.enc.Base64.UrlNoPad)
         },
     }
     "$signing_input.$sig_b64"
@@ -154,6 +400,16 @@ priv fn verify_jwt_signature(alg: JwtAlg, key: [u8], signing_input: [u8], sig: [
             }
             std.crypto.ed25519_verify_bytes(pk, signing_input, sig) is std.crypto.SignatureCheck.Valid
         },
+        .ES256 => {
+            if key.len() != 65u64 || sig.len() != 64u64 {
+                return false
+            }
+            let .Some(der_sig) = ecdsa_raw64_to_der(sig) else {
+                return false
+            }
+            let digest = std.crypto.sha256(signing_input)
+            (try tls.ecdsa_verify(tls.Curve.P256, key, digest, der_sig.view_of())) is .Ok(_)
+        },
     }
 }
 
@@ -177,7 +433,7 @@ priv fn jwt_aud_matches(aud_node: std.json.DocNode, expected: str) -> bool {
 /// Verifies a JWT string against `cfg` at explicit Unix timestamp `now_unix_secs` (pass `None` to skip time claims unless `require_exp` is set).
 /// Rejects `"none"` algorithm and algorithm-confusion attacks, verifies signature in constant time, and validates `exp`/`nbf`/`iss`/`aud`.
 pub fn jwt_verify(cfg: JwtConfig, token: str, now_unix_secs: Option<i64>) -> JwtClaims fails { HttpError } {
-    if cfg.secret.is_empty() {
+    if cfg.secret.is_empty() && cfg.key_set.is_empty() {
         fail jwt_unauth("JWT verification key not configured")
     }
     let raw: [u8] = token
@@ -216,8 +472,9 @@ pub fn jwt_verify(cfg: JwtConfig, token: str, now_unix_secs: Option<i64>) -> Jwt
     let .Some(alg_str) = alg_node.as_str() else {
         fail jwt_unauth("invalid JWT alg header")
     }
-    if alg_str != cfg.alg.as_str() {
-        fail jwt_unauth("unexpected JWT algorithm")
+    let kid_opt: Option<str> = match hdr_doc.root().get("kid") {
+        .Some(kn) => kn.as_str(),
+        .None => .None,
     }
 
     let sig_bytes = try {
@@ -225,7 +482,30 @@ pub fn jwt_verify(cfg: JwtConfig, token: str, now_unix_secs: Option<i64>) -> Jwt
     } catch {
         std.Malformed { .. } => fail jwt_unauth("invalid JWT signature encoding"),
     }
-    if !verify_jwt_signature(cfg.alg, cfg.secret.view_of(), raw[0..d2], sig_bytes.view_of()) {
+
+    let sig_valid = if !cfg.key_set.is_empty() {
+        for i in 0u64..cfg.key_set.len() {
+            let entry_alg = cfg.key_set[i].alg
+            if alg_str != entry_alg.as_str() {
+                continue
+            }
+            let kid_ok = match kid_opt {
+                .Some(tkid) => cfg.key_set[i].kid == tkid,
+                .None => cfg.key_set[i].kid.is_empty() || cfg.key_set.len() == 1u64,
+            }
+            if kid_ok && verify_jwt_signature(entry_alg, cfg.key_set[i].key.view_of(), raw[0..d2], sig_bytes.view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+    } else {
+        if alg_str != cfg.alg.as_str() {
+            fail jwt_unauth("unexpected JWT algorithm")
+        }
+        verify_jwt_signature(cfg.alg, cfg.secret.view_of(), raw[0..d2], sig_bytes.view_of())
+    }
+    if !sig_valid {
         fail jwt_unauth("invalid JWT signature")
     }
 
