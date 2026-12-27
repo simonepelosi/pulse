@@ -1,33 +1,43 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 180" width="640" height="180" role="img" aria-label="pulse — Ultra-fast HTTP web framework for Blood">
   <defs>
-    <linearGradient id="pulse-fill-light" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#be123c" stop-opacity="0.08"/>
+    <linearGradient id="pulse-fill-light" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#eb1a45" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#a60d2b" stop-opacity="0.09"/>
     </linearGradient>
     <linearGradient id="pulse-stroke-light" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#f43f5e"/>
-      <stop offset="100%" stop-color="#be123c"/>
+      <stop offset="0%" stop-color="#eb1a45"/>
+      <stop offset="100%" stop-color="#b30d2e"/>
     </linearGradient>
+    <mask id="drop-cutout-light">
+      <rect x="-140" y="-140" width="280" height="280" fill="#ffffff"/>
+      <rect x="-92" y="18" width="28" height="24" fill="#000000"/>
+      <rect x="64" y="18" width="28" height="24" fill="#000000"/>
+    </mask>
   </defs>
 
-  <!-- Minimal geometric droplet + ECG mark -->
-  <g transform="translate(96, 94) scale(0.62)">
+  <!-- Minimal Blood droplet + monoline ECG "http" mark -->
+  <g transform="translate(96, 92) scale(0.62)">
     <path
-      d="M 0 -106 C 0 -106 76 -18 76 34 C 76 76 42 106 0 106 C -42 106 -76 76 -76 34 C -76 -18 0 -106 0 -106 Z"
+      d="M 0 -108 C 0 -108 78 -18 78 34 C 78 78 43 108 0 108 C -43 108 -78 78 -78 34 C -78 -18 0 -108 0 -108 Z"
       fill="url(#pulse-fill-light)"
+    />
+    <path
+      d="M 0 -108 C 0 -108 78 -18 78 34 C 78 78 43 108 0 108 C -43 108 -78 78 -78 34 C -78 -18 0 -108 0 -108 Z"
+      fill="none"
       stroke="url(#pulse-stroke-light)"
       stroke-width="7"
       stroke-linejoin="round"
+      mask="url(#drop-cutout-light)"
     />
-    <polyline
-      points="-102,26 -42,26 -24,-8 -8,56 14,-48 32,42 46,26 102,26"
+    <path
+      d="M -104 30 L -52 30 L -52 -20 L -52 30 M -52 9 L -45 2 L -35 2 L -29 8 L -29 30 L -11 30 L -11 -22 L -11 24 L -5 30 L 13 30 M -19 2 L -2 2 M 13 30 L 13 -44 L 13 24 L 19 30 L 34 30 M 5 2 L 22 2 M 34 30 L 34 66 L 34 2 L 50 2 L 56 8 L 56 24 L 50 30 L 34 30 M 50 30 L 104 30"
       fill="none"
       stroke="url(#pulse-stroke-light)"
-      stroke-width="9.5"
+      stroke-width="7.2"
       stroke-linecap="round"
       stroke-linejoin="round"
     />
-    <circle cx="14" cy="-48" r="7" fill="#0f172a" stroke="#be123c" stroke-width="3.5"/>
+    <circle cx="13" cy="-44" r="6.5" fill="#0f172a" stroke="#be123c" stroke-width="3.2"/>
   </g>
 
   <!-- Wordmark + tagline -->
