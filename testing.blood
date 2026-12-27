@@ -363,3 +363,108 @@ pub fn TestCall.send_full(move c: TestCall) -> TestResponse
     let t = TestApp { app: c.app }
     t.send_full(c.req)?
 }
+
+/// Stateful cookie-jar wrapper over `TestApp` that automatically captures `Set-Cookie` headers
+/// (including `Max-Age=0` deletions) and replays active cookies across multi-step test flows.
+pub struct TestSession {
+    pub test_app: TestApp
+    priv cookies: std.Map<str, str>
+}
+
+/// Creates a stateful `TestSession` directly from `app`.
+pub fn test_session(move app: App) -> TestSession {
+    TestSession.new(test_app(move app))
+}
+
+/// Wraps an existing `TestApp` into a stateful `TestSession` with an empty cookie jar.
+pub fn TestSession.new(move ta: TestApp) -> TestSession {
+    TestSession {
+        test_app: move ta,
+        cookies: std.Map.new(),
+    }
+}
+
+/// Reads the current value of cookie `name` stored in `s`'s jar.
+pub fn TestSession.cookie(s: TestSession, name: str) -> Option<str> {
+    match s.cookies.lookup_str(name) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+/// Clears all cookies from `s`'s cookie jar.
+pub fn TestSession.clear_cookies(mut s: TestSession) {
+    s.cookies = std.Map.new()
+}
+
+priv fn session_attach_jar(s: TestSession, move req: TestRequest) -> TestRequest {
+    if s.cookies.is_empty() {
+        return req
+    }
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for k in s.cookies.keys_view() {
+        if s.cookies.lookup_str(k) is .Some(v) {
+            if !first { out.push_str("; ") }
+            out.push_str(k)
+            out.push_byte('=')
+            out.push_str(v)
+            first = false
+        }
+    }
+    if first {
+        req
+    } else {
+        req.header("Cookie", out.into_str_lossy())
+    }
+}
+
+priv fn session_capture_set_cookies(mut s: TestSession, resp: TestResponse) {
+    let sc_headers = resp.headers_all("Set-Cookie")
+    for raw in sc_headers {
+        let parts = raw.split(";")
+        if parts.is_empty() {
+            continue
+        }
+        let pair = parts[0].trim()
+        let pbytes: [u8] = pair
+        let eq = std.bytes.find_byte(pbytes, 0u64, pbytes.len(), '=')
+        if eq == 0u64 || eq >= pbytes.len() {
+            continue
+        }
+        let name = (std.text.from_utf8_slice(pbytes[0..eq]) ?? "").trim()
+        let val = (std.text.from_utf8_slice(pbytes[(eq + 1u64)..pbytes.len()]) ?? "").trim()
+        let expired = for i in 1u64..parts.len() {
+            let attr = parts[i].trim()
+            if attr.eq_ignore_ascii_case("Max-Age=0") {
+                break true
+            }
+        } else {
+            false
+        }
+        if expired || val.is_empty() {
+            let _ = s.cookies.remove(name)
+        } else {
+            s.cookies.insert(move name, move val)
+        }
+    }
+}
+
+/// Sends `req` with all jar cookies attached and updates `s`'s jar from response `Set-Cookie` headers.
+pub fn TestSession.send(mut s: TestSession, move req: TestRequest) -> TestResponse fails { http.ClientError } {
+    let with_cookies = session_attach_jar(s, move req)
+    let resp = s.test_app.send(with_cookies)?
+    session_capture_set_cookies(mut s, resp)
+    resp
+}
+
+/// Sends `req` against an effect-bearing `Dispatch` app while automatically managing cookies.
+pub fn TestSession.send_with_dispatch(mut s: TestSession, move req: TestRequest) -> TestResponse
+    needs { Dispatch }
+    fails { http.ClientError }
+{
+    let with_cookies = session_attach_jar(s, move req)
+    let resp = s.test_app.send_with_dispatch(with_cookies)?
+    session_capture_set_cookies(mut s, resp)
+    resp
+}

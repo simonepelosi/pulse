@@ -1,0 +1,218 @@
+namespace pulse
+
+@derive(std.Json, Validate, ToSchema)
+priv struct DxSignupPayload {
+    /// Display username for the new account.
+    @Validate(non_empty, min_len: 3, max_len: 32)
+    @ToSchema(min_len: 3, max_len: 32, example: "alice")
+    pub username: str
+    @Validate(email)
+    @ToSchema(format: "email", example: "alice@example.com")
+    pub email: str
+    @Validate(min: 18, max: 120)
+    @ToSchema(min: 18, max: 120)
+    pub age: u8
+    @Validate(one_of: "admin,member,guest")
+    @ToSchema(one_of: "admin,member,guest")
+    pub role: str
+    @ToSchema(deprecated)
+    pub legacy_code: Option<str> = .None
+}
+
+priv struct DxGreetingWidget {
+    name: str
+}
+
+impl html.Render for DxGreetingWidget {
+    fn render_into(w: DxGreetingWidget, mut b: html.Interpolator) {
+        b.with_buffer { mut buf =>
+            buf.element("h1", [("class", "greet")], "Hello, ${w.name}!")
+        }
+    }
+}
+
+priv fn dx_html_doc_handler(move c: Context) -> Result<Response, HttpError> {
+    let inner = html.Buffer.new()
+    inner.element("p", [], "Safe <content>")
+    let page = html_page_document("Title <script>", inner.finish())
+    .Ok(c.html_doc(200u16, move page))
+}
+
+priv fn dx_html_render_handler(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.html_render(200u16, DxGreetingWidget { name: "Blood <3" }))
+}
+
+priv fn dx_ok_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "ok"))
+}
+
+priv fn dx_login_handler(move _c: Context) -> Result<Response, HttpError> {
+    let key: [u8; 32] = [0x61u8; 32]
+    let res = Response.text(200u16, "logged-in")
+        .with_signed_cookie("sid", "u-42", key)
+    .Ok(move res)
+}
+
+priv fn dx_me_handler(move c: Context) -> Result<Response, HttpError> {
+    let key: [u8; 32] = [0x61u8; 32]
+    let who = c.signed_cookie("sid", key) ?? "anon"
+    .Ok(Response.text(200u16, who))
+}
+
+priv fn dx_logout_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.text(200u16, "bye").with_cookie(
+        "sid",
+        "",
+        http.CookieOptions { path: "/", max_age: .Some(0u64), http_only: true },
+    ))
+}
+
+priv layer DxDispatch: Dispatch {
+    fn handle(handler_id: u32, mut c: Context) -> Response fails { HttpError } {
+        if handler_id == 1u32 {
+            let sid = c.cookie("sid") ?? "none"
+            Response.text(200u16, "di:$sid")
+        } else {
+            Response.text(200u16, "set").with_cookie("sid", "di-99", http.CookieOptions { path: "/" })
+        }
+    }
+}
+
+test "derive ToSchema emits JSON Schema 2020-12 constraints alongside Validate" {
+    let schema = ToSchema.to_schema_json<DxSignupPayload>()
+    assert schema.contains("\"description\":\"Display username for the new account.\"")
+    assert schema.contains("\"minLength\":3")
+    assert schema.contains("\"maxLength\":32")
+    assert schema.contains("\"example\":\"alice\"")
+    assert schema.contains("\"format\":\"email\"")
+    assert schema.contains("\"minimum\":18")
+    assert schema.contains("\"maximum\":120")
+    assert schema.contains("\"enum\":[\"admin\",\"member\",\"guest\"]")
+    assert schema.contains("\"deprecated\":true")
+
+    // Validate still works on the exact same struct
+    let good = DxSignupPayload {
+        username: "alice",
+        email: "alice@example.com",
+        age: 30u8,
+        role: "admin",
+    }
+    Validate.validate(good)?
+    let bad = DxSignupPayload {
+        username: "a",
+        email: "bad",
+        age: 10u8,
+        role: "root",
+    }
+    assert (try Validate.validate(bad)) is .Err(_)
+
+    // Exercise SchemaAttrs default values
+    let def_attrs = SchemaAttrs {}
+    assert !def_attrs.deprecated && def_attrs.min_len == 0
+}
+
+test "native Blood html package adapter XSS escaping and html.Render" {
+    let app = App.new()
+    let _ = app.get("/doc", dx_html_doc_handler)?
+    let _ = app.get("/widget", dx_html_render_handler)?
+    let ta = test_app(move app)
+
+    let r1 = ta.send(TestRequest.get("/doc"))?
+    assert r1.status() == 200u16
+    let ct1 = r1.header("Content-Type") ?? ""
+    assert ct1.contains("text/html")
+    let body1 = r1.text()?
+    assert body1.starts_with("<!DOCTYPE html>")
+    assert body1.contains("<title>Title &lt;script&gt;</title>")
+    assert body1.contains("<p>Safe &lt;content&gt;</p>")
+
+    let r2 = ta.send(TestRequest.get("/widget"))?
+    assert r2.status() == 200u16
+    assert r2.text()? == "<h1 class=\"greet\">Hello, Blood &lt;3!</h1>"
+}
+
+test "AppGroup ergonomic scoped middleware helpers and App.format_routes / print_routes" {
+    let (pq_pk, _) = mldsa65_keygen_deterministic([0x12u8; 32])
+    let app = App.new()
+    let _ = app.group("/v1") { mut g =>
+        g.tag("v1")
+        g.use_cors()
+        g.use_secure()
+        g.use_trace()
+        g.use_metrics()
+        g.use_compress()
+        g.use_rate_limit()
+        g.use_timeout()
+        g.use_concurrency_limit()
+        g.use_response_cache()
+        let _ = g.get("/public", dx_ok_handler)
+        g.name_last("v1.public")
+
+        g.group("/admin") { mut sub =>
+            sub.tag("admin")
+            sub.use_jwt(JwtConfig.mldsa65(pq_pk.view_of()))
+            sub.use_key_auth(KeyAuthConfig.with_key("k1"))
+            sub.use_basic_auth(BasicAuthConfig.with_credentials("root", "pw"))
+            sub.use_csrf()
+            let _ = sub.get("/secret", dx_ok_handler)
+            sub.name_last("v1.admin.secret")
+        }
+    }?
+
+    let table = app.format_routes()
+    assert table.contains("METHOD")
+    assert table.contains("/v1/public")
+    assert table.contains("v1.public")
+    assert table.contains("/v1/admin/secret")
+    assert table.contains("v1.admin.secret")
+    assert table.contains("v1,admin")
+
+    provide { std.sys.Stdio.Null } {
+        app.print_routes()?
+    }
+
+    let ta = test_app(move app)
+    let pub_res = ta.send(TestRequest.get("/v1/public").header("Origin", "https://example.com"))?
+    assert pub_res.status() == 200u16
+    assert pub_res.header("X-Frame-Options") is .Some(_)
+    assert pub_res.header("traceparent") is .Some(_)
+
+    // Nested admin route inherits JWT/auth scoped middleware and blocks unauthenticated caller
+    let sec_res = ta.send(TestRequest.get("/v1/admin/secret"))?
+    assert sec_res.status() == 401u16
+}
+
+test "TestSession automatic cookie jar capture replay and Max-Age=0 deletion" {
+    let app = App.new()
+    let _ = app.post("/login", dx_login_handler)?
+    let _ = app.get("/me", dx_me_handler)?
+    let _ = app.post("/logout", dx_logout_handler)?
+    let _ = app.get_id("/di/set", 0u32)?
+    let _ = app.get_id("/di/me", 1u32)?
+
+    let sess = test_session(move app)
+    assert sess.cookie("sid") is .None
+    assert sess.send(TestRequest.get("/me"))?.text()? == "anon"
+
+    let login = sess.send(TestRequest.post("/login"))?
+    assert login.status() == 200u16
+    assert sess.cookie("sid") is .Some(_)
+
+    // Jar automatically replays signed cookie on subsequent requests
+    assert sess.send(TestRequest.get("/me"))?.text()? == "u-42"
+
+    // Max-Age=0 clears cookie from jar automatically
+    let logout = sess.send(TestRequest.post("/logout"))?
+    assert logout.status() == 200u16
+    assert sess.cookie("sid") is .None
+    assert sess.send(TestRequest.get("/me"))?.text()? == "anon"
+
+    // Dispatch-backed TestSession flow + clear_cookies
+    provide { DxDispatch } {
+        let _ = sess.send_with_dispatch(TestRequest.get("/di/set"))?
+        assert sess.cookie("sid") == .Some("di-99")
+        assert sess.send_with_dispatch(TestRequest.get("/di/me"))?.text()? == "di:di-99"
+        sess.clear_cookies()
+        assert sess.cookie("sid") is .None
+    }
+}

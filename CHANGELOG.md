@@ -7,22 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Performance & Core Fixes
-- **Zero-alloc hot-path optimizations:**
-  - Flat `Router.edge_pool: Vec<StaticEdge>` making `RadixNode` `@derive(Copy)` POD.
-  - Pre-compiled static middleware headers (`CompiledMiddleware` for `Secure`, `CORS`, `RequestID`, `RateLimit`) skipping per-request string joins and CRLF re-validation (`response_with_prevalidated_headers`).
-  - Zero-alloc stack SSO `RequestID` generator (`[u8; 20]` seeded once at registration, 0 clock syscalls/req) and `Context.set("request_id", ...)` fast-path avoiding `Context.meta` heap allocation.
-  - Power-of-2 bitmask indexing (`tag & mask`) in `RateLimitTable`.
-  - Pre-baked `http.PreparedReply` fast path for `/openapi.json` and `/docs` in `PulseHandler`, zero-Context OpenAPI short-circuit in `prepare_dispatch`, `has_suffix_params` router fast-path guard, `fast_proxy_cfg` avoiding per-request `TrustedProxyConfig` clones when `trust_proxy == false`, and zero-copy `date` forwarding.
+## [0.2.0] - 2026-12-27
+
+Major feature, performance, and **Post-Quantum Cryptography by Default** release — surpassing Go Echo `v5.5.0` across router, middleware pipeline, JSON bind+validate, and real HTTP/1.1 Keep-Alive throughput while preserving **zero `std.Unsafe`, zero FFI, zero traps, and 100.0% symbol & line coverage (`1,142/1,142` symbols, `17,451/17,451` lines)**.
+
+### Post-Quantum Cryptography by Default (Pure Blood, Zero FFI)
+- **NIST FIPS 203 `ML-KEM-768` & Hybrid `X25519-MLKEM768` ([`crypto_mlkem.blood`](crypto_mlkem.blood)):**
+  - Pure-Blood `mlkem768_keygen*`, `mlkem768_encaps*`, `mlkem768_decaps` (with constant-time implicit rejection & strict modulus validation), IETF wire-order `X25519-MLKEM768`, and authenticated **PQ Sealed Envelopes** (`pq_seal_envelope` / `pq_open_envelope` using `X25519-MLKEM768 + AES-256-GCM`).
+  - `CryptoPolicy.PostQuantum` default (`default_crypto_policy()`) and `pulse_pq_status() -> PqSecurityReport`.
+- **NIST FIPS 204 `ML-DSA-65` ([`crypto_mldsa.blood`](crypto_mldsa.blood)):**
+  - Pure-Blood `mldsa65_keygen*`, `mldsa65_sign*`, and `mldsa65_verify` (55.3 µs verify / 56.3 µs full HTTP+JWT dispatch per core on Apple M4 Pro).
+- **Post-Quantum Defaults Across the Entire Framework:**
+  - **JWT ([`middleware/jwt.blood`](middleware/jwt.blood)):** `JwtConfig.default()` now defaults to **`JwtAlg.MLDSA65`**, `JwtConfig.hmac(...)` defaults to Grover-safe **`JwtAlg.HS512`**, plus `JwtConfig.mldsa65`, `jwt_sign_pq`, `JwtAlg.ES256`, `kid` multi-key rotation, and JWKS (`oct`/`OKP`/`EC`/`AKP`).
+  - **Cookies & Sessions ([`cookies.blood`](cookies.blood), [`middleware/session.blood`](middleware/session.blood), [`middleware/csrf.blood`](middleware/csrf.blood)):** Upgraded signed cookies to **HMAC-SHA-512**, enforced **32-byte AES-256-GCM** keys on encrypted cookies, added asymmetric `with_pq_sealed_cookie`/`pq_sealed_cookie`, upgraded `generate_session_id()` to **256-bit CSPRNG**, and upgraded CSRF tokens to **256-bit SHA3-256**.
+
+### Performance & Hot-Path Architecture
+- **Zero-Copy Pipeline & Header Fusion:**
+  - Replaced `CompiledMiddleware` value copies with 8-byte `@derive(Copy)` `MwSlot` + typed `MwStore` side-tables, cutting `MW stack` latency by **~50%** (`505.5 ns` vs Echo `737.7 ns`, **1.46× faster**) and `MW + RateLimiter` to **`715.1 ns`** vs Echo `1,031 ns` (**1.44× faster**).
+  - Single-pass `prescan_mw_headers`, LIFO collision-free header fusion, single-lookup dispatch in `App.handle_request_with_log`, zero-copy `req.rx` swap-in/swap-out on zero-middleware Mode A `Dispatch`, parallel `edge_bytes`/`edge_nodes` in `Router`, and wire-level zero-`Context` `StaticAssetBundle` serving on `PulseHandler`.
+  - Flat `Router.edge_pool` POD `RadixNode`, zero-alloc SSO `RequestID`, power-of-2 bitmask `RateLimitTable`, and pre-baked `http.PreparedReply` OpenAPI fast paths.
 - **Security, correctness & quality fixes:**
-  - Fixed `run_with_timeout` to execute preemptive `with_timeout` over shareable `Dispatch` via a dedicated inner helper (resolving Blood `v0.0.23` BIR lowering `UseUninit`).
-  - Achieved **100.0% symbol and definition-line coverage** (`832/832` symbols, `0` unreachable private definitions) enforced in CI and pre-commit hooks, and refreshed README benchmarks (`~171k–178k req/s` single/multi-core, `790 ns` MW stack).
-  - Spoofing-resistant `TrustedProxyConfig` right-to-left `X-Forwarded-For` extraction (`with_hops`, `with_trusted_ips`, private-network skipping) + `Context.set_remote_ip`.
-  - Group-scoped CORS `OPTIONS` preflight resolution via `Router.lookup_any_route_id`.
-  - Structured `FieldError` list preserved in `HttpError.fields` / `ErrorBody.fields` (`@std.Json(omit_empty)`) + RFC 9457 `ProblemDetails` & `problem_details_error_handler`.
-  - Native IPv6 & IPv4 bind address parsing (`parse_socket_addr`, `listen_addr`).
+  - Fixed `run_with_timeout` preemptive `with_timeout` BIR lowering and enforced **100.0% symbol coverage** & `0` dead private defs in CI and pre-commit hooks.
+  - Spoofing-resistant `TrustedProxyConfig` right-to-left `X-Forwarded-For` extraction, group-scoped CORS `OPTIONS` preflight, RFC 9457 `ProblemDetails`, and IPv6/IPv4 `parse_socket_addr`.
 
 ### Added
+- **Sessions, Response Cache, Distributed RateLimitStore & RFC 9110 Range 206:**
+  - Stateless AES-256-GCM cookie sessions & stateful `pub shareable service SessionStore` + `MemorySessionStore` (flash messages, ID rotation, expiration).
+  - Affine, thread-safe atomic circular-slab `ResponseCache` middleware (`app.use_response_cache`, `X-Cache: HIT|MISS`, `Cache-Control` respect) + pluggable `CacheStore`.
+  - `X-RateLimit-Reset` header emission + pluggable `pub shareable service RateLimitStore` (`rate_limit_check_store`).
+  - Static `StaticAssetBundle` RFC 9110 `Accept-Ranges: bytes`, `206 Partial Content` + `Content-Range`, and `416 Range Not Satisfiable`.
+- **Observability, Kubernetes Health Probes & Real-Time Hubs:**
+  - Bounded lock-free per-route Prometheus metrics (`{prefix}_http_requests_by_route_total{method,route,status_class}` & duration sum, `<unmatched>` 404 cap).
+  - W3C Trace Context middleware (`middleware/trace.blood`, `app.use_trace`, `traceparent`/`tracestate` propagation, zero-syscall SplitMix64 IDs, `LogEntry.trace_id` correlation).
+  - Kubernetes `/healthz` & `/readyz` probes (`health.blood`, `app.mount_health`, atomic `set_health_draining` -> immediate `503`, `HealthCheck` service).
+  - High-level `SseBroker` (room pub-sub, monotonic IDs, `Last-Event-ID` ring replay) and `WsHub` (room membership & single-encode RFC 6455 broadcast).
+- **OpenAPI 3.1 Constraints, Native Blood `html` Adapter & DX:**
+  - Declarative `@pulse.ToSchema(min_len, max_len, min, max, format, example, one_of, deprecated)` compile-time JSON Schema 2020-12 constraints working seamlessly alongside `@pulse.Validate(...)`.
+  - Native Blood `html` adapter ([`html_renderer.blood`](html_renderer.blood)): `Response.html_doc`, `Response.html_render`, `Context.html_doc`, `Context.html_render`, `html_page_document`.
+  - Ergonomic inline scoped middleware helpers on `AppGroup` (`g.use_jwt`, `g.use_cors`, `g.use_rate_limit`, `g.use_response_cache`, `g.use_trace`, `g.use_metrics`, …), `App.format_routes` / `App.print_routes`, and automatic cookie-jar **`TestSession`** in `testing.blood`.
 - **Routing & Context Ergonomics:**
   - Suffix path parameters (`/files/:name.json`, `/users/:id-profile`) in `Router`, auto-`HEAD` fallback (`app.set_auto_head`), custom `404`/`405` handlers, `CleanPath` pre-middleware, and virtual-host/subdomain `HostRouter`.
   - `FromParam` trait + `c.param_as<T>` / `c.query_as<T>` / `c.query_or` / `c.query_all` / `c.headers_all`, `c.host`, `c.scheme`, `c.is_tls`, `c.is_ajax`, RFC 9110 `c.accepts`, `json_raw`, `json_pretty`, sanitized `attachment`/`inline_file`, `pub shareable service Renderer` + `c.render`, and total RFC 7578 `multipart/form-data` parsing (`c.multipart_form`, `c.form_file`).

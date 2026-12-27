@@ -39,14 +39,17 @@ pub struct AppGroupRoute {
     priv slot: HandlerSlot
     pub name: str
     pub middleware_ids: Vec<u32>
+    priv local_mw_indices: Vec<u32>
     pub tags: Vec<str>
     pub security: Vec<str>
 }
 
-/// Nestable route group for `App`, inheriting prefix, scoped middleware IDs, and OpenAPI metadata.
+/// Nestable route group for `App`, inheriting prefix, scoped middleware (by ID or inline), and OpenAPI metadata.
 pub struct AppGroup {
     pub prefix: str
     pub middleware_ids: Vec<u32>
+    priv pending_mws: Vec<Middleware>
+    priv scoped_local_mws: Vec<u32>
     pub tags: Vec<str>
     pub security: Vec<str>
     pub entries: Vec<AppGroupRoute>
@@ -57,6 +60,8 @@ pub fn AppGroup.new(prefix: str) -> AppGroup {
     AppGroup {
         prefix: join_route_path("", prefix),
         middleware_ids: [],
+        pending_mws: [],
+        scoped_local_mws: [],
         tags: [],
         security: [],
         entries: [],
@@ -66,6 +71,78 @@ pub fn AppGroup.new(prefix: str) -> AppGroup {
 /// Appends a scoped middleware ID inherited by child routes and subgroups.
 pub fn AppGroup.use_mw(mut g: AppGroup, mw_id: u32) {
     g.middleware_ids.push(mw_id)
+}
+
+/// Registers an inline scoped `Middleware` directly on `g` (registered automatically when mounted onto `App`).
+pub fn AppGroup.use_inline_mw(mut g: AppGroup, move mw: Middleware) {
+    let idx = g.pending_mws.len().to_u32()
+    g.pending_mws.push(move mw)
+    g.scoped_local_mws.push(idx)
+}
+
+/// Attaches scoped `CORS` middleware to `g`.
+pub fn AppGroup.use_cors(mut g: AppGroup, move cfg: CorsConfig = CorsConfig.default()) {
+    g.use_inline_mw(Middleware.Cors(move cfg))
+}
+
+/// Attaches scoped `JWT` middleware (Post-Quantum `ML-DSA-65` default) to `g`.
+pub fn AppGroup.use_jwt(mut g: AppGroup, move cfg: JwtConfig) {
+    g.use_inline_mw(Middleware.Jwt(move cfg))
+}
+
+/// Attaches scoped `KeyAuth` middleware to `g`.
+pub fn AppGroup.use_key_auth(mut g: AppGroup, move cfg: KeyAuthConfig) {
+    g.use_inline_mw(Middleware.KeyAuth(move cfg))
+}
+
+/// Attaches scoped `BasicAuth` middleware to `g`.
+pub fn AppGroup.use_basic_auth(mut g: AppGroup, move cfg: BasicAuthConfig) {
+    g.use_inline_mw(Middleware.BasicAuth(move cfg))
+}
+
+/// Attaches scoped `CSRF` middleware to `g`.
+pub fn AppGroup.use_csrf(mut g: AppGroup, move cfg: CsrfConfig = CsrfConfig.default()) {
+    g.use_inline_mw(Middleware.Csrf(move cfg))
+}
+
+/// Attaches scoped `RateLimiter` middleware to `g`.
+pub fn AppGroup.use_rate_limit(mut g: AppGroup, move cfg: RateLimitConfig = RateLimitConfig.default()) {
+    g.use_inline_mw(Middleware.RateLimit(move cfg))
+}
+
+/// Attaches scoped `Compress` middleware to `g`.
+pub fn AppGroup.use_compress(mut g: AppGroup, cfg: CompressConfig = CompressConfig.default()) {
+    g.use_inline_mw(Middleware.Compress(cfg))
+}
+
+/// Attaches scoped `Secure` security headers middleware to `g`.
+pub fn AppGroup.use_secure(mut g: AppGroup, move cfg: SecureConfig = SecureConfig.default()) {
+    g.use_inline_mw(Middleware.Secure(move cfg))
+}
+
+/// Attaches scoped `Timeout` middleware to `g`.
+pub fn AppGroup.use_timeout(mut g: AppGroup, move cfg: TimeoutConfig = TimeoutConfig.default()) {
+    g.use_inline_mw(Middleware.Timeout(move cfg))
+}
+
+/// Attaches scoped `ConcurrencyLimit` load-shedding middleware to `g`.
+pub fn AppGroup.use_concurrency_limit(mut g: AppGroup, cfg: ConcurrencyLimitConfig = ConcurrencyLimitConfig.default()) {
+    g.use_inline_mw(Middleware.ConcurrencyLimit(cfg))
+}
+
+/// Attaches scoped `ResponseCache` middleware to `g`.
+pub fn AppGroup.use_response_cache(mut g: AppGroup, cfg: CacheConfig = CacheConfig.default()) {
+    g.use_inline_mw(Middleware.ResponseCache(cfg))
+}
+
+/// Attaches scoped W3C `Trace` context middleware to `g`.
+pub fn AppGroup.use_trace(mut g: AppGroup, move cfg: TraceConfig = TraceConfig.default()) {
+    g.use_inline_mw(Middleware.Trace(move cfg))
+}
+
+/// Attaches scoped `Metrics` middleware to `g`.
+pub fn AppGroup.use_metrics(mut g: AppGroup, move cfg: MetricsConfig = MetricsConfig.default()) {
+    g.use_inline_mw(Middleware.Metrics(move cfg))
 }
 
 /// Appends an OpenAPI tag inherited by child routes and subgroups.
@@ -87,12 +164,31 @@ pub fn AppGroup.group(mut g: AppGroup, sub_prefix: str, body: (mut AppGroup) -> 
     let sub = AppGroup {
         prefix: join_route_path(g.prefix, sub_prefix),
         middleware_ids: g.middleware_ids.clone(),
+        pending_mws: [],
+        scoped_local_mws: [],
         tags: g.tags.clone(),
         security: g.security.clone(),
         entries: [],
     }
     body(mut sub)
-    Vec.append_move(mut g.entries, move sub.entries)
+    let base = g.pending_mws.len().to_u32()
+    Vec.append_move(mut g.pending_mws, move sub.pending_mws)
+    for entry in move sub.entries {
+        let merged = g.scoped_local_mws.clone()
+        for lidx in entry.local_mw_indices {
+            merged.push(base + lidx)
+        }
+        g.entries.push(AppGroupRoute {
+            method: entry.method,
+            pattern: move entry.pattern,
+            slot: entry.slot,
+            name: move entry.name,
+            middleware_ids: move entry.middleware_ids,
+            local_mw_indices: move merged,
+            tags: move entry.tags,
+            security: move entry.security,
+        })
+    }
 }
 
 priv fn AppGroup.push_slot(mut g: AppGroup, method: http.Method, path: str, slot: HandlerSlot) -> u64 {
@@ -103,6 +199,7 @@ priv fn AppGroup.push_slot(mut g: AppGroup, method: http.Method, path: str, slot
         slot,
         name: "",
         middleware_ids: g.middleware_ids.clone(),
+        local_mw_indices: g.scoped_local_mws.clone(),
         tags: g.tags.clone(),
         security: g.security.clone(),
     })
@@ -911,20 +1008,31 @@ pub fn App.any_id(mut app: App, path: str, handler_id: u32) -> Vec<u32> fails { 
     ids
 }
 
-/// Mounts all routes collected in an `AppGroup` onto `app`.
+/// Mounts all routes collected in an `AppGroup` onto `app` (registering any inline scoped middleware).
 pub fn App.mount_group(mut app: App, move g: AppGroup) -> Vec<u32> fails { RouteError } {
+    let real_ids = Vec.with_capacity<u32>(g.pending_mws.len())
+    for mw in move g.pending_mws {
+        real_ids.push(app.register_mw(move mw))
+    }
     let ids = Vec.with_capacity<u32>(g.entries.len())
     for entry in move g.entries {
         let hid = match entry.slot {
             .Pure { .. } | .StaticAsset { .. } | .StaticBundle { .. } | .MetricsAsset { .. } | .HealthAsset { .. } => NO_ROUTE,
             .Service { id } => id,
         }
+        let mw_ids = move entry.middleware_ids
+        for lidx in entry.local_mw_indices {
+            let i = lidx.to_u64()
+            if i < real_ids.len() {
+                mw_ids.push(real_ids[i])
+            }
+        }
         let route_id = app.router.add_with_meta(
             entry.method,
             entry.pattern,
             hid,
             entry.name,
-            move entry.middleware_ids,
+            move mw_ids,
             move entry.tags,
             move entry.security,
         )?
@@ -956,6 +1064,64 @@ pub fn App.reverse(app: App, name: str, params: [(str, str)]) -> str fails { Rev
 /// Read-only view of all registered routes for introspection.
 pub fn App.routes(app: App) -> [RouteInfo] from { app } {
     app.router.routes()
+}
+
+priv fn push_padded_col(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    if s.len() < width {
+        for _ in 0u64..(width - s.len()) {
+            out.push_byte(' ')
+        }
+    }
+}
+
+/// Formats all registered routes on `app` into a clean aligned ASCII startup table
+/// (`METHOD`, `PATTERN`, `NAME`, `TAGS`, `MW`).
+pub fn App.format_routes(app: App) -> str {
+    let routes = app.router.routes()
+    let max_pat: u64 = 7u64
+    let max_name: u64 = 4u64
+    for r in routes {
+        if r.pattern.len() > max_pat { max_pat = r.pattern.len() }
+        if r.name.len() > max_name { max_name = r.name.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64 + routes.len() * 64u64)
+    push_padded_col(mut out, "METHOD", 8u64)
+    out.push_str("  ")
+    push_padded_col(mut out, "PATTERN", max_pat)
+    out.push_str("  ")
+    push_padded_col(mut out, "NAME", max_name)
+    out.push_str("  MW  TAGS\n")
+    for i in 0u64..routes.len() {
+        let r = routes[i]
+        push_padded_col(mut out, method_name(r.method), 8u64)
+        out.push_str("  ")
+        push_padded_col(mut out, r.pattern, max_pat)
+        out.push_str("  ")
+        let nm = if r.name.is_empty() { "-" } else { r.name }
+        push_padded_col(mut out, nm, max_name)
+        out.push_str("  ")
+        let mw_cnt = if i < app.compiled_chains.len() { app.compiled_chains[i].len() } else { 0u64 }
+        out.push_u64(mw_cnt)
+        out.push_str("   ")
+        if r.tags.is_empty() {
+            out.push_byte('-')
+        } else {
+            for ti in 0u64..r.tags.len() {
+                if ti > 0u64 { out.push_byte(',') }
+                out.push_str(r.tags[ti])
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+/// Prints the aligned startup route table (`app.format_routes()`) to standard output.
+pub fn App.print_routes(app: App) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let table = app.format_routes()
+    let raw: [u8] = table
+    std.sys.Stdio.write_out(raw)?
 }
 
 // --- Opt-In Zero-Overhead OpenAPI 3.1 & Swagger UI / Scalar ---

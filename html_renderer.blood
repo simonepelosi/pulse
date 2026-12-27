@@ -1,0 +1,48 @@
+namespace pulse
+
+// ============================================================================
+// Native Blood `html` Package Adapter (`html_renderer.blood`)
+//
+// Bridges Blood's first-party XSS-safe `html` package (`html.Html`,
+// `html.Buffer`, `html.Render`) directly into `pulse.Response` and `Context`.
+// ============================================================================
+
+/// Builds a `text/html; charset=utf-8` `Response` directly from an owned XSS-safe `html.Html` document.
+pub fn Response.html_doc(status: u16, move doc: html.Html) -> Response {
+    Response.html(status, doc.into_str())
+}
+
+/// Renders any `html.Render` value through `html.Buffer` into a `text/html; charset=utf-8` `Response`.
+pub fn Response.html_render<T: html.Render>(status: u16, value: T) -> Response {
+    let buf = html.Buffer.new()
+    buf.render(value)
+    Response.html_doc(status, buf.finish())
+}
+
+/// Context convenience helper returning an XSS-safe `html.Html` response.
+pub fn Context.html_doc(_c: Context, status: u16, move doc: html.Html) -> Response {
+    Response.html_doc(status, move doc)
+}
+
+/// Context convenience helper rendering any `html.Render` value into an HTML `Response`.
+pub fn Context.html_render<T: html.Render>(_c: Context, status: u16, value: T) -> Response {
+    Response.html_render(status, value)
+}
+
+/// Builds a standards-compliant HTML5 shell document (`<!DOCTYPE html>`) with escaped `<title>`
+/// and embedded trusted `body` markup via Blood's `html.Buffer`.
+pub fn html_page_document(title: str, body: html.Html, lang: str = "en") -> html.Html {
+    let buf = html.Buffer.with_capacity(256u64 + body.as_str().len())
+    buf.doctype()
+    buf.open("html", [("lang", lang.clone())])
+    buf.open("head", [])
+    buf.void_element("meta", [("charset", "utf-8")])
+    buf.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
+    buf.element("title", [], title)
+    buf.close("head")
+    buf.open("body", [])
+    buf.html(body)
+    buf.close("body")
+    buf.close("html")
+    buf.finish()
+}

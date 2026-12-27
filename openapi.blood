@@ -19,54 +19,111 @@ priv const ASSET_OPENAPI_DOCS: u8 = 1u8
 /// injecting `"description"` when `doc` is non-empty and prepending `,` when `comma` is true.
 /// Used by `@derive(pulse.ToSchema)` generated code and manual schema builders.
 pub fn schema_push_field(mut out: std.bytes.Bytes, name: str, schema_json: str, doc: str, comma: bool) {
+    schema_push_field_with_extra(mut out, name, schema_json, comma, doc, "")
+}
+
+/// Appends one JSON Schema property entry into `out` (`"name":<schema>`), injecting optional
+/// `"description"` and pre-serialized JSON Schema constraint members (`extra_json`, e.g.
+/// `"\"minLength\":3,\"format\":\"email\""`). Used by `@derive(pulse.ToSchema)`.
+pub fn schema_push_field_with_extra(
+    mut out: std.bytes.Bytes,
+    name: str,
+    schema_json: str,
+    comma: bool,
+    doc: str,
+    extra_json: str,
+) {
     if comma {
         out.push_byte(',')
     }
     std.json.push_str(mut out, name)
     out.push_byte(':')
-    if doc.is_empty() {
+    if doc.is_empty() && extra_json.is_empty() {
         out.push_str(schema_json)
     } else {
-        push_schema_with_desc(mut out, schema_json, doc)
+        push_schema_with_extras(mut out, schema_json, doc, extra_json)
     }
 }
 
-/// Injects `"description":"..."` into a JSON Schema object string (`{...}`) without re-parsing.
-priv fn push_schema_with_desc(mut out: std.bytes.Bytes, schema_json: str, doc: str) {
+/// Injects optional `"description"` and raw JSON member fragment `extra_json` into `{...}`.
+priv fn push_schema_with_extras(mut out: std.bytes.Bytes, schema_json: str, doc: str, extra_json: str) {
     let raw: [u8] = schema_json
     let n = raw.len()
     if n >= 2u64 && raw[0] == '{' && raw[n - 1u64] == '}' {
-        // Check if object is empty `{}` vs populated `{...}`
         let inner = std.text.from_utf8_slice(raw[0..(n - 1u64)]) ?? "{"
         out.push_str(inner)
-        if n > 2u64 {
-            out.push_byte(',')
+        let has_prev = n > 2u64
+        if !doc.is_empty() {
+            if has_prev { out.push_byte(',') }
+            out.push_str("\"description\":")
+            std.json.push_str(mut out, doc)
+            has_prev = true
         }
-        out.push_str("\"description\":")
-        std.json.push_str(mut out, doc)
+        if !extra_json.is_empty() {
+            if has_prev { out.push_byte(',') }
+            out.push_str(extra_json)
+        }
         out.push_byte('}')
     } else {
         out.push_str(schema_json)
     }
 }
 
+/// Field-level OpenAPI 3.1 / JSON Schema 2020-12 constraint attributes for `@derive(pulse.ToSchema)`.
+///
+/// Example:
+/// ```blood
+/// @derive(std.Json, pulse.Validate, pulse.ToSchema)
+/// pub struct Signup {
+///     @pulse.Validate(non_empty, min_len: 3, max_len: 64)
+///     @pulse.ToSchema(min_len: 3, max_len: 64, example: "alice")
+///     pub username: str
+///     @pulse.Validate(email)
+///     @pulse.ToSchema(format: "email")
+///     pub email: str
+///     @pulse.Validate(min: 18, max: 120)
+///     @pulse.ToSchema(min: 18, max: 120)
+///     pub age: u8
+/// }
+/// ```
+pub struct SchemaAttrs {
+    /// Emits `"minLength": N` for strings (when > 0).
+    pub min_len: i64 = 0
+    /// Emits `"maxLength": N` for strings (when > 0).
+    pub max_len: i64 = 0
+    /// Emits `"minimum": N` for numeric fields.
+    pub min: i64 = 0
+    /// Emits `"maximum": N` for numeric fields.
+    pub max: i64 = 0
+    /// Emits `"format": "..."` (e.g. `"email"`, `"uri"`, `"uuid"`, `"date-time"`).
+    pub format: str = ""
+    /// Emits `"example": "..."` string example value.
+    pub example: str = ""
+    /// Comma-separated allow-list emitted as `"enum": [...]`.
+    pub one_of: str = ""
+    /// Marks the property `"deprecated": true`.
+    pub deprecated: bool = false
+}
+
 /// Compile-time `@deriver` trait producing an OpenAPI 3.1 / JSON Schema 2020-12 JSON string.
 ///
 /// Supports:
 /// - `@derive(pulse.ToSchema)` on structs (recursive nested types, `///` doc comments as
-///   `"description"`, automatic exclusion of `Option<T>` and defaulted fields from `"required"`,
-///   omission of `priv` fields).
+///   `"description"`, `@pulse.ToSchema(...)` JSON Schema 2020-12 constraints, automatic exclusion
+///   of `Option<T>` and defaulted fields from `"required"`, omission of `priv` fields).
 /// - `@derive(pulse.ToSchema)` on enums (unit-only enums -> `{"type":"string","enum":[...]}`,
 ///   payload enums -> `{"oneOf":[...]}`).
 /// - `@derive(pulse.ToSchema)` on refined types (delegates to the base type).
 @deriver(
     derive_to_schema,
+    attrs: SchemaAttrs,
     uses: [
         std.bytes.Bytes,
         std.bytes.Bytes.new,
         std.bytes.Bytes.push_str,
         std.bytes.Bytes.into_str_lossy,
         pulse.schema_push_field,
+        pulse.schema_push_field_with_extra,
     ],
 )
 pub trait ToSchema {
@@ -150,9 +207,99 @@ priv fn meta_push_str(
     meta_call(mut b, push_str_def, [meta_arg_inout(loc), meta_arg_read(sv)])
 }
 
+priv fn compile_schema_field_extra(f: std.meta.Field) -> str {
+    if f.attrs.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let sep = false
+    for arg in f.attrs {
+        if arg.key == "min_len" {
+            if arg.value is .Int { value } {
+                if sep { out.push_byte(',') }
+                out.push_str("\"minLength\":")
+                out.push_i64(value)
+                sep = true
+            }
+        } else if arg.key == "max_len" {
+            if arg.value is .Int { value } {
+                if sep { out.push_byte(',') }
+                out.push_str("\"maxLength\":")
+                out.push_i64(value)
+                sep = true
+            }
+        } else if arg.key == "min" {
+            if arg.value is .Int { value } {
+                if sep { out.push_byte(',') }
+                out.push_str("\"minimum\":")
+                out.push_i64(value)
+                sep = true
+            }
+        } else if arg.key == "max" {
+            if arg.value is .Int { value } {
+                if sep { out.push_byte(',') }
+                out.push_str("\"maximum\":")
+                out.push_i64(value)
+                sep = true
+            }
+        } else if arg.key == "format" {
+            if arg.value is .Str { value } {
+                if !value.is_empty() {
+                    if sep { out.push_byte(',') }
+                    out.push_str("\"format\":")
+                    std.json.push_str(mut out, value)
+                    sep = true
+                }
+            }
+        } else if arg.key == "example" {
+            if arg.value is .Str { value } {
+                if !value.is_empty() {
+                    if sep { out.push_byte(',') }
+                    out.push_str("\"example\":")
+                    std.json.push_str(mut out, value)
+                    sep = true
+                }
+            }
+        } else if arg.key == "one_of" {
+            if arg.value is .Str { value } {
+                if !value.is_empty() {
+                    if sep { out.push_byte(',') }
+                    out.push_str("\"enum\":[")
+                    let raw: [u8] = value
+                    let n = raw.len()
+                    let pos: u64 = 0u64
+                    let first = true
+                    while pos <= n {
+                        let comma = std.bytes.find_byte(raw, pos, n, ',')
+                        let item = (std.text.from_utf8_slice(raw[pos..comma]) ?? "").trim()
+                        if !item.is_empty() {
+                            if !first { out.push_byte(',') }
+                            std.json.push_str(mut out, item)
+                            first = false
+                        }
+                        if comma >= n { break }
+                        pos = comma + 1u64
+                    }
+                    out.push_byte(']')
+                    sep = true
+                }
+            }
+        } else if arg.key == "deprecated" {
+            if arg.value is .Bool { value } {
+                if value {
+                    if sep { out.push_byte(',') }
+                    out.push_str("\"deprecated\":true")
+                    sep = true
+                }
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
 /// Compile-time deriver function invoked by `@derive(pulse.ToSchema)`.
 pub fn derive_to_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
-    if s.target.id >= s.defs.len() || s.uses.len() < 5u64 {
+    if s.target.id >= s.defs.len() || s.uses.len() < 6u64 {
         return std.meta.DerivePlan.Refuse {
             field: "",
             reason: "ToSchema deriver internal schema metadata missing",
@@ -164,6 +311,7 @@ pub fn derive_to_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
     let push_str_def = s.uses[2]
     let into_str_def = s.uses[3]
     let push_field_def = s.uses[4]
+    let push_field_extra_def = s.uses[5]
 
     let info = s.defs[s.target.id]
     let b = std.meta.builder(s)
@@ -198,17 +346,34 @@ pub fn derive_to_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
                 let fname = meta_str(mut b, f.name)
                 let fdoc = meta_str(mut b, f.doc)
                 let fcomma = meta_bool(mut b, emitted_any)
-                stmts.push(meta_call(
-                    mut b,
-                    push_field_def,
-                    [
-                        meta_arg_inout(loc),
-                        meta_arg_read(fname),
-                        meta_arg_read(f_schema),
-                        meta_arg_read(fdoc),
-                        meta_arg_read(fcomma),
-                    ],
-                ))
+                let extra = compile_schema_field_extra(f)
+                if extra.is_empty() {
+                    stmts.push(meta_call(
+                        mut b,
+                        push_field_def,
+                        [
+                            meta_arg_inout(loc),
+                            meta_arg_read(fname),
+                            meta_arg_read(f_schema),
+                            meta_arg_read(fdoc),
+                            meta_arg_read(fcomma),
+                        ],
+                    ))
+                } else {
+                    let fextra = meta_str(mut b, extra)
+                    stmts.push(meta_call(
+                        mut b,
+                        push_field_extra_def,
+                        [
+                            meta_arg_inout(loc),
+                            meta_arg_read(fname),
+                            meta_arg_read(f_schema),
+                            meta_arg_read(fcomma),
+                            meta_arg_read(fdoc),
+                            meta_arg_read(fextra),
+                        ],
+                    ))
+                }
                 emitted_any = true
                 if meta_is_required_field(s, f) {
                     req_names.push(f.name.clone())
