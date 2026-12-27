@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Deterministic, checksum-verified Blood toolchain installer for CI and local setups.
-# Pins Blood v0.0.23 and verifies SHA-256 against the official anomalyco/blood release.
+# Pins Blood v0.0.25 and verifies SHA-256 against the official anomalyco/blood release.
 set -euo pipefail
 
-BLOOD_VERSION="${BLOOD_VERSION:-0.0.23}"
+BLOOD_VERSION="${BLOOD_VERSION:-0.0.25}"
 INSTALL_DIR="${BLOOD_INSTALL_DIR:-${HOME}/.blood/toolchains/v${BLOOD_VERSION}}"
 BIN_DIR="${BLOOD_BIN_DIR:-${HOME}/.blood/bin}"
 
@@ -13,15 +13,15 @@ ARCH="$(uname -m)"
 case "${OS}/${ARCH}" in
     Linux/x86_64)
         ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-        EXPECTED_SHA256="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+        EXPECTED_SHA256="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
         ;;
     Linux/aarch64|Linux/arm64)
         ASSET="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
-        EXPECTED_SHA256="d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
+        EXPECTED_SHA256="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
         ;;
     Darwin/arm64)
         ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-        EXPECTED_SHA256="f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
+        EXPECTED_SHA256="d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
         ;;
     *)
         echo "error: unsupported platform ${OS}/${ARCH} for pinned Blood v${BLOOD_VERSION}" >&2
@@ -29,7 +29,7 @@ case "${OS}/${ARCH}" in
         ;;
 esac
 
-if [[ "${BLOOD_VERSION}" != "0.0.23" ]]; then
+if [[ "${BLOOD_VERSION}" != "0.0.25" ]]; then
     echo "error: update pinned SHA-256 table in scripts/install-blood.sh before bumping BLOOD_VERSION" >&2
     exit 1
 fi

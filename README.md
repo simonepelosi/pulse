@@ -10,7 +10,7 @@
   <a href="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/simonepelosi/pulse/actions/workflows/security.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/security.yml/badge.svg" alt="Security"></a>
   <a href="https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-blue.svg" alt="Version"></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-v0.0.23-crimson.svg" alt="Blood"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-v0.0.25-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="docs/rfc-001.md"><img src="https://img.shields.io/badge/std.Unsafe%20%2F%20FFI-zero-brightgreen.svg" alt="Zero Unsafe/FFI"></a>
   <a href="crypto_mldsa.blood"><img src="https://img.shields.io/badge/Post--Quantum-FIPS%20203%2F204%20Default-blueviolet.svg" alt="Post-Quantum Default"></a>
@@ -21,7 +21,7 @@ A minimal, ultra-low-overhead, **Post-Quantum-by-default** HTTP web framework bu
 
 `pulse` exceeds Go Echo `v5.5.0` in both features and performance while staying 100% Blood-native: **value-returning handlers**, **compile-time typed domain errors (`IntoHttpError`)**, **`needs`-based dependency injection**, **NIST FIPS 203 (`ML-KEM-768` / `X25519-MLKEM768`) & FIPS 204 (`ML-DSA-65`) Post-Quantum crypto by default**, **zero `std.Unsafe` / zero FFI**, **100.0% symbol & line coverage**, **first-class in-memory testing (`TestApp` & cookie-jar `TestSession`)**, and **zero-overhead opt-in OpenAPI 3.1 / Swagger UI & Scalar**.
 
-> **Release `v0.2.0`:** Built and verified against **Blood `v0.0.23` (`#d1b78d0b`)** and official `pkg/http`. See [`docs/limitations.md`](docs/limitations.md) for documented compiler constraints and idiomatic workarounds.
+> **Release `v0.2.0`:** Built and verified against **Blood `v0.0.25`** and official `pkg/http`. See [`docs/limitations.md`](docs/limitations.md) for documented compiler constraints and idiomatic workarounds.
 
 ---
 
@@ -34,7 +34,7 @@ A minimal, ultra-low-overhead, **Post-Quantum-by-default** HTTP web framework bu
    - **NIST FIPS 204 `ML-DSA-65`** is the default JWT signing/verification algorithm (`JwtConfig.default()`, `jwt_sign_pq`, JWKS `kty: "AKP"`), with Grover-safe **`HS512`** as the default symmetric HMAC.
    - **NIST FIPS 203 `ML-KEM-768`** & IETF **Hybrid `X25519-MLKEM768`** power asymmetric PQ sealed envelopes (`pq_seal_envelope`/`pq_open_envelope`) and PQ sealed cookies (`with_pq_sealed_cookie`/`pq_sealed_cookie`).
    - **256-bit Grover-safe symmetric defaults** everywhere: **AES-256-GCM (32-byte key required)** for encrypted cookies/sessions, **HMAC-SHA-512** for signed cookies, and **256-bit** CSPRNG session IDs & SHA3-256 CSRF tokens.
-   - *Transport note (`pkg/tls v0.0.23`):* 256-bit TLS 1.3 cipher suites (`AES-256-GCM-SHA384`, `ChaCha20-Poly1305`) are active; hybrid TLS KEX `X25519MLKEM768 (0x11ec)` is pending upstream `pkg/tls` (tracked via `pulse.pulse_pq_status()`).
+   - *Transport note (`pkg/tls v0.0.25`):* 256-bit TLS 1.3 cipher suites (`AES-256-GCM-SHA384`, `ChaCha20-Poly1305`) are active; hybrid TLS KEX `X25519MLKEM768 (0x11ec)` is pending upstream `pkg/tls` (tracked via `pulse.pulse_pq_status()`).
 3. **Value-Returning Handlers & Typed Domain Errors (`IntoHttpError`):**
    - Handlers return `Response` (failing with typed domain enums or `HttpError`), preventing double-writes or forgotten responses and hiding `internal` diagnostics unless `app.set_debug(true)`.
 4. **Simple Composable Middleware + `needs` DI (`pulse.Dispatch`):**
@@ -273,7 +273,7 @@ blood check && blood test && blood lint && python3 scripts/coverage-gate.py --mi
 | [**Developer Guide (`docs/guide.md`)**](docs/guide.md) | Complete step-by-step manual: routing, groups, Post-Quantum JWT/cookies, `Context`/`Response`, `IntoHttpError`, `needs` DI, binder/validation, middleware suite, OpenAPI 3.1/Swagger, SSE/WS, testing & deployment |
 | [**Architecture Deep-Dive (`docs/architecture.md`)**](docs/architecture.md) | Flat radix tree internals, zero-copy `MwSlot`/`MwStore` pipeline, LIFO header fusion, atomic circular-slab cache, pure-Blood FIPS 203/204 PQ crypto, `pkg/http` keep-alive contract & multi-core scaling |
 | [**RFC-001 (`docs/rfc-001.md`)**](docs/rfc-001.md) | Architectural vision, 5 non-negotiable pillars & module layout |
-| [**Known Limitations (`docs/limitations.md`)**](docs/limitations.md) | Blood `v0.0.23` pre-alpha constraints & idiomatic workarounds |
+| [**Known Limitations (`docs/limitations.md`)**](docs/limitations.md) | Blood `v0.0.25` pre-alpha constraints & idiomatic workarounds |
 | [**Example App (`examples/rest_api.blood`)**](examples/rest_api.blood) | Full CRUD Tasks REST API (`needs` DI + `std.sync.Mutex` + `Validate` + `KeyAuth` + Swagger UI + Loopback tests) |
 | [**Changelog (`CHANGELOG.md`)**](CHANGELOG.md) | Release notes for `v0.2.0` & `v0.1.0-alpha.1` |
 | [**Contributing (`CONTRIBUTING.md`)**](CONTRIBUTING.md) | Verification gates, coding conventions & commit guidelines |
