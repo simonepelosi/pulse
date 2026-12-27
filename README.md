@@ -7,6 +7,7 @@
 </p>
 
 <p align="center">
+  <a href="https://simonepelosi.github.io/pulse/"><img src="https://img.shields.io/badge/website-pulse-e11d48.svg" alt="Website"></a>
   <a href="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/simonepelosi/pulse/actions/workflows/security.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/security.yml/badge.svg" alt="Security"></a>
   <a href="https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-blue.svg" alt="Version"></a>
