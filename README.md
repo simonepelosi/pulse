@@ -207,50 +207,53 @@ For a complete end-to-end example combining **`needs { TaskRepo }` DI**, **`std.
 
 All benchmarks were measured on **Apple M4 Pro (14-core ARM64, macOS)** using identical **40-route GitHub-like API topologies**, identical JSON payloads, and identical middleware stacks (`RequestID + Secure + CORS`).
 
-- **Toolchains:** `blood 0.0.23` (`-O3`, `--release --opt 3 --lto thin`) vs **`go 1.27.5`** + **`github.com/labstack/echo/v5 v5.5.0`**
+- **Toolchains:** `blood 0.0.25` (`-O3`, `--release --opt 3 --lto thin`) vs **`go 1.27.5`** + **`github.com/labstack/echo/v5 v5.5.0`**
 - **Release server binary size:** `pulse` **2.0 MiB** vs Echo v5 **9.9 MiB** (**4.95× smaller**)
 
 ### 1. Router Microbenchmarks (40 Routes, Single-Core)
 
 | Route Case | `pulse v0.2.0` (`blood bench -O3`) | Echo `v5.5.0` (Go `1.27.5`) | Speedup (`pulse`) |
 | :--- | ---: | ---: | ---: |
-| **Wildcard** (`/static/...`) | **8.11 ns** (0 alloc) | 14.40 ns (0 alloc) | **1.78× faster** |
-| **Param1** (`/api/v1/users/42`) | **14.56 ns** (0 alloc) | 25.69 ns (0 alloc) | **1.76× faster** |
-| **Static** (`/api/v1/users/admin/dashboard`) | **16.55 ns** (0 alloc) | 30.60 ns (0 alloc) | **1.85× faster** |
-| **Backtrack** (`/api/v1/users/admin/posts/99`) | **25.54 ns** (0 alloc) | 47.18 ns (0 alloc) | **1.85× faster** |
-| **Param3** (`/api/v1/repos/:o/:r/issues/:n/comments`) | **25.64 ns** (0 alloc) | 53.88 ns (0 alloc) | **2.10× faster** |
-| **405 Method Not Allowed** (with `Allow`) | **30.62 ns** (0 alloc) | 69.04 ns (16 B / 1 alloc) | **2.25× faster** |
-| **404 Not Found** | **42.42 ns** (0 alloc) | 45.63 ns (0 alloc) | **1.08× faster** |
+| **Wildcard** (`/static/...`) | **7.52 ns** (0 alloc) | 14.40 ns (0 alloc) | **1.91× faster** |
+| **Param1** (`/api/v1/users/42`) | **16.74 ns** (0 alloc) | 25.69 ns (0 alloc) | **1.53× faster** |
+| **Static** (`/api/v1/users/admin/dashboard`) | **17.64 ns** (0 alloc) | 30.60 ns (0 alloc) | **1.73× faster** |
+| **Param3** (`/api/v1/repos/:o/:r/issues/:n/comments`) | **26.31 ns** (0 alloc) | 53.88 ns (0 alloc) | **2.05× faster** |
+| **Backtrack** (`/api/v1/users/admin/posts/99`) | **27.31 ns** (0 alloc) | 47.18 ns (0 alloc) | **1.73× faster** |
+| **405 Method Not Allowed** (with `Allow`) | **33.03 ns** (0 alloc) | 69.04 ns (16 B / 1 alloc) | **2.09× faster** |
+| **404 Not Found** | **33.85 ns** (0 alloc) | 45.63 ns (0 alloc) | **1.35× faster** |
 
-### 2. Pipeline & JSON Roundtrip Microbenchmarks (vs Raw `pkg/http` & Echo `v5.5.0`)
+### 2. Pipeline & Wire `PulseHandler` Microbenchmarks (vs Raw `pkg/http` & Echo `v5.5.0`)
 
 | Workload (40-route app) | `pulse v0.2.0` (`blood bench -O3`) | Echo `v5.5.0` (Go `1.27.5`) | Speedup (`pulse`) |
 | :--- | ---: | ---: | ---: |
-| **Raw `pkg/http` baseline** (wire parse + JSON) | **103.5 ns** (2.2 MiB RSS) | — | Direct `pkg/http` floor |
-| **POST JSON bind + Validate + JSON** (`/api/v1/echo`) | **155.3 ns** (2.6 MiB RSS) | 1,251 ns (5,668 B / 17 allocs) | **8.06× faster** |
-| **`pulse` bare JSON** (`GET /api/v1/users/42`) | **185.8 ns** (2.6 MiB RSS) | 303.8 ns (120 B / 4 allocs) | **1.64× faster** |
-| **Pre-cached OpenAPI** (`GET /openapi.json`) | **216.5 ns** (2.6 MiB RSS) | 152.2 ns (32 B / 2 allocs) | O(1) cached (+ zero-alloc `PreparedReply` on wire) |
-| **MW stack** (`RequestID + Secure + CORS`) | **505.5 ns** (2.7 MiB RSS) | 737.7 ns (264 B / 12 allocs) | **1.46× faster** (down from 996 ns in v0.1!) |
-| **MW stack + RateLimiter** (`+ X-RateLimit-Reset`) | **715.1 ns** (2.8 MiB RSS) | 1,031 ns (361 B / 18 allocs) | **1.44× faster** (down from 1,206 ns in v0.1!) |
+| **Raw `pkg/http` baseline** (wire parse + JSON) | **101.2 ns** (2.1 MiB RSS) | — | Direct `pkg/http` floor |
+| **`PulseHandler` wire 404** (zero-alloc HTTP/1.1) | **103.3 ns** (2.6 MiB RSS) | — | Single-lookup, 0 `rx` copy |
+| **`PulseHandler` wire OpenAPI** (`/openapi.json`) | **115.7 ns** (2.6 MiB RSS) | 152.2 ns (32 B / 2 allocs) | **1.32× faster** (`PreparedReply` zero-alloc) |
+| **`PulseHandler` wire `/healthz`** (zero-alloc probe) | **128.7 ns** (2.7 MiB RSS) | — | Single-lookup, 0 `rx` copy |
+| **`PulseHandler` wire `POST /echo`** (bind + Validate + JSON) | **145.9 ns** (2.7 MiB RSS) | 1,251 ns (5,668 B / 17 allocs) | **8.57× faster** |
+| **`PulseHandler` wire `GET /users/42`** (single-lookup JSON) | **149.6 ns** (2.7 MiB RSS) | 303.8 ns (120 B / 4 allocs) | **2.03× faster** |
+| **`pulse` `handle_request` bare JSON** (`GET /users/42`) | **171.3 ns** (2.6 MiB RSS) | 303.8 ns (120 B / 4 allocs) | **1.77× faster** |
+| **MW stack** (`RequestID + Secure + CORS`) | **500.3 ns** (2.7 MiB RSS) | 737.7 ns (264 B / 12 allocs) | **1.47× faster** (down from 996 ns in v0.1!) |
+| **MW stack + RateLimiter** (`+ X-RateLimit-Reset`) | **718.4 ns** (2.8 MiB RSS) | 1,031 ns (361 B / 18 allocs) | **1.44× faster** (down from 1,206 ns in v0.1!) |
 
-### 3. Post-Quantum Cryptography & JWT Benchmarks (Pure Blood `-O3`, Zero FFI, Zero Unsafe)
+### 3. Post-Quantum Cryptography & JWT Benchmarks (Pure Blood `v0.0.25 -O3`, Zero FFI, Zero Unsafe)
 
 | Operation / Algorithm | Security Level | Median Latency | Throughput / Core | Peak RSS |
 | :--- | :--- | ---: | ---: | ---: |
-| **JWT Sign — `ML-DSA-65` (PQ Default)** | NIST Cat. 3 (FIPS 204) | **130.4 µs** | ~7,670 ops/s | 2.3 MiB |
-| **JWT Verify — `ML-DSA-65` (PQ Default)** | NIST Cat. 3 (FIPS 204) | **55.3 µs** | ~18,090 ops/s | 2.5 MiB |
-| **Full HTTP + `use_jwt` (`ML-DSA-65`)** | NIST Cat. 3 (FIPS 204) | **56.3 µs** | ~17,775 req/s | 2.7 MiB |
-| **JWT Sign — `HS512` (PQ Symmetric Default)** | 256-bit Grover-safe | **460.3 ns** | ~2.17M ops/s | 2.1 MiB |
-| **JWT Verify — `HS512` (PQ Symmetric Default)** | 256-bit Grover-safe | **700.3 ns** | ~1.43M ops/s | 2.3 MiB |
-| **Full HTTP + `use_jwt` (`HS512`)** | 256-bit Grover-safe | **1.13 µs** | ~888k req/s | 2.6 MiB |
+| **JWT Sign — `ML-DSA-65` (PQ Default)** | NIST Cat. 3 (FIPS 204) | **101.8 µs** | ~9,820 ops/s | 2.3 MiB |
+| **JWT Verify — `ML-DSA-65` (PQ Default)** | NIST Cat. 3 (FIPS 204) | **59.1 µs** | ~16,915 ops/s | 2.5 MiB |
+| **Full HTTP + `use_jwt` (`ML-DSA-65`)** | NIST Cat. 3 (FIPS 204) | **60.4 µs** | ~16,560 req/s | 2.8 MiB |
+| **JWT Sign — `HS512` (PQ Symmetric Default)** | 256-bit Grover-safe | **410.5 ns** | ~2.44M ops/s | 2.0 MiB |
+| **JWT Verify — `HS512` (PQ Symmetric Default)** | 256-bit Grover-safe | **582.9 ns** | ~1.72M ops/s | 2.2 MiB |
+| **Full HTTP + `use_jwt` (`HS512`)** | 256-bit Grover-safe | **1.09 µs** | ~914k req/s | 2.6 MiB |
 | *JWT Sign / Verify — `EdDSA` (Ed25519)* | Classical 128-bit | 8.29 µs / 15.53 µs | ~121k / ~64k ops/s | 2.5 MiB |
 | *JWT Sign / Verify — `ES256` (ECDSA P-256)* | Classical 128-bit | 18.01 µs / 28.91 µs | ~55.5k / ~34.6k ops/s | 2.5 MiB |
 | *JWT Sign / Verify — `HS256`* | Classical 128-bit | 204.4 ns / 431.5 ns | ~4.89M / ~2.32M ops/s | 2.3 MiB |
-| **`ML-DSA-65` KeyGen** (FIPS 204) | NIST Cat. 3 PQ | **55.8 µs** | ~17,910 ops/s | 2.1 MiB |
-| **`ML-KEM-768` KeyGen / Encaps / Decaps** (FIPS 203) | NIST Cat. 3 PQ | **16.3 / 19.7 / 25.2 µs** | ~61k / ~51k / ~40k ops/s | 2.0–2.1 MiB |
+| **`ML-DSA-65` KeyGen** (FIPS 204) | NIST Cat. 3 PQ | **55.0 µs** | ~18,190 ops/s | 2.0 MiB |
+| **`ML-KEM-768` KeyGen / Encaps / Decaps** (FIPS 203) | NIST Cat. 3 PQ | **17.8 / 21.8 / 27.3 µs** | ~56k / ~46k / ~37k ops/s | 2.0 MiB |
 | **Hybrid `X25519-MLKEM768` Encaps / Decaps** | NIST Cat. 3 Hybrid PQ | **40.7 / 45.9 µs** | ~24.6k / ~21.8k ops/s | 2.2 MiB |
 
-> **Highlight:** Verifying a full NIST FIPS 204 **`ML-DSA-65`** Post-Quantum JWT inside a live HTTP middleware pipeline takes just **56.3 µs** in 100% pure safe Blood (**only 1.91×** classical ECDSA P-256 verification and **zero C/FFI dependencies**), scaling to **~240k+ req/s** across 14 cores in under **3 MiB RSS**!
+> **Highlight:** Signing a NIST FIPS 204 **`ML-DSA-65`** Post-Quantum JWT dropped to **101.8 µs** (~9.8k signs/s per core) on Blood `v0.0.25`, and verifying it inside a live HTTP middleware pipeline takes just **60.4 µs** in 100% pure safe Blood with **zero C/FFI dependencies** and under **3 MiB RSS**!
 
 ### 4. Real HTTP/1.1 Keep-Alive Load Benchmarks — Single-Core, Multi-Core & Multi-Process
 
@@ -260,38 +263,38 @@ Measured over real loopback TCP sockets (`ulimit -n 8192`, zero-alloc HTTP/1.1 k
 
 | Scenario | Concurrency | `pulse` req/s | `pulse` p99 | `pulse` RSS | Echo `v5.5.0` req/s | Echo `v5.5.0` p99 | Echo RSS | Throughput / RAM |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /users/:id` (bare) | `c=64` | **171,212** | **0.73 ms** | **3.17 MiB** | 125,147 | 0.95 ms | 16.39 MiB | **+37% / 5.2× less RAM** |
-| `GET /users/:id` (bare) | `c=256` | **172,725** | **1.62 ms** | **3.31 MiB** | 121,941 | 3.10 ms | 20.09 MiB | **+42% / 6.1× less RAM** |
-| `POST /echo` (bind+val) | `c=64` | **171,479** | **0.72 ms** | **3.33 MiB** | 118,124 | 1.05 ms | 20.20 MiB | **+45% / 6.1× less RAM** |
-| `GET /openapi.json` | `c=64` | **164,989** | **0.77 ms** | **3.34 MiB** | 125,891 | 0.98 ms | 20.25 MiB | **+31% / 6.1× less RAM** |
-| `GET /users/:id` (MW) | `c=64` | **166,670** | **0.76 ms** | **3.23 MiB** | 114,613 | 1.07 ms | 16.48 MiB | **+45% / 5.1× less RAM** |
-| `GET /users/:id` (MW) | `c=256` | **168,176** | **1.68 ms** | **3.45 MiB** | 110,494 | 3.40 ms | 20.64 MiB | **+52% / 6.0× less RAM** |
+| `GET /users/:id` (bare) | `c=64` | **163,877** | **0.76 ms** | **3.08 MiB** | 125,147 | 0.95 ms | 16.39 MiB | **+31% / 5.3× less RAM** |
+| `GET /users/:id` (bare) | `c=256` | **163,911** | **1.74 ms** | **3.23 MiB** | 121,941 | 3.10 ms | 20.09 MiB | **+34% / 6.2× less RAM** |
+| `POST /echo` (bind+val) | `c=64` | **163,405** | **0.76 ms** | **3.27 MiB** | 118,124 | 1.05 ms | 20.20 MiB | **+38% / 6.2× less RAM** |
+| `GET /openapi.json` | `c=64` | **153,718** | **0.82 ms** | **3.30 MiB** | 125,891 | 0.98 ms | 20.25 MiB | **+22% / 6.1× less RAM** |
+| `GET /users/:id` (MW) | `c=64` | **155,431** | **0.81 ms** | **3.14 MiB** | 114,613 | 1.07 ms | 16.48 MiB | **+36% / 5.2× less RAM** |
+| `GET /users/:id` (MW) | `c=256` | **155,703** | **1.83 ms** | **3.42 MiB** | 110,494 | 3.40 ms | 20.64 MiB | **+41% / 6.0× less RAM** |
 
-#### Suite B — Multi-Core Single-Process High Concurrency (`8` Shards `pulse` vs `GOMAXPROCS=8` Echo `v5.5.0`)
+#### Suite B — Multi-Core Single-Process High Concurrency (`8` Shards `PulseHandler` vs `GOMAXPROCS=8` Echo `v5.5.0`)
 
 | Scenario | Concurrency | `pulse` req/s | `pulse` p99 | `pulse` RSS | Echo `v5.5.0` req/s | Echo `v5.5.0` p99 | Echo RSS | Throughput / RAM |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /users/:id` (bare) | `c=256` | **177,273** | **1.57 ms** | **5.14 MiB** | 147,769 | 3.35 ms | 26.39 MiB | **+20% / 5.1× less RAM** |
-| `GET /users/:id` (bare) | `c=512` | **177,727** (`0 err`) | **3.20 ms** | **5.33 MiB** | 149,666 (`26 err`) | 5.13 ms | 33.88 MiB | **+19% / 6.4× less RAM** |
-| `GET /users/:id` (bare) | `c=1024` | **179,492** (`0 err`) | **6.16 ms** | **5.55 MiB** | 149,105 (`77 err`) | 9.28 ms | 47.42 MiB | **+20% / 8.5× less RAM** |
-| `POST /echo` (bind+val) | `c=256` | **177,655** | **1.61 ms** | **5.56 MiB** | 147,878 | 3.50 ms | 47.66 MiB | **+20% / 8.6× less RAM** |
-| `GET /users/:id` (MW) | `c=256` | **171,809** | **1.62 ms** | **5.41 MiB** | 147,884 | 3.56 ms | 26.55 MiB | **+16% / 4.9× less RAM** |
-| `GET /users/:id` (MW) | `c=512` | **172,618** (`0 err`) | **3.41 ms** | **5.66 MiB** | 148,426 (`7 err`) | 5.93 ms | 34.05 MiB | **+16% / 6.0× less RAM** |
-| `GET /users/:id` (MW) | `c=1024` | **174,853** (`0 err`) | **6.15 ms** | **6.05 MiB** | 147,333 (`126 err`) | 8.55 ms | 45.44 MiB | **+19% / 7.5× less RAM** |
+| `GET /users/:id` (bare) | `c=256` | **166,413** | **1.71 ms** | **5.14 MiB** | 147,769 | 3.35 ms | 26.39 MiB | **+13% / 5.1× less RAM** |
+| `GET /users/:id` (bare) | `c=512` | **171,502** (`0 err`) | **3.25 ms** | **5.31 MiB** | 149,666 (`26 err`) | 5.13 ms | 33.88 MiB | **+15% / 6.4× less RAM** |
+| `GET /users/:id` (bare) | `c=1024` | **170,639** (`0 err`) | **6.44 ms** | **5.56 MiB** | 149,105 (`77 err`) | 9.28 ms | 47.42 MiB | **+14% / 8.5× less RAM** |
+| `POST /echo` (bind+val) | `c=256` | **170,620** | **1.66 ms** | **5.59 MiB** | 147,878 | 3.50 ms | 47.66 MiB | **+15% / 8.5× less RAM** |
+| `GET /users/:id` (MW) | `c=256` | **159,421** | **1.81 ms** | **5.34 MiB** | 147,884 | 3.56 ms | 26.55 MiB | **+8% / 5.0× less RAM** |
+| `GET /users/:id` (MW) | `c=512` | **159,674** (`0 err`) | **3.57 ms** | **5.59 MiB** | 148,426 (`7 err`) | 5.93 ms | 34.05 MiB | **+8% / 6.1× less RAM** |
+| `GET /users/:id` (MW) | `c=1024` | **157,310** (`0 err`) | **7.10 ms** | **5.98 MiB** | 147,333 (`126 err`) | 8.55 ms | 45.44 MiB | **+7% / 7.6× less RAM** |
 
 #### Suite C — Multi-Process `SO_REUSEPORT` High Concurrency (`8` Independent OS Processes Each)
 
 | Scenario | Concurrency | `pulse` (8 proc) req/s | `pulse` p99 | `pulse` Total RSS | Echo `v5.5.0` (8 proc) req/s | Echo p99 | Echo Total RSS | Throughput / RAM |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /users/:id` (bare) | `c=256` | **173,679** | **1.61 ms** | **22.80 MiB** | 121,292 | 3.16 ms | 89.30 MiB | **+43% / 3.9× less RAM** |
-| `GET /users/:id` (bare) | `c=512` | **173,016** | **3.17 ms** | **22.97 MiB** | 119,489 | 5.96 ms | 97.12 MiB | **+45% / 4.2× less RAM** |
-| `GET /users/:id` (bare) | `c=1024` | **172,100** | **6.23 ms** | **23.17 MiB** | 116,485 | 11.65 ms | 112.47 MiB | **+48% / 4.9× less RAM** |
-| `POST /echo` (bind+val) | `c=256` | **172,828** | **1.62 ms** | **23.19 MiB** | 112,737 | 3.48 ms | 112.53 MiB | **+53% / 4.9× less RAM** |
-| `GET /users/:id` (MW) | `c=256` | **167,835** | **1.69 ms** | **23.03 MiB** | 110,295 | 3.48 ms | 89.53 MiB | **+52% / 3.9× less RAM** |
-| `GET /users/:id` (MW) | `c=512` | **168,143** | **3.28 ms** | **23.31 MiB** | 108,893 | 6.50 ms | 97.39 MiB | **+54% / 4.2× less RAM** |
-| `GET /users/:id` (MW) | `c=1024` | **168,581** | **6.28 ms** | **23.67 MiB** | 107,572 (`160 err`) | 10.59 ms | 107.80 MiB | **+57% / 4.6× less RAM** |
+| `GET /users/:id` (bare) | `c=256` | **168,837** | **1.68 ms** | **22.23 MiB** | 121,292 | 3.16 ms | 89.30 MiB | **+39% / 4.0× less RAM** |
+| `GET /users/:id` (bare) | `c=512` | **168,534** | **3.31 ms** | **22.41 MiB** | 119,489 | 5.96 ms | 97.12 MiB | **+41% / 4.3× less RAM** |
+| `GET /users/:id` (bare) | `c=1024` | **167,832** | **6.46 ms** | **22.64 MiB** | 116,485 | 11.65 ms | 112.47 MiB | **+44% / 5.0× less RAM** |
+| `POST /echo` (bind+val) | `c=256` | **168,945** | **1.68 ms** | **22.67 MiB** | 112,737 | 3.48 ms | 112.53 MiB | **+50% / 5.0× less RAM** |
+| `GET /users/:id` (MW) | `c=256` | **160,991** | **1.78 ms** | **22.84 MiB** | 110,295 | 3.48 ms | 89.53 MiB | **+46% / 3.9× less RAM** |
+| `GET /users/:id` (MW) | `c=512` | **160,694** | **3.49 ms** | **23.14 MiB** | 108,893 | 6.50 ms | 97.39 MiB | **+48% / 4.2× less RAM** |
+| `GET /users/:id` (MW) | `c=1024` | **158,864** (`0 err`) | **6.92 ms** | **23.53 MiB** | 107,572 (`160 err`) | 10.59 ms | 107.80 MiB | **+48% / 4.6× less RAM** |
 
-> *Note:* In Suites B & C, both the 8-core server and the high-concurrency load generator share the same host loopback interface, so the ~179k req/s ceiling reflects combined server + kernel + client saturation on one machine; both frameworks are measured identically under the same load generator.
+> *Note:* In Suites B & C, both the 8-core server and the high-concurrency load generator share the same host loopback interface, so the ~172k req/s ceiling reflects combined server + kernel + client saturation on one machine; both frameworks are measured identically under the same load generator.
 
 ### Verification
 
