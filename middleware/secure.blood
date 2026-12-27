@@ -84,9 +84,9 @@ pub fn secure_apply(cfg: SecureConfig, move res: Response) -> Response {
     res
 }
 
-/// Fast-path application using pre-validated static headers when `res` carries no custom headers yet.
-priv fn secure_apply_compiled(comp: CompiledSecure, move res: Response) -> Response {
-    if !comp.prebaked_headers.is_empty() && res.raw.headers.is_empty() {
+/// Fast-path application using pre-validated static headers when `fast_append` is guaranteed collision-free.
+priv fn secure_apply_compiled(comp: CompiledSecure, fast_append: bool, move res: Response) -> Response {
+    if fast_append && !comp.prebaked_headers.is_empty() {
         return response_with_prevalidated_headers(move res, comp.prebaked_headers)
     }
     let cfg = comp.cfg

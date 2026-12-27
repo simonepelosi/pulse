@@ -101,6 +101,10 @@ priv struct StaticAssetEntry {
     raw: Vec<u8>
     gzip: Option<Vec<u8>>
     zstd: Option<Vec<u8>>
+    headers_raw: str
+    headers_gzip: str
+    headers_zstd: str
+    headers_304: str
 }
 
 /// Zero-syscall, pre-compressed in-memory static asset bundle mountable directly onto `pulse.App`
@@ -163,6 +167,16 @@ pub fn StaticAssetBundle.add_bytes(
         .None
     }
 
+    let base_hdrs = "ETag: $etag\r\nX-Content-Type-Options: nosniff\r\nVary: Accept-Encoding\r\n"
+    let h304 = "ETag: $etag\r\nVary: Accept-Encoding\r\n"
+    if !b.cache_control.is_empty() {
+        let cc_line = Response.no_content(200u16).with_added_header("Cache-Control", b.cache_control).raw.headers
+        base_hdrs.push(cc_line)
+        h304.push(cc_line)
+    }
+    let h_gzip = "${base_hdrs}Content-Encoding: gzip\r\n"
+    let h_zstd = "${base_hdrs}Content-Encoding: zstd\r\n"
+
     b.entries.push(StaticAssetEntry {
         path: move key,
         content_type: content_type.clone(),
@@ -170,6 +184,10 @@ pub fn StaticAssetBundle.add_bytes(
         raw: move data,
         gzip: move gz_opt,
         zstd: move zs_opt,
+        headers_raw: move base_hdrs,
+        headers_gzip: move h_gzip,
+        headers_zstd: move h_zstd,
+        headers_304: move h304,
     })
 }
 
@@ -223,70 +241,96 @@ priv fn StaticAssetBundle.find_entry_idx(b: StaticAssetBundle, rel_path: str) ->
     .None
 }
 
-/// Serves one request from `b` for relative path `rel_path`, supporting `If-None-Match` (`304`),
-/// zero-CPU pre-compressed `zstd`/`gzip` selection, `HEAD`, `Cache-Control`, and `X-Content-Type-Options`.
-pub fn StaticAssetBundle.serve(b: StaticAssetBundle, c: Context, rel_path: str) -> Result<Response, HttpError> {
-    if !(c.method() is http.Method.Get | http.Method.Head) {
+/// Zero-Context static bundle lookup & response builder used by both `StaticAssetBundle.serve`
+/// and `PulseHandler`'s wire-level fast path (avoiding `Context`/`http.Request` allocation).
+priv fn static_bundle_serve_parts(
+    b: StaticAssetBundle,
+    method: http.Method,
+    rel_path: str,
+    if_none_match: Option<str>,
+    accept_encoding: Option<str>,
+) -> Result<Response, HttpError> {
+    if !(method is http.Method.Get | http.Method.Head) {
         return .Err(HttpError.method_not_allowed("GET, HEAD"))
     }
     let .Some(idx) = b.find_entry_idx(rel_path) else {
         return .Err(HttpError.not_found("static asset not found"))
     }
-    let entry = b.entries[idx]
 
-    if c.header("If-None-Match") is .Some(inm) {
-        if if_none_match_matches(inm, entry.etag) {
-            let r304 = Response.no_content(304u16)
-                .with_header("ETag", entry.etag)
-                .with_header("Vary", "Accept-Encoding")
-            if !b.cache_control.is_empty() {
-                r304 = r304.with_header("Cache-Control", b.cache_control)
-            }
-            return .Ok(move r304)
+    if if_none_match is .Some(inm) {
+        if if_none_match_matches(inm, b.entries[idx].etag) {
+            return .Ok(Response.from_raw(http.Response {
+                status: 304u16,
+                content_type: "",
+                headers: b.entries[idx].headers_304.clone(),
+                body: http.Body.Empty,
+            }))
         }
     }
 
-    let enc = match c.header("Accept-Encoding") {
+    let enc = match accept_encoding {
         .Some(ae) => negotiate_encoding(CompressConfig.default(), ae),
         .None => ContentEncoding.Identity,
     }
-    let (body_bytes, used_enc): (Vec<u8>, str) = match enc {
-        .Zstd => match entry.zstd {
-            .Some(zs) => (zs.clone(), "zstd"),
-            .None => match entry.gzip {
-                .Some(gz) => (gz.clone(), "gzip"),
-                .None => (entry.raw.clone(), ""),
-            },
-        },
-        .Gzip => match entry.gzip {
-            .Some(gz) => (gz.clone(), "gzip"),
-            .None => (entry.raw.clone(), ""),
-        },
-        _ => (entry.raw.clone(), ""),
-    }
+    let is_head = method is http.Method.Head
 
-    let is_head = c.method() is http.Method.Head
-    let body_len = body_bytes.len()
-    let resp = if is_head {
-        Response.from_raw(http.Response {
-            status: 200u16,
-            content_type: entry.content_type.clone(),
-            headers: "",
-            body: if body_len > 0u64 { http.Body.SizedEmpty(body_len) } else { http.Body.Empty },
-        })
+    // Select pre-compressed variant by reference (avoiding copying unused variants)
+    let use_zstd = (enc is .Zstd) && (b.entries[idx].zstd is .Some(_))
+    let use_gzip = !use_zstd && (enc is .Zstd | .Gzip) && (b.entries[idx].gzip is .Some(_))
+
+    let hdrs = if use_zstd {
+        b.entries[idx].headers_zstd.clone()
+    } else if use_gzip {
+        b.entries[idx].headers_gzip.clone()
     } else {
-        Response.blob(200u16, entry.content_type, move body_bytes)
+        b.entries[idx].headers_raw.clone()
     }
 
-    resp = resp
-        .with_header("ETag", entry.etag)
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Vary", "Accept-Encoding")
-    if !b.cache_control.is_empty() {
-        resp = resp.with_header("Cache-Control", b.cache_control)
+    if is_head {
+        let blen: u64 = if use_zstd {
+            match b.entries[idx].zstd {
+                .Some(v) => v.len(),
+                .None => 0u64,
+            }
+        } else if use_gzip {
+            match b.entries[idx].gzip {
+                .Some(v) => v.len(),
+                .None => 0u64,
+            }
+        } else {
+            b.entries[idx].raw.len()
+        }
+        return .Ok(Response.from_raw(http.Response {
+            status: 200u16,
+            content_type: b.entries[idx].content_type.clone(),
+            headers: move hdrs,
+            body: if blen > 0u64 { http.Body.SizedEmpty(blen) } else { http.Body.Empty },
+        }))
     }
-    if !used_enc.is_empty() {
-        resp = resp.with_header("Content-Encoding", used_enc)
+
+    let body_bytes = if use_zstd {
+        match b.entries[idx].zstd {
+            .Some(v) => v.clone(),
+            .None => [],
+        }
+    } else if use_gzip {
+        match b.entries[idx].gzip {
+            .Some(v) => v.clone(),
+            .None => [],
+        }
+    } else {
+        b.entries[idx].raw.clone()
     }
-    .Ok(move resp)
+    .Ok(Response.from_raw(http.Response {
+        status: 200u16,
+        content_type: b.entries[idx].content_type.clone(),
+        headers: move hdrs,
+        body: http.Body.Bytes(move body_bytes),
+    }))
+}
+
+/// Serves one request from `b` for relative path `rel_path`, supporting `If-None-Match` (`304`),
+/// zero-CPU pre-compressed `zstd`/`gzip` selection, `HEAD`, `Cache-Control`, and `X-Content-Type-Options`.
+pub fn StaticAssetBundle.serve(b: StaticAssetBundle, c: Context, rel_path: str) -> Result<Response, HttpError> {
+    static_bundle_serve_parts(b, c.method(), rel_path, c.header("If-None-Match"), c.header("Accept-Encoding"))
 }
