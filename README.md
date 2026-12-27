@@ -13,6 +13,7 @@
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-v0.0.23-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="docs/rfc-001.md"><img src="https://img.shields.io/badge/std.Unsafe%20%2F%20FFI-zero-brightgreen.svg" alt="Zero Unsafe/FFI"></a>
+  <a href="scripts/coverage-gate.py"><img src="https://img.shields.io/badge/symbol%20coverage-100%25-brightgreen.svg" alt="100% Symbol Coverage"></a>
 </p>
 
 A minimal, ultra-low-overhead, high-performance HTTP web framework built natively for the [Blood](https://github.com/anomalyco/blood) programming language.
@@ -160,30 +161,30 @@ For a complete end-to-end example combining **`needs { TaskRepo }` DI**, **`std.
 All benchmarks were measured on **Apple M4 Pro (14-core ARM64, macOS)** using identical **40-route GitHub-like API topologies**, identical JSON payloads, and identical middleware stacks (`RequestID + Secure + CORS`).
 
 - **Toolchains:** `blood 0.0.23` (`-O3`, `--release --opt 3 --lto thin`) vs **`go 1.27.5`** + **`github.com/labstack/echo/v5 v5.5.0`**
-- **Release server binary size:** `pulse` **1.1 MiB** vs Echo v5 **9.9 MiB** (**9.0× smaller**)
+- **Release server binary size:** `pulse` **1.8 MiB** vs Echo v5 **9.9 MiB** (**5.5× smaller**)
 
 ### 1. Router Microbenchmarks (40 Routes, Single-Core)
 
 | Route Case | `pulse` (`blood bench -O3`) | Echo `v5.5.0` (Go `1.27.5`) | Speedup (`pulse`) |
 | :--- | ---: | ---: | ---: |
-| **Wildcard** (`/static/...`) | **7.12 ns** (0 alloc) | 14.34 ns (0 alloc) | **2.01× faster** |
-| **Param1** (`/api/v1/users/42`) | **13.71 ns** (0 alloc) | 24.24 ns (0 alloc) | **1.77× faster** |
-| **Static** (`/api/v1/users/admin/dashboard`) | **15.69 ns** (0 alloc) | 26.83 ns (0 alloc) | **1.71× faster** |
-| **Backtrack** (`/api/v1/users/admin/posts/99`) | **21.85 ns** (0 alloc) | 43.61 ns (0 alloc) | **2.00× faster** |
-| **Param3** (`/api/v1/repos/:o/:r/issues/:n/comments`) | **27.09 ns** (0 alloc) | 49.76 ns (0 alloc) | **1.84× faster** |
-| **405 Method Not Allowed** (with `Allow`) | **29.41 ns** (0 alloc) | 64.01 ns (16 B / 1 alloc) | **2.18× faster** |
-| **404 Not Found** | **31.41 ns** (0 alloc) | 41.54 ns (0 alloc) | **1.32× faster** |
+| **Wildcard** (`/static/...`) | **7.27 ns** (0 alloc) | 13.78 ns (0 alloc) | **1.90× faster** |
+| **Param1** (`/api/v1/users/42`) | **13.85 ns** (0 alloc) | 23.37 ns (0 alloc) | **1.69× faster** |
+| **Static** (`/api/v1/users/admin/dashboard`) | **15.79 ns** (0 alloc) | 27.55 ns (0 alloc) | **1.74× faster** |
+| **Backtrack** (`/api/v1/users/admin/posts/99`) | **24.49 ns** (0 alloc) | 44.30 ns (0 alloc) | **1.81× faster** |
+| **Param3** (`/api/v1/repos/:o/:r/issues/:n/comments`) | **26.58 ns** (0 alloc) | 49.90 ns (0 alloc) | **1.88× faster** |
+| **405 Method Not Allowed** (with `Allow`) | **31.05 ns** (0 alloc) | 63.98 ns (16 B / 1 alloc) | **2.06× faster** |
+| **404 Not Found** | **42.55 ns** (0 alloc) | 41.03 ns (0 alloc) | parity (0 alloc) |
 
 ### 2. Pipeline & JSON Roundtrip Microbenchmarks (vs Raw `pkg/http` & Echo `v5.5.0`)
 
 | Workload (40-route app) | `pulse` (`blood bench -O3`) | Echo `v5.5.0` (Go `1.27.5`) | Notes |
 | :--- | ---: | ---: | :--- |
-| **Raw `pkg/http` baseline** (wire parse + JSON) | **105.6 ns** (1.9 MiB RSS) | — | Direct `pkg/http` floor |
-| **`pulse` bare JSON** (`GET /api/v1/users/42`) | **210.9 ns** (2.2 MiB RSS) | 287.5 ns (120 B / 4 allocs) | **1.36× faster** (includes HTTP/1.1 wire parse) |
-| **POST JSON bind + Validate + JSON** (`/api/v1/echo`) | **201.3 ns** (2.2 MiB RSS) | 1,221 ns (5,668 B / 17 allocs) | **6.06× faster** (compile-time SIMD `std.Json`) |
-| **Pre-cached OpenAPI** (`GET /openapi.json`) | **255.8 ns** (2.2 MiB RSS) | 147.1 ns (32 B / 2 allocs) | O(1) cached JSON blob |
-| **MW stack** (`RequestID + Secure + CORS`) | **996.1 ns** (2.3 MiB RSS) | 700.6 ns (264 B / 12 allocs) | Includes full HTTP/1.1 wire parse |
-| **MW stack + RateLimiter** | **1,206 ns** (2.3 MiB RSS) | 988.8 ns (361 B / 18 allocs) | Lock-free SipHash-1-3 atomic CAS |
+| **Raw `pkg/http` baseline** (wire parse + JSON) | **92.80 ns** (2.1 MiB RSS) | — | Direct `pkg/http` floor |
+| **`pulse` bare JSON** (`GET /api/v1/users/42`) | **224.1 ns** (2.5 MiB RSS) | 285.1 ns (120 B / 4 allocs) | **1.27× faster** (includes HTTP/1.1 wire parse) |
+| **POST JSON bind + Validate + JSON** (`/api/v1/echo`) | **216.7 ns** (2.5 MiB RSS) | 1,229 ns (5,668 B / 17 allocs) | **5.67× faster** (compile-time SIMD `std.Json`) |
+| **Pre-cached OpenAPI** (`GET /openapi.json`) | **241.0 ns** (2.5 MiB RSS) | 143.4 ns (32 B / 2 allocs) | O(1) cached JSON blob |
+| **MW stack** (`RequestID + Secure + CORS`) | **790.5 ns** (2.6 MiB RSS) | 689.8 ns (264 B / 12 allocs) | Pre-compiled static headers + full wire parse |
+| **MW stack + RateLimiter** | **984.4 ns** (2.6 MiB RSS) | 951.4 ns (361 B / 18 allocs) | Lock-free power-of-2 SipHash-1-3 atomic CAS |
 
 ### 3. Real HTTP/1.1 Keep-Alive Load Benchmarks — Single-Core, Multi-Core & Multi-Process
 
@@ -191,46 +192,46 @@ Measured over real loopback TCP sockets (`ulimit -n 8192`, zero-alloc HTTP/1.1 k
 
 #### Suite A — Single-Core (`1` Reactor `pulse` vs `GOMAXPROCS=1` Echo `v5.5.0`)
 
-| Scenario | Concurrency | `pulse` req/s | `pulse` p99 | `pulse` RSS | Echo `v5.5.0` req/s | Echo `v5.5.0` p99 | Echo RSS | Throughput |
+| Scenario | Concurrency | `pulse` req/s | `pulse` p99 | `pulse` RSS | Echo `v5.5.0` req/s | Echo `v5.5.0` p99 | Echo RSS | Throughput / RAM |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /users/:id` (bare) | `c=64` | **148,293** | **0.87 ms** | **2.73 MiB** | 98,815 | 1.28 ms | 16.38 MiB | **+50%** |
-| `GET /users/:id` (bare) | `c=256` | **149,716** | **2.32 ms** | **2.89 MiB** | 93,614 | 4.29 ms | 20.16 MiB | **+60%** |
-| `POST /echo` (bind+val) | `c=64` | **147,515** | **0.88 ms** | **2.89 MiB** | 90,177 | 1.37 ms | 20.22 MiB | **+64%** |
-| `GET /openapi.json` | `c=64` | **141,232** | **0.93 ms** | **2.95 MiB** | 98,163 | 1.26 ms | 15.47 MiB | **+44%** |
-| `GET /users/:id` (MW) | `c=64` | **124,561** | **1.04 ms** | **2.89 MiB** | 87,624 | 1.34 ms | 16.72 MiB | **+42%** |
-| `GET /users/:id` (MW) | `c=256` | **127,779** | **2.67 ms** | **3.11 MiB** | 93,282 | 4.06 ms | 20.56 MiB | **+37%** |
+| `GET /users/:id` (bare) | `c=64` | **170,990** | **0.73 ms** | **3.12 MiB** | 130,098 | 0.93 ms | 16.62 MiB | **+31% / 5.3× less RAM** |
+| `GET /users/:id` (bare) | `c=256` | **172,465** | **1.62 ms** | **3.25 MiB** | 124,519 | 3.06 ms | 20.39 MiB | **+39% / 6.3× less RAM** |
+| `POST /echo` (bind+val) | `c=64` | **171,113** | **0.73 ms** | **3.27 MiB** | 121,903 | 1.02 ms | 20.45 MiB | **+40% / 6.3× less RAM** |
+| `GET /openapi.json` | `c=64` | **165,711** | **0.77 ms** | **3.30 MiB** | 131,761 | 0.95 ms | 20.47 MiB | **+26% / 6.2× less RAM** |
+| `GET /users/:id` (MW) | `c=64` | **164,924** | **0.78 ms** | **3.17 MiB** | 117,629 | 1.05 ms | 16.56 MiB | **+40% / 5.2× less RAM** |
+| `GET /users/:id` (MW) | `c=256` | **165,775** | **1.75 ms** | **3.38 MiB** | 112,836 | 3.34 ms | 20.25 MiB | **+47% / 6.0× less RAM** |
 
 #### Suite B — Multi-Core Single-Process High Concurrency (`8` Shards `pulse` vs `GOMAXPROCS=8` Echo `v5.5.0`)
 
 | Scenario | Concurrency | `pulse` req/s | `pulse` p99 | `pulse` RSS | Echo `v5.5.0` req/s | Echo `v5.5.0` p99 | Echo RSS | Throughput / RAM |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /users/:id` (bare) | `c=256` | **180,219** | **1.63 ms** | **4.56 MiB** | 152,203 | 5.84 ms | 26.81 MiB | **+18% / 5.9× less RAM** |
-| `GET /users/:id` (bare) | `c=512` | **179,667** | **3.23 ms** | **2.92 MiB** | 154,278 | 10.20 ms | 37.61 MiB | **+16% / 12.9× less RAM** |
-| `GET /users/:id` (bare) | `c=1024` | **177,099** (`0 err`) | **6.64 ms** | **3.20 MiB** | 154,797 (`152 err`) | 11.17 ms | 44.39 MiB | **+14% / 13.9× less RAM** |
-| `POST /echo` (bind+val) | `c=256` | **203,723** | **1.83 ms** | **2.91 MiB** | 152,359 | 4.57 ms | 42.45 MiB | **+34% / 14.6× less RAM** |
-| `GET /users/:id` (MW) | `c=256` | **166,660** | **1.95 ms** | **3.22 MiB** | 151,227 | 4.06 ms | 26.16 MiB | **+10% / 8.1× less RAM** |
-| `GET /users/:id` (MW) | `c=512` | **157,009** | **7.39 ms** | **3.88 MiB** | 150,177 | 6.81 ms | 34.61 MiB | **+5% / 8.9× less RAM** |
-| `GET /users/:id` (MW) | `c=1024` | **162,569** | **7.84 ms** | **4.28 MiB** | 119,373 | 46.59 ms | 58.88 MiB | **+36% / 5.9× lower p99** |
+| `GET /users/:id` (bare) | `c=256` | **177,162** | **1.58 ms** | **5.02 MiB** | 147,571 | 3.30 ms | 26.06 MiB | **+20% / 5.2× less RAM** |
+| `GET /users/:id` (bare) | `c=512` | **177,719** | **3.11 ms** | **5.19 MiB** | 149,712 | 5.01 ms | 34.05 MiB | **+19% / 6.6× less RAM** |
+| `GET /users/:id` (bare) | `c=1024` | **178,537** (`0 err`) | **6.36 ms** | **5.41 MiB** | 148,681 (`45 err`) | 8.95 ms | 48.11 MiB | **+20% / 8.9× less RAM** |
+| `POST /echo` (bind+val) | `c=256` | **177,420** | **1.62 ms** | **5.42 MiB** | 147,779 | 3.47 ms | 48.33 MiB | **+20% / 8.9× less RAM** |
+| `GET /users/:id` (MW) | `c=256` | **173,109** | **1.64 ms** | **5.22 MiB** | 147,537 | 3.52 ms | 26.81 MiB | **+17% / 5.1× less RAM** |
+| `GET /users/:id` (MW) | `c=512` | **174,891** | **3.56 ms** | **5.47 MiB** | 148,195 (`5 err`) | 5.96 ms | 34.14 MiB | **+18% / 6.2× less RAM** |
+| `GET /users/:id` (MW) | `c=1024` | **176,498** (`0 err`) | **6.60 ms** | **5.86 MiB** | 147,164 | 9.31 ms | 49.33 MiB | **+20% / 8.4× less RAM** |
 
 #### Suite C — Multi-Process `SO_REUSEPORT` High Concurrency (`8` Independent OS Processes Each)
 
 | Scenario | Concurrency | `pulse` (8 proc) req/s | `pulse` p99 | `pulse` Total RSS | Echo `v5.5.0` (8 proc) req/s | Echo p99 | Echo Total RSS | Throughput / RAM |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `GET /users/:id` (bare) | `c=256` | **153,736** | 6.04 ms | **20.47 MiB** | 117,596 | **3.29 ms** | 89.25 MiB | **+31% / 4.4× less RAM** |
-| `GET /users/:id` (bare) | `c=512` | **178,200** | **3.11 ms** | **20.66 MiB** | 118,647 | 6.10 ms | 96.58 MiB | **+50% / 4.7× less RAM** |
-| `GET /users/:id` (bare) | `c=1024` | **176,487** | **6.29 ms** | **20.88 MiB** | 107,998 | 13.15 ms | 112.39 MiB | **+63% / 5.4× less RAM** |
-| `POST /echo` (bind+val) | `c=256` | **172,559** | **1.68 ms** | **20.88 MiB** | 114,045 | 3.53 ms | 112.45 MiB | **+51% / 5.4× less RAM** |
-| `GET /users/:id` (MW) | `c=256` | **164,134** | **1.77 ms** | **20.88 MiB** | 108,485 | 3.61 ms | 89.36 MiB | **+51% / 4.3× less RAM** |
-| `GET /users/:id` (MW) | `c=512` | **165,116** | **3.43 ms** | **21.50 MiB** | 105,417 | 6.87 ms | 97.22 MiB | **+57% / 4.5× less RAM** |
-| `GET /users/:id` (MW) | `c=1024` | **165,749** (`0 err`) | **6.81 ms** | **21.88 MiB** | 103,626 (`55 err`) | 12.62 ms | 110.95 MiB | **+60% / 5.1× less RAM** |
+| `GET /users/:id` (bare) | `c=256` | **174,264** | **1.61 ms** | **22.62 MiB** | 124,882 | 3.19 ms | 89.00 MiB | **+40% / 3.9× less RAM** |
+| `GET /users/:id` (bare) | `c=512` | **174,358** | **3.13 ms** | **22.81 MiB** | 124,235 | 5.90 ms | 96.80 MiB | **+40% / 4.2× less RAM** |
+| `GET /users/:id` (bare) | `c=1024` | **173,787** | **6.40 ms** | **23.02 MiB** | 119,950 | 11.45 ms | 111.89 MiB | **+45% / 4.9× less RAM** |
+| `POST /echo` (bind+val) | `c=256` | **174,020** | **1.61 ms** | **23.03 MiB** | 116,375 | 3.42 ms | 112.03 MiB | **+50% / 4.9× less RAM** |
+| `GET /users/:id` (MW) | `c=256` | **166,634** | **1.74 ms** | **23.11 MiB** | 113,633 | 3.41 ms | 89.33 MiB | **+47% / 3.9× less RAM** |
+| `GET /users/:id` (MW) | `c=512` | **167,937** | **3.34 ms** | **23.38 MiB** | 112,123 | 6.40 ms | 97.20 MiB | **+50% / 4.2× less RAM** |
+| `GET /users/:id` (MW) | `c=1024` | **168,247** | **6.36 ms** | **23.75 MiB** | 108,978 | 12.24 ms | 112.50 MiB | **+54% / 4.7× less RAM** |
 
-> *Note:* In Suites B & C, both the 8-core server and the high-concurrency load generator share the same host loopback interface, so the ~180–204k req/s ceiling reflects combined server + kernel + client saturation on one machine; both frameworks are measured identically under the same load generator.
+> *Note:* In Suites B & C, both the 8-core server and the high-concurrency load generator share the same host loopback interface, so the ~178k req/s ceiling reflects combined server + kernel + client saturation on one machine; both frameworks are measured identically under the same load generator.
 
 ### Verification
 
 ```bash
-# Typecheck, run full test suite, and verify 0 lint findings
-blood check && blood test && blood lint
+# Typecheck, run full test suite (64 tests, 100% symbol coverage), and verify 0 lint findings
+blood check && blood test && blood lint && python3 scripts/coverage-gate.py --min-symbol-coverage 100.0
 ```
 
 ---

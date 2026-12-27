@@ -99,8 +99,8 @@ repos:
         pass_filenames: false
 
       - id: pulse-coverage-gate
-        name: pulse dead-private & symbol coverage gate (>=80%)
-        entry: bash -c 'PATH="$HOME/.blood/bin:$PATH" python3 scripts/coverage-gate.py --min-symbol-coverage 80.0'
+        name: pulse dead-private & symbol coverage gate (100%)
+        entry: bash -c 'PATH="$HOME/.blood/bin:$PATH" python3 scripts/coverage-gate.py --min-symbol-coverage 100.0'
         language: system
         files: '\.blood$'
         pass_filenames: false

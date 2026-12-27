@@ -24,21 +24,32 @@ pub fn TimeoutConfig.millis(ms: i64, message: str = "request timed out") -> Time
     }
 }
 
-/// Runs an inline handler block under Blood's native `with_timeout` concurrency primitive,
-/// translating `std.tasks.Timeout` into `504 Gateway Timeout` (`HttpError.gateway_timeout`).
+priv fn run_with_timeout_inner(
+    handler_id: u32,
+    base_ctx: Context,
+    timeout_ms: i64,
+) -> Result<Result<Response, HttpError>, std.tasks.Timeout> needs { Dispatch, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.millis(timeout_ms)) {
+            let arm_ctx = base_ctx.clone()
+            try Dispatch.handle(handler_id, mut arm_ctx)
+        }
+    }
+}
+
+/// Runs `Dispatch.handle(handler_id, mut arm_ctx)` under Blood's native preemptive `with_timeout`
+/// concurrency primitive, translating `std.tasks.Timeout` into `504 Gateway Timeout` (`HttpError.gateway_timeout`).
 pub fn run_with_timeout(
     cfg: TimeoutConfig,
-    body: () -> Result<Response, HttpError> from {},
-) -> Result<Response, HttpError> needs { std.tasks.Tasks } {
+    handler_id: u32,
+    base_ctx: Context,
+) -> Result<Response, HttpError> needs { Dispatch, std.tasks.Tasks } {
     if cfg.timeout_ms <= 0 {
         return .Err(HttpError.gateway_timeout(cfg.message))
     }
-    try {
-        with_timeout(std.time.millis(cfg.timeout_ms)) {
-            body()
-        }
-    } catch {
-        std.tasks.Timeout { .. } => .Err(HttpError.gateway_timeout(cfg.message)),
+    match run_with_timeout_inner(handler_id, base_ctx, cfg.timeout_ms) {
+        .Ok(res) => move res,
+        .Err(_) => .Err(HttpError.gateway_timeout(cfg.message)),
     }
 }
 

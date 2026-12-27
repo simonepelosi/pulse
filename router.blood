@@ -263,6 +263,7 @@ pub struct Router {
     priv roots: [u32; 10]
     priv any_root: u32
     priv registered_mask: u16
+    priv has_suffix_params: bool
     priv nodes: Vec<RadixNode>
     priv edge_pool: Vec<StaticEdge>
     priv prefix_pool: Vec<u8>
@@ -276,6 +277,7 @@ pub fn Router.new() -> Router {
         roots: [NO_NODE; 10],
         any_root: NO_NODE,
         registered_mask: 0u16,
+        has_suffix_params: false,
         nodes: [],
         edge_pool: [],
         prefix_pool: [],
@@ -410,6 +412,19 @@ pub fn Router.add_with_meta(
     if !name.is_empty() && r.name_index.contains_str(name) {
         fail RouteError.DuplicateName { name: name.clone() }
     }
+    if !r.has_suffix_params && segs.len() >= 2u64 {
+        let praw: [u8] = pattern
+        for si in 0u64..(segs.len() - 1u64) {
+            if segs[si] is .Param { .. } {
+                if segs[si + 1u64] is .Static { off, len } {
+                    if len > 0u64 && off < praw.len() && praw[off] != '/' {
+                        r.has_suffix_params = true
+                        break
+                    }
+                }
+            }
+        }
+    }
 
     let route_id = r.routes.len().to_u32()
     let eff_handler = if handler_id == NO_ROUTE { route_id } else { handler_id }
@@ -483,8 +498,9 @@ pub fn Router.lookup_into(
     let pool = r.prefix_pool.view_of()
     let midx = method_index(method)
     let root = r.roots[midx]
+    let has_suffix = r.has_suffix_params
     if root != NO_NODE {
-        let hit = match_tree(nodes, edges, pool, root, path, mut spans)
+        let hit = match_tree(nodes, edges, pool, root, path, has_suffix, mut spans)
         if hit is .Found { .. } {
             return hit
         }
@@ -496,7 +512,7 @@ pub fn Router.lookup_into(
     if other_mask == 0u16 || r.any_root == NO_NODE {
         return LookupOutcome.NotFound
     }
-    let (raw_mask, _) = match_allow_mask(nodes, edges, pool, r.any_root, path)
+    let (raw_mask, _) = match_allow_mask(nodes, edges, pool, r.any_root, path, has_suffix)
     let found_mask: u16 = raw_mask & (~mbit)
     if found_mask != 0u16 {
         LookupOutcome.MethodNotAllowed { allow_mask: found_mask }
@@ -511,7 +527,14 @@ pub fn Router.lookup_any_route_id(r: Router, path: [u8]) -> u32 {
     if path.len() == 0u64 || r.any_root == NO_NODE {
         return NO_ROUTE
     }
-    let (_, rid) = match_allow_mask(r.nodes.view_of(), r.edge_pool.view_of(), r.prefix_pool.view_of(), r.any_root, path)
+    let (_, rid) = match_allow_mask(
+        r.nodes.view_of(),
+        r.edge_pool.view_of(),
+        r.prefix_pool.view_of(),
+        r.any_root,
+        path,
+        r.has_suffix_params,
+    )
     rid
 }
 
@@ -700,18 +723,19 @@ priv fn push_prefix_bytes(mut r: Router, bytes: [u8]) -> (u32, u32) {
 }
 
 @inline
-priv fn find_static_child(node: RadixNode, edge_pool: [StaticEdge], first_byte: u8) -> u32 {
-    if node.edge0_node == NO_NODE {
+priv fn find_static_child(nodes: [RadixNode], nidx: u64, edge_pool: [StaticEdge], first_byte: u8) -> u32 {
+    let e0 = nodes[nidx].edge0_node
+    if e0 == NO_NODE {
         return NO_NODE
     }
-    if node.edge0_byte == first_byte {
-        return node.edge0_node
+    if nodes[nidx].edge0_byte == first_byte {
+        return e0
     }
-    let elen = node.edge_len.to_u64()
+    let elen = nodes[nidx].edge_len.to_u64()
     if elen == 0u64 {
         return NO_NODE
     }
-    let start = node.edge_off.to_u64()
+    let start = nodes[nidx].edge_off.to_u64()
     let end = start + elen
     let i = start
     while i < end {
@@ -752,7 +776,7 @@ priv fn insert_static(mut r: Router, start_node: u32, bytes: [u8]) -> u32 {
 
     while pos < total {
         let fb = bytes[pos]
-        let child_id = find_static_child(r.nodes[cur.to_u64()], r.edge_pool.view_of(), fb)
+        let child_id = find_static_child(r.nodes.view_of(), cur.to_u64(), r.edge_pool.view_of(), fb)
         if child_id == NO_NODE {
             let (poff, plen) = push_prefix_bytes(mut r, bytes[pos..total])
             let new_child = alloc_node(mut r, poff, plen)
@@ -981,6 +1005,7 @@ priv fn match_tree(
     pool: [u8],
     root: u32,
     path: [u8],
+    has_suffix: bool,
     mut spans: [ParamSpan; 16],
 ) -> LookupOutcome {
     let plen = path.len()
@@ -1021,11 +1046,11 @@ priv fn match_tree(
 
         // Branching ambiguity? Hand off to backtracking matcher at current cursor.
         if (has_static && (param != NO_NODE || wild != NO_NODE)) || (param != NO_NODE && wild != NO_NODE) {
-            return match_tree_bt(nodes, edges, pool, cur, pos, pcount, path, mut spans)
+            return match_tree_bt(nodes, edges, pool, cur, pos, pcount, path, has_suffix, mut spans)
         }
 
         if has_static {
-            let child = find_static_child(nodes[nidx], edges, path[pos])
+            let child = find_static_child(nodes, nidx, edges, path[pos])
             if child == NO_NODE {
                 return LookupOutcome.NotFound
             }
@@ -1043,15 +1068,17 @@ priv fn match_tree(
         if param != NO_NODE {
             let end = std.bytes.find_byte(path, pos, plen, '/')
             if end > pos && pcount.to_u64() < MAX_PARAMS {
-                if match_param_suffix_child(nodes, edges, pool, param, path, pos, end) is .Some((sfx_node, param_end)) {
-                    spans[pcount.to_u64()] = ParamSpan {
-                        off: pos.to_u32(),
-                        len: (param_end - pos).to_u32(),
+                if has_suffix {
+                    if match_param_suffix_child(nodes, edges, pool, param, path, pos, end) is .Some((sfx_node, param_end)) {
+                        spans[pcount.to_u64()] = ParamSpan {
+                            off: pos.to_u32(),
+                            len: (param_end - pos).to_u32(),
+                        }
+                        pcount += 1u8
+                        pos = end
+                        cur = sfx_node
+                        continue
                     }
-                    pcount += 1u8
-                    pos = end
-                    cur = sfx_node
-                    continue
                 }
                 spans[pcount.to_u64()] = ParamSpan {
                     off: pos.to_u32(),
@@ -1093,6 +1120,7 @@ priv fn match_tree_bt(
     start_pos: u64,
     start_pcount: u8,
     path: [u8],
+    has_suffix: bool,
     mut spans: [ParamSpan; 16],
 ) -> LookupOutcome {
     let plen = path.len()
@@ -1141,7 +1169,7 @@ priv fn match_tree_bt(
 
         let advanced: bool = false
         if pos < plen {
-            let child = find_static_child(nodes[nidx], edges, path[pos])
+            let child = find_static_child(nodes, nidx, edges, path[pos])
             if child != NO_NODE {
                 let cidx = child.to_u64()
                 let c_off = nodes[cidx].prefix_off.to_u64()
@@ -1167,16 +1195,18 @@ priv fn match_tree_bt(
             if frame.kind == BT_PARAM {
                 let end = std.bytes.find_byte(path, fpos, plen, '/')
                 if end > fpos && fpcount.to_u64() < MAX_PARAMS {
-                    if match_param_suffix_child(nodes, edges, pool, frame.node, path, fpos, end) is .Some((sfx_node, param_end)) {
-                        spans[fpcount.to_u64()] = ParamSpan {
-                            off: fpos.to_u32(),
-                            len: (param_end - fpos).to_u32(),
+                    if has_suffix {
+                        if match_param_suffix_child(nodes, edges, pool, frame.node, path, fpos, end) is .Some((sfx_node, param_end)) {
+                            spans[fpcount.to_u64()] = ParamSpan {
+                                off: fpos.to_u32(),
+                                len: (param_end - fpos).to_u32(),
+                            }
+                            pcount = fpcount + 1u8
+                            pos = end
+                            cur = sfx_node
+                            resumed = true
+                            break
                         }
-                        pcount = fpcount + 1u8
-                        pos = end
-                        cur = sfx_node
-                        resumed = true
-                        break
                     }
                     spans[fpcount.to_u64()] = ParamSpan {
                         off: fpos.to_u32(),
@@ -1219,6 +1249,7 @@ priv fn match_allow_mask(
     pool: [u8],
     root: u32,
     path: [u8],
+    has_suffix: bool,
 ) -> (u16, u32) {
     let plen = path.len()
     let cur: u32 = root
@@ -1250,13 +1281,13 @@ priv fn match_allow_mask(
         let wild = nodes[nidx].wild_child
 
         if (has_static && (param != NO_NODE || wild != NO_NODE)) || (param != NO_NODE && wild != NO_NODE) {
-            let (bt_mask, bt_rid) = match_allow_mask_bt(nodes, edges, pool, cur, pos, path)
+            let (bt_mask, bt_rid) = match_allow_mask_bt(nodes, edges, pool, cur, pos, path, has_suffix)
             let eff_rid = if found_rid != NO_ROUTE { found_rid } else { bt_rid }
             return (found_mask | bt_mask, eff_rid)
         }
 
         if has_static {
-            let child = find_static_child(nodes[nidx], edges, path[pos])
+            let child = find_static_child(nodes, nidx, edges, path[pos])
             if child == NO_NODE {
                 return (found_mask, found_rid)
             }
@@ -1274,10 +1305,12 @@ priv fn match_allow_mask(
         if param != NO_NODE {
             let end = std.bytes.find_byte(path, pos, plen, '/')
             if end > pos {
-                if match_param_suffix_child(nodes, edges, pool, param, path, pos, end) is .Some((sfx_node, _)) {
-                    pos = end
-                    cur = sfx_node
-                    continue
+                if has_suffix {
+                    if match_param_suffix_child(nodes, edges, pool, param, path, pos, end) is .Some((sfx_node, _)) {
+                        pos = end
+                        cur = sfx_node
+                        continue
+                    }
                 }
                 pos = end
                 cur = param
@@ -1304,6 +1337,7 @@ priv fn match_allow_mask_bt(
     start_node: u32,
     start_pos: u64,
     path: [u8],
+    has_suffix: bool,
 ) -> (u16, u32) {
     let plen = path.len()
     let cur: u32 = start_node
@@ -1348,7 +1382,7 @@ priv fn match_allow_mask_bt(
 
         let advanced: bool = false
         if pos < plen {
-            let child = find_static_child(nodes[nidx], edges, path[pos])
+            let child = find_static_child(nodes, nidx, edges, path[pos])
             if child != NO_NODE {
                 let cidx = child.to_u64()
                 let c_off = nodes[cidx].prefix_off.to_u64()
@@ -1372,9 +1406,14 @@ priv fn match_allow_mask_bt(
             let fpos = frame.pos.to_u64()
             let end = std.bytes.find_byte(path, fpos, plen, '/')
             if end > fpos {
-                if match_param_suffix_child(nodes, edges, pool, frame.node, path, fpos, end) is .Some((sfx_node, _)) {
-                    pos = end
-                    cur = sfx_node
+                if has_suffix {
+                    if match_param_suffix_child(nodes, edges, pool, frame.node, path, fpos, end) is .Some((sfx_node, _)) {
+                        pos = end
+                        cur = sfx_node
+                    } else {
+                        pos = end
+                        cur = frame.node
+                    }
                 } else {
                     pos = end
                     cur = frame.node

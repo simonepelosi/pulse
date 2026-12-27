@@ -400,16 +400,16 @@ pub fn build_app() -> pulse.App fails { pulse.RouteError } {
     app
 }
 
-/// Runs the example Tasks API server on `127.0.0.1:8080` with graceful `SIGINT`/`SIGTERM` shutdown.
+/// Runs the example Tasks API server on `addr` (default `"127.0.0.1:8080"`) with graceful `SIGINT`/`SIGTERM` shutdown.
 /// Launch directly via: `blood run pulse.examples.rest_api.run_server`
-pub fn run_server()
+pub fn run_server(addr: str = "127.0.0.1:8080")
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { pulse.RouteError, pulse.AddrError, std.sys.IoError, http.RouteConflict }
 {
     let app = build_app()?
     let db = std.sync.Mutex.new(TaskStore {})
     provide { MemoryTaskRepo(move db), TaskApiDispatch } {
-        app.start("127.0.0.1:8080")?
+        app.start(addr)?
     }
 }
 
@@ -507,5 +507,42 @@ test "example rest_api full CRUD, validation, auth, domain errors, and Swagger U
         let docs = client.send_with_dispatch(pulse.TestRequest.get("/docs"))?
         assert(docs.status() == 200u16)
         assert(docs.text()?.contains("SwaggerUIBundle"))
+    }
+}
+
+priv layer ExampleAutoTermSignals: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let w = std.sys.Signals.open(signals)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        w
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(w)?
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+test "example rest_api run_server graceful SIGTERM shutdown" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+    } {
+        provide { ExampleAutoTermSignals } {
+            run_server("127.0.0.1:0")?
+        }
     }
 }

@@ -943,11 +943,20 @@ priv enum PreparedDispatch {
     }
 }
 
+@inline
+priv fn fast_proxy_cfg(cfg: TrustedProxyConfig) -> TrustedProxyConfig {
+    if !cfg.trust_proxy {
+        TrustedProxyConfig {}
+    } else {
+        cfg.clone()
+    }
+}
+
 priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> PreparedDispatch {
     let path_override: str = ""
 
     if !app.pre_middlewares.is_empty() {
-        let pre_ctx = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), "", app.proxy_cfg.clone())
+        let pre_ctx = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), "", fast_proxy_cfg(app.proxy_cfg))
         for pm in app.pre_middlewares {
             let (next_ctx, pre_out) = pm.apply(move pre_ctx)
             pre_ctx = move next_ctx
@@ -956,12 +965,12 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                 .Rewrite { path } => {
                     path_override = path.clone()
                     let raw_inner = pre_ctx.into_raw_request()
-                    pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path, app.proxy_cfg.clone())
+                    pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), move path, fast_proxy_cfg(app.proxy_cfg))
                 },
                 .RewriteMethod { method } => {
                     let raw_inner = pre_ctx.into_raw_request()
                     raw_inner.head.method = method
-                    pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override, app.proxy_cfg.clone())
+                    pre_ctx = context_new_inline(move raw_inner, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override.clone(), fast_proxy_cfg(app.proxy_cfg))
                 },
                 .Respond { response } => {
                     return PreparedDispatch.ShortCircuit { response: response.into_raw() }
@@ -996,6 +1005,20 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
     match outcome {
         .Found { route_id, param_count, .. } => {
             let ridx = route_id.to_u64()
+            let slot: Option<HandlerSlot> = if ridx < app.handlers.len() {
+                .Some(app.handlers[ridx])
+            } else {
+                .None
+            }
+            // Ultra-fast path for zero-middleware cached OpenAPI spec/docs assets:
+            // skip Context allocation, pattern clone, and proxy_cfg copy entirely.
+            if slot is .Some(.StaticAsset { kind }) {
+                if app.chain_for(route_id).len() == 0u64 {
+                    if serve_openapi_asset(app.openapi_cache, kind) is .Ok(resp) {
+                        return PreparedDispatch.ShortCircuit { response: resp.into_raw() }
+                    }
+                }
+            }
             let c = match app.router.route_info(route_id) {
                 .Some(info) => {
                     let pn_len = info.param_names.len()
@@ -1008,8 +1031,8 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             "",
                             [],
                             MatchedParams { spans, count: param_count },
-                            path_override,
-                            app.proxy_cfg.clone(),
+                            move path_override,
+                            fast_proxy_cfg(app.proxy_cfg),
                         )
                     } else if pn_len == 1u64 {
                         context_new_inline(
@@ -1020,8 +1043,8 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             "",
                             [],
                             MatchedParams { spans, count: param_count },
-                            path_override,
-                            app.proxy_cfg.clone(),
+                            move path_override,
+                            fast_proxy_cfg(app.proxy_cfg),
                         )
                     } else if pn_len == 2u64 {
                         context_new_inline(
@@ -1032,8 +1055,8 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             info.param_names[1].clone(),
                             [],
                             MatchedParams { spans, count: param_count },
-                            path_override,
-                            app.proxy_cfg.clone(),
+                            move path_override,
+                            fast_proxy_cfg(app.proxy_cfg),
                         )
                     } else {
                         context_new_inline(
@@ -1044,8 +1067,8 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                             "",
                             info.param_names.clone(),
                             MatchedParams { spans, count: param_count },
-                            path_override,
-                            app.proxy_cfg.clone(),
+                            move path_override,
+                            fast_proxy_cfg(app.proxy_cfg),
                         )
                     }
                 },
@@ -1057,14 +1080,9 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
                     "",
                     [],
                     MatchedParams { spans, count: param_count },
-                    path_override,
-                    app.proxy_cfg.clone(),
+                    move path_override,
+                    fast_proxy_cfg(app.proxy_cfg),
                 ),
-            }
-            let slot: Option<HandlerSlot> = if ridx < app.handlers.len() {
-                .Some(app.handlers[ridx])
-            } else {
-                .None
             }
             PreparedDispatch.Matched {
                 ctx: move c,
@@ -1090,7 +1108,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
             } else {
                 NO_ROUTE
             }
-            let c = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override, app.proxy_cfg.clone())
+            let c = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), move path_override, fast_proxy_cfg(app.proxy_cfg))
             PreparedDispatch.Matched {
                 ctx: move c,
                 chain_route_id: chain_rid,
@@ -1100,7 +1118,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
             }
         },
         .NotFound => {
-            let c = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), path_override, app.proxy_cfg.clone())
+            let c = context_new_inline(move owned_req, NO_ROUTE, "", "", "", [], MatchedParams.empty(), move path_override, fast_proxy_cfg(app.proxy_cfg))
             PreparedDispatch.Matched {
                 ctx: move c,
                 chain_route_id: NO_ROUTE,
@@ -1149,8 +1167,6 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
         match slot_opt {
             .Some(.Pure { run }) => {
                 let rid = ctx.route_id()
-                let req_id = ctx.request_id_cloned()
-                let req_id_hdr = ctx.request_id_header_cloned()
                 match run(move ctx) {
                     .Ok(resp) => resp.into_raw(),
                     .Err(err) => {
@@ -1158,7 +1174,7 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
                             .Some(info) => info.pattern.clone(),
                             .None => "",
                         }
-                        let err_ctx = context_snapshot(rid, move rpat, move req_id, move req_id_hdr, app.proxy_cfg.trust_proxy)
+                        let err_ctx = context_snapshot(rid, move rpat, "", "X-Request-ID", app.proxy_cfg.trust_proxy)
                         let err_fn = app.error_handler
                         err_fn(move err, move err_ctx, app.debug).into_raw()
                     },
