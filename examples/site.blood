@@ -1,0 +1,955 @@
+namespace pulse.examples.site
+
+// ============================================================================
+// Official `pulse` Website & Static Site Generator (`examples/site.blood`)
+//
+// Dogfooding `pulse` to build and serve its own website:
+//   - Renders HTML5 using Blood's XSS-safe `html.Buffer` + `c.html_doc(...)`
+//   - Exposes typed JSON APIs (`/api/benchmarks`, `/api/modules`) documented
+//     automatically via `@derive(pulse.ToSchema)` + OpenAPI 3.1 (`/openapi.json`, `/docs`)
+//   - Exports the static GitHub Pages bundle in-memory via `pulse.test_app(app)`
+//     (`blood run examples/site.blood -- --export site`)
+//   - Serves the exact same site live locally
+//     (`blood run examples/site.blood -- --serve 127.0.0.1:8080`)
+// ============================================================================
+
+// --- 1. Typed Models (JSON + Compile-Time OpenAPI 3.1 Schemas) ---
+
+/// Single benchmark comparison entry between `pulse` and Go Echo `v5.5.0`.
+@derive(std.Json, pulse.ToSchema, Eq, Show)
+pub struct BenchEntry {
+    /// Benchmark suite category (`router`, `pipeline`, `pq`, `http`)
+    pub suite: str
+    /// Workload display name
+    pub name: str
+    /// Secondary technical context
+    pub detail: str
+    /// `pulse v0.2.0` measurement
+    pub pulse_value: str
+    /// Comparison baseline (`Go 1.27.5 + Echo v5.5.0` or classical algorithm)
+    pub baseline_value: str
+    /// Highlighted speedup or security level badge
+    pub badge: str
+}
+
+/// Complete benchmark dataset served by `GET /api/benchmarks`.
+@derive(std.Json, pulse.ToSchema)
+pub struct BenchCatalog {
+    pub version: str
+    pub blood_version: str
+    pub hardware: str
+    pub binary_size_mib: str
+    pub entries: Vec<BenchEntry>
+}
+
+/// Documentation module entry served by `GET /api/modules`.
+@derive(std.Json, pulse.ToSchema, Eq, Show)
+pub struct ModuleEntry {
+    pub category: str
+    pub title: str
+    pub description: str
+    pub source_path: str
+    pub url: str
+}
+
+/// Catalog of `pulse` modules served by `GET /api/modules`.
+@derive(std.Json, pulse.ToSchema)
+pub struct ModuleCatalog {
+    pub version: str
+    pub total_symbols: u64
+    pub symbol_coverage_pct: str
+    pub modules: Vec<ModuleEntry>
+}
+
+priv struct KpiCard {
+    value: str
+    unit: str
+    label: str
+    meta: str
+    variant: str
+}
+
+priv struct FeatureCard {
+    tag: str
+    tag_cls: str
+    title: str
+    body: str
+    metric: str
+    card_cls: str
+}
+
+// --- 2. Structured Data Builders ---
+
+priv fn build_bench_catalog() -> BenchCatalog {
+    BenchCatalog {
+        version: "0.2.0",
+        blood_version: "0.0.25",
+        hardware: "Apple M4 Pro (14-core ARM64, macOS)",
+        binary_size_mib: "2.0 MiB (vs Echo v5 9.9 MiB)",
+        entries: [
+            BenchEntry {
+                suite: "router",
+                name: "Wildcard",
+                detail: "/static/...",
+                pulse_value: "8.11 ns",
+                baseline_value: "14.40 ns",
+                badge: "1.78x faster",
+            },
+            BenchEntry {
+                suite: "router",
+                name: "Param1",
+                detail: "/api/v1/users/42",
+                pulse_value: "14.56 ns",
+                baseline_value: "25.69 ns",
+                badge: "1.76x faster",
+            },
+            BenchEntry {
+                suite: "router",
+                name: "Param3",
+                detail: "/api/v1/repos/:o/:r/issues/:n/comments",
+                pulse_value: "25.64 ns",
+                baseline_value: "53.88 ns",
+                badge: "2.10x faster",
+            },
+            BenchEntry {
+                suite: "router",
+                name: "405 Method Not Allowed",
+                detail: "Single-walk shadow allow-mask",
+                pulse_value: "30.62 ns",
+                baseline_value: "69.04 ns",
+                badge: "2.25x faster",
+            },
+            BenchEntry {
+                suite: "pipeline",
+                name: "POST JSON Bind + Validate",
+                detail: "/api/v1/echo",
+                pulse_value: "155.3 ns",
+                baseline_value: "1,251 ns",
+                badge: "8.06x faster",
+            },
+            BenchEntry {
+                suite: "pipeline",
+                name: "MW Stack (ReqID + Secure + CORS)",
+                detail: "MwSlot + prescan + LIFO fusion",
+                pulse_value: "505.5 ns",
+                baseline_value: "737.7 ns",
+                badge: "1.46x faster",
+            },
+            BenchEntry {
+                suite: "pq",
+                name: "Full HTTP + use_jwt (ML-DSA-65)",
+                detail: "Pure Blood NIST FIPS 204, 0 FFI",
+                pulse_value: "56.3 us",
+                baseline_value: "28.9 us (ES256)",
+                badge: "NIST Cat. 3 PQ",
+            },
+            BenchEntry {
+                suite: "http",
+                name: "8-Shard HTTP/1.1 Keep-Alive (c=1024)",
+                detail: "0 errors, 5.55 MiB RSS vs 47.42 MiB",
+                pulse_value: "179.5k req/s",
+                baseline_value: "149.1k req/s",
+                badge: "+20% / 8.5x less RAM",
+            },
+        ],
+    }
+}
+
+priv fn build_module_catalog() -> ModuleCatalog {
+    ModuleCatalog {
+        version: "0.2.0",
+        total_symbols: 1142u64,
+        symbol_coverage_pct: "100.0%",
+        modules: [
+            ModuleEntry {
+                category: "Post-Quantum",
+                title: "ML-DSA-65 & ML-KEM-768 Crypto",
+                description: "Pure-Blood NIST FIPS 203/204, Hybrid X25519-MLKEM768, sealed envelopes, and pulse_pq_status().",
+                source_path: "src/crypto/mldsa.blood · mlkem.blood",
+                url: "https://github.com/simonepelosi/pulse/tree/main/src/crypto",
+            },
+            ModuleEntry {
+                category: "Routing",
+                title: "Radix Router, Groups & HostRouter",
+                description: "Flat-pool POD radix tree, suffix params, auto-HEAD, custom 404/405, nestable AppGroup, and virtual hosts.",
+                source_path: "src/routing/router.blood · group.blood",
+                url: "https://github.com/simonepelosi/pulse/tree/main/src/routing",
+            },
+            ModuleEntry {
+                category: "Core",
+                title: "Context, Cookies, Multipart & HTML",
+                description: "Value-returning Response, HMAC-SHA-512 / AES-256-GCM / PQ sealed cookies, RFC 7578 multipart, and Blood html adapter.",
+                source_path: "src/core/context.blood · cookies.blood",
+                url: "https://github.com/simonepelosi/pulse/tree/main/src/core",
+            },
+            ModuleEntry {
+                category: "Errors & Binding",
+                title: "IntoHttpError, Binder & @derive(Validate)",
+                description: "Typed domain errors, RFC 9457 ProblemDetails, unified binder, and compile-time DTO validation.",
+                source_path: "src/binding/binder.blood · validate.blood",
+                url: "https://github.com/simonepelosi/pulse/tree/main/src/binding",
+            },
+            ModuleEntry {
+                category: "Middleware",
+                title: "Zero-Copy Pipeline & 23+ Built-Ins",
+                description: "MwSlot/MwStore pool, CORS, JWT, CSRF, Sessions, RateLimiter, ResponseCache, Compress, Trace, Metrics.",
+                source_path: "src/middleware/pipeline.blood (+17)",
+                url: "https://github.com/simonepelosi/pulse/tree/main/src/middleware",
+            },
+            ModuleEntry {
+                category: "OpenAPI 3.1",
+                title: "@derive(ToSchema), Swagger UI & Scalar",
+                description: "Compile-time JSON Schema 2020-12 constraints, components.schemas + $$ref, and pre-baked PreparedReply docs.",
+                source_path: "src/openapi/openapi.blood",
+                url: "https://github.com/simonepelosi/pulse/blob/main/src/openapi/openapi.blood",
+            },
+            ModuleEntry {
+                category: "Production",
+                title: "TLS 1.3, Unix Sockets, Sharding & Probes",
+                description: "start_tls, start_unix, ServerLifecycle, multi-core start_sharded_until, /healthz & /readyz, StaticAssetBundle Range 206.",
+                source_path: "src/server/server.blood · handler.blood",
+                url: "https://github.com/simonepelosi/pulse/tree/main/src/server",
+            },
+            ModuleEntry {
+                category: "Real-Time",
+                title: "SseBroker, WsHub & LiveStream",
+                description: "Room-based SSE pub-sub with Last-Event-ID replay, RFC 6455 WebSocket rooms, and PulseExchange streaming.",
+                source_path: "src/server/realtime.blood",
+                url: "https://github.com/simonepelosi/pulse/blob/main/src/server/realtime.blood",
+            },
+            ModuleEntry {
+                category: "Testing",
+                title: "In-Memory TestApp & TestSession",
+                description: "Zero-socket loopback testing over http.Call.Loopback with Dispatch DI and automatic cookie jar.",
+                source_path: "src/testing/testing.blood",
+                url: "https://github.com/simonepelosi/pulse/blob/main/src/testing/testing.blood",
+            },
+        ],
+    }
+}
+
+// --- 3. XSS-Safe HTML5 Rendering via Blood `html.Buffer` + `pulse` ---
+
+priv fn write_head(mut b: html.Buffer) {
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
+    b.element("title", [], "pulse — Ultra-Fast, Post-Quantum HTTP Framework for Blood")
+    b.void_element("meta", [
+        ("name", "description"),
+        ("content", "A minimal, ultra-low-overhead, Post-Quantum-by-default HTTP web framework built natively for the Blood programming language. Faster than Go Echo v5.5 with zero Unsafe, zero FFI, and 100% symbol coverage."),
+    ])
+    b.void_element("meta", [("name", "generator"), ("content", "pulse v0.2.0 (Blood v0.0.25)")])
+    b.void_element("meta", [("name", "theme-color"), ("content", "#070a12")])
+    b.void_element("link", [("rel", "canonical"), ("href", "https://simonepelosi.github.io/pulse/")])
+    b.void_element("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "./favicon.svg")])
+
+    // Open Graph & X social card
+    b.void_element("meta", [("property", "og:type"), ("content", "website")])
+    b.void_element("meta", [("property", "og:url"), ("content", "https://simonepelosi.github.io/pulse/")])
+    b.void_element("meta", [("property", "og:title"), ("content", "pulse — Ultra-Fast, Post-Quantum HTTP Framework for Blood")])
+    b.void_element("meta", [
+        ("property", "og:description"),
+        ("content", "Up to 8.06x faster JSON bind+validate and 8.5x less RAM than Go Echo v5.5. Pure-Blood NIST FIPS 203/204 Post-Quantum defaults, zero Unsafe, zero FFI, 100% coverage."),
+    ])
+    b.void_element("meta", [("property", "og:image"), ("content", "https://simonepelosi.github.io/pulse/og-image.jpg")])
+    b.void_element("meta", [("property", "og:image:width"), ("content", "1200")])
+    b.void_element("meta", [("property", "og:image:height"), ("content", "675")])
+    b.void_element("meta", [("name", "twitter:card"), ("content", "summary_large_image")])
+    b.void_element("meta", [("name", "twitter:title"), ("content", "pulse — Ultra-Fast, Post-Quantum HTTP Framework for Blood")])
+    b.void_element("meta", [
+        ("name", "twitter:description"),
+        ("content", "Post-Quantum-by-default HTTP framework for Blood. 179.5k req/s in 5.5 MiB RSS, 56.3 us ML-DSA-65 JWT verify, zero Unsafe/FFI, 100% coverage."),
+    ])
+    b.void_element("meta", [("name", "twitter:image"), ("content", "https://simonepelosi.github.io/pulse/og-image.jpg")])
+    b.void_element("link", [("rel", "stylesheet"), ("href", "./styles.css")])
+    b.close("head")
+}
+
+priv fn write_header(mut b: html.Buffer) {
+    b.open("header", [("class", "site-header")])
+    b.open("div", [("class", "container header-inner")])
+
+    b.open("a", [("class", "brand"), ("href", "#top"), ("aria-label", "pulse home")])
+    b.raw_trusted("<svg class=\"brand-mark\" viewBox=\"0 0 256 256\" width=\"32\" height=\"32\" aria-hidden=\"true\"><defs><linearGradient id=\"nav-fill\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#ff3b5c\" stop-opacity=\"0.26\"/><stop offset=\"100%\" stop-color=\"#dc2626\" stop-opacity=\"0.10\"/></linearGradient><linearGradient id=\"nav-stroke\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#ff5c77\"/><stop offset=\"100%\" stop-color=\"#e11d48\"/></linearGradient></defs><g transform=\"translate(128, 134)\"><path d=\"M 0 -106 C 0 -106 76 -18 76 34 C 76 76 42 106 0 106 C -42 106 -76 76 -76 34 C -76 -18 0 -106 0 -106 Z\" fill=\"url(#nav-fill)\" stroke=\"url(#nav-stroke)\" stroke-width=\"8\" stroke-linejoin=\"round\"/><polyline points=\"-102,26 -42,26 -24,-8 -8,56 14,-48 32,42 46,26 102,26\" fill=\"none\" stroke=\"url(#nav-stroke)\" stroke-width=\"11\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"14\" cy=\"-48\" r=\"8\" fill=\"#ffffff\" stroke=\"#e11d48\" stroke-width=\"4\"/></g></svg>")
+    b.element("span", [("class", "brand-name")], "pulse")
+    b.element("span", [("class", "version-pill")], "v0.2.0")
+    b.close("a")
+
+    b.open("nav", [("class", "nav-links"), ("aria-label", "Primary navigation")])
+    b.element("a", [("href", "#features")], "Features")
+    b.element("a", [("href", "#post-quantum")], "Post-Quantum")
+    b.element("a", [("href", "#benchmarks")], "Benchmarks")
+    b.element("a", [("href", "#quickstart")], "Quickstart")
+    b.element("a", [("href", "#docs")], "Docs")
+    b.element("a", [("href", "./docs/")], "Swagger UI")
+    b.close("nav")
+
+    b.open("div", [("class", "header-actions")])
+    b.open("button", [("id", "theme-toggle"), ("class", "icon-btn"), ("type", "button"), ("aria-label", "Toggle light or dark theme"), ("title", "Toggle theme")])
+    b.raw_trusted("<svg class=\"icon-sun\" viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41\"/></svg><svg class=\"icon-moon\" viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z\"/></svg>")
+    b.close("button")
+
+    b.open("a", [("class", "btn btn-sm btn-ghost"), ("href", "https://github.com/simonepelosi/pulse"), ("target", "_blank"), ("rel", "noopener noreferrer")])
+    b.raw_trusted("<svg viewBox=\"0 0 24 24\" width=\"16\" height=\"16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z\"/></svg>")
+    b.element("span", [], "GitHub")
+    b.close("a")
+
+    b.open("button", [("id", "menu-toggle"), ("class", "icon-btn mobile-only"), ("type", "button"), ("aria-label", "Open navigation menu"), ("aria-expanded", "false")])
+    b.raw_trusted("<svg viewBox=\"0 0 24 24\" width=\"20\" height=\"20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><line x1=\"3\" y1=\"6\" x2=\"21\" y2=\"6\"/><line x1=\"3\" y1=\"12\" x2=\"21\" y2=\"12\"/><line x1=\"3\" y1=\"18\" x2=\"21\" y2=\"18\"/></svg>")
+    b.close("button")
+    b.close("div")
+    b.close("div")
+
+    b.open("div", [("id", "mobile-nav"), ("class", "mobile-nav"), ("hidden", "")])
+    b.element("a", [("href", "#features")], "Features")
+    b.element("a", [("href", "#post-quantum")], "Post-Quantum")
+    b.element("a", [("href", "#benchmarks")], "Benchmarks")
+    b.element("a", [("href", "#quickstart")], "Quickstart")
+    b.element("a", [("href", "#docs")], "Docs")
+    b.element("a", [("href", "./docs/")], "Live Swagger UI")
+    b.element("a", [("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Release v0.2.0")
+    b.close("div")
+    b.close("header")
+}
+
+priv fn write_hero(mut b: html.Buffer) {
+    b.open("section", [("class", "hero")])
+    b.open("div", [("class", "container")])
+
+    b.open("div", [("class", "hero-badges")])
+    b.open("a", [("class", "badge badge-pq"), ("href", "#post-quantum")])
+    b.element("span", [("class", "dot")], "")
+    b.text("Post-Quantum Default · NIST FIPS 203/204")
+    b.close("a")
+    b.open("a", [("class", "badge badge-blood"), ("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"), ("target", "_blank"), ("rel", "noopener noreferrer")])
+    b.element("span", [("class", "dot")], "")
+    b.text("v0.2.0 · Blood v0.0.25 · Built by pulse")
+    b.close("a")
+    b.close("div")
+
+    b.open("h1", [("class", "hero-title")])
+    b.text("Ultra-fast HTTP for ")
+    b.element("span", [("class", "text-gradient")], "Blood")
+    b.text(",")
+    b.void_element("br", [])
+    b.text("Post-Quantum by default.")
+    b.close("h1")
+
+    b.open("p", [("class", "hero-subtitle")])
+    b.text("A minimal, zero-copy web framework built natively for Blood. Surpasses Go Echo ")
+    b.element("code", [], "v5.5.0")
+    b.text(" in throughput and latency with value-returning handlers, ")
+    b.element("code", [], "needs")
+    b.text(" dependency injection, compile-time ")
+    b.element("code", [], "@derive(Validate, ToSchema)")
+    b.text(", ")
+    b.element("strong", [], "zero Unsafe")
+    b.text(", ")
+    b.element("strong", [], "zero FFI")
+    b.text(", and ")
+    b.element("strong", [], "100.0% symbol coverage")
+    b.text(".")
+    b.close("p")
+
+    b.open("div", [("class", "hero-cta")])
+    b.element("a", [("class", "btn btn-primary"), ("href", "#quickstart")], "Get Started in 60s")
+    b.element("a", [("class", "btn btn-secondary"), ("href", "#benchmarks")], "View Benchmarks")
+    b.element("a", [("class", "btn btn-ghost"), ("href", "./docs/")], "Live Swagger UI")
+    b.element("a", [("class", "btn btn-ghost"), ("href", "https://github.com/simonepelosi/pulse"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Star on GitHub →")
+    b.close("div")
+
+    let kpis: Vec<KpiCard> = [
+        KpiCard { value: "8.06×", unit: "", label: "Faster JSON Bind + Validate", meta: "155.3 ns vs Go Echo 1,251 ns", variant: "kpi-card" },
+        KpiCard { value: "179.5k", unit: " req/s", label: "HTTP/1.1 Keep-Alive (c=1024)", meta: "5.55 MiB RSS · 8.5× less RAM than Echo", variant: "kpi-card" },
+        KpiCard { value: "56.3", unit: " µs", label: "Full HTTP + ML-DSA-65 JWT", meta: "Pure safe Blood FIPS 204 · 0 FFI", variant: "kpi-card kpi-card-pq" },
+        KpiCard { value: "100.0%", unit: "", label: "Symbol & Line Coverage", meta: "1,142/1,142 symbols · 2.0 MiB binary", variant: "kpi-card kpi-card-ok" },
+    ]
+    b.open("div", [("class", "kpi-grid")])
+    for k in move kpis {
+        b.open("article", [("class", k.variant)])
+        b.open("div", [("class", "kpi-value")])
+        b.text(k.value)
+        if !k.unit.is_empty() {
+            b.element("span", [("class", "kpi-unit")], k.unit)
+        }
+        b.close("div")
+        b.element("div", [("class", "kpi-label")], k.label)
+        b.element("div", [("class", "kpi-meta")], k.meta)
+        b.close("article")
+    }
+    b.close("div")
+
+    b.close("div")
+    b.close("section")
+}
+
+priv fn write_quickstart(mut b: html.Buffer) {
+    b.open("section", [("id", "quickstart"), ("class", "section")])
+    b.open("div", [("class", "container")])
+
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Developer Experience")
+    b.element("h2", [], "Idiomatic Blood from line one")
+    b.element("p", [], "Value-returning handlers, compile-time DTO validation + OpenAPI 3.1 constraints, Post-Quantum JWT auth, and zero-socket in-memory tests.")
+    b.close("div")
+
+    b.open("div", [("class", "code-shell")])
+    b.open("div", [("class", "code-shell-top")])
+    b.open("div", [("class", "code-tabs"), ("role", "tablist"), ("aria-label", "Code examples")])
+    b.element("button", [("class", "tab-btn active"), ("role", "tab"), ("aria-selected", "true"), ("data-code-tab", "quickstart")], "Quickstart API")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-code-tab", "pq")], "Post-Quantum JWT & Cookies")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-code-tab", "di")], "needs DI & Errors")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-code-tab", "testing")], "TestSession")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-code-tab", "echo")], "Echo → pulse")
+    b.close("div")
+    b.open("button", [("id", "copy-code-btn"), ("class", "copy-btn"), ("type", "button"), ("aria-label", "Copy code snippet")])
+    b.element("span", [], "Copy")
+    b.close("button")
+    b.close("div")
+    b.element("div", [("class", "code-filename"), ("id", "code-filename")], "examples/tasks_api.blood")
+    b.open("pre", [("class", "code-block")])
+    b.element("code", [("id", "code-display")], "")
+    b.close("pre")
+    b.close("div")
+
+    b.open("div", [("class", "install-bar")])
+    b.element("div", [("class", "install-label")], "Run this website locally with pulse & Blood v0.0.25")
+    b.open("div", [("class", "install-cmd-wrap")])
+    b.element("code", [("id", "install-cmd")], "blood run pulse.examples.site.main -- --serve 127.0.0.1:8080")
+    b.element("button", [("id", "copy-install-btn"), ("class", "copy-btn copy-btn-sm"), ("type", "button")], "Copy")
+    b.close("div")
+    b.close("div")
+
+    b.close("div")
+    b.close("section")
+}
+
+priv fn write_post_quantum(mut b: html.Buffer) {
+    b.open("section", [("id", "post-quantum"), ("class", "section section-alt")])
+    b.open("div", [("class", "container")])
+
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow eyebrow-pq")], "NIST FIPS 203 & FIPS 204")
+    b.element("h2", [], "Post-Quantum cryptography by default")
+    b.open("p", [])
+    b.text("Every cryptographic default in ")
+    b.element("code", [], "pulse")
+    b.text(" is quantum-resistant out of the box—implemented 100% in pure, memory-safe Blood over ")
+    b.element("code", [], "std.crypto")
+    b.text(" with zero C libraries or FFI.")
+    b.close("p")
+    b.close("div")
+
+    let pq_cards: Vec<FeatureCard> = [
+        FeatureCard {
+            tag: "FIPS 204 · Default JWT",
+            tag_cls: "card-tag tag-pq",
+            title: "ML-DSA-65 Signatures",
+            body: "JwtConfig.default() and jwt_sign_pq default to NIST Category 3 ML-DSA-65 with JWKS kty: AKP, multi-kid key rotation, and alg: none confusion protection.",
+            metric: "55.3 µs verify · ~18,090 ops/s per core",
+            card_cls: "card card-pq",
+        },
+        FeatureCard {
+            tag: "FIPS 203 · Hybrid KEM",
+            tag_cls: "card-tag tag-pq",
+            title: "ML-KEM-768 + X25519",
+            body: "Pure-Blood ML-KEM-768 and IETF wire-order X25519-MLKEM768 with constant-time implicit rejection powering pq_seal_envelope and asymmetric PQ sealed cookies.",
+            metric: "19.7 µs encaps · 25.2 µs decaps",
+            card_cls: "card card-pq",
+        },
+        FeatureCard {
+            tag: "256-Bit Grover-Safe",
+            tag_cls: "card-tag tag-ok",
+            title: "Symmetric Hardening",
+            body: "JwtConfig.hmac defaults to HS512, signed cookies use HMAC-SHA-512, encrypted cookies enforce 32-byte AES-256-GCM, sessions use 256-bit CSPRNG IDs, and CSRF uses SHA3-256.",
+            metric: "700 ns HS512 verify · ~1.43M ops/s",
+            card_cls: "card card-pq",
+        },
+        FeatureCard {
+            tag: "Runtime Audit",
+            tag_cls: "card-tag tag-sky",
+            title: "Transparent Readiness Report",
+            body: "Call pulse.pulse_pq_status() at boot to inspect active defaults. Transport TLS 1.3 uses 256-bit cipher suites today; hybrid TLS KEX X25519MLKEM768 (0x11ec) is tracked for upstream pkg/tls.",
+            metric: "CryptoPolicy.PostQuantum default",
+            card_cls: "card",
+        },
+    ]
+
+    b.open("div", [("class", "pq-grid")])
+    for card in move pq_cards {
+        b.open("article", [("class", card.card_cls)])
+        b.element("div", [("class", card.tag_cls)], card.tag)
+        b.element("h3", [], card.title)
+        b.element("p", [], card.body)
+        b.element("div", [("class", "card-metric")], card.metric)
+        b.close("article")
+    }
+    b.close("div")
+
+    b.close("div")
+    b.close("section")
+}
+
+priv fn write_benchmarks(mut b: html.Buffer) {
+    b.open("section", [("id", "benchmarks"), ("class", "section")])
+    b.open("div", [("class", "container")])
+
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Measured Performance")
+    b.element("h2", [], "Faster than Go Echo v5.5 — at a fraction of the RAM")
+    b.open("p", [])
+    b.text("Measured on ")
+    b.element("strong", [], "Apple M4 Pro (14-core ARM64)")
+    b.text(" using identical 40-route GitHub-like APIs, identical JSON payloads, and identical middleware stacks (")
+    b.element("code", [], "RequestID + Secure + CORS")
+    b.text(").")
+    b.close("p")
+    b.close("div")
+
+    b.open("div", [("class", "bench-controls"), ("role", "tablist"), ("aria-label", "Benchmark suites")])
+    b.element("button", [("class", "tab-btn active"), ("role", "tab"), ("aria-selected", "true"), ("data-bench-tab", "router")], "Router (40 Routes)")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-bench-tab", "pipeline")], "Pipeline & JSON")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-bench-tab", "pq")], "Post-Quantum JWT")
+    b.element("button", [("class", "tab-btn"), ("role", "tab"), ("aria-selected", "false"), ("data-bench-tab", "http")], "HTTP/1.1 Keep-Alive")
+    b.close("div")
+
+    b.element("div", [("id", "bench-panel"), ("class", "bench-panel"), ("aria-live", "polite")], "")
+
+    b.open("div", [("class", "bench-footnote")])
+    b.open("span", [])
+    b.element("strong", [], "Toolchains:")
+    b.text(" Blood ")
+    b.element("code", [], "-O3 --release --lto thin")
+    b.text(" vs Go ")
+    b.element("code", [], "1.27.5")
+    b.text(" + ")
+    b.element("code", [], "echo/v5 v5.5.0")
+    b.close("span")
+    b.open("span", [])
+    b.element("strong", [], "Release binary:")
+    b.text(" ")
+    b.element("code", [], "pulse")
+    b.text(" ")
+    b.element("strong", [], "2.0 MiB")
+    b.text(" vs Echo v5 ")
+    b.element("strong", [], "9.9 MiB")
+    b.text(" (")
+    b.element("strong", [], "4.95× smaller")
+    b.text(") · ")
+    b.element("a", [("href", "./api/benchmarks.json")], "JSON API ↗")
+    b.close("span")
+    b.close("div")
+
+    b.close("div")
+    b.close("section")
+}
+
+priv fn write_features(mut b: html.Buffer) {
+    b.open("section", [("id", "features"), ("class", "section section-alt")])
+    b.open("div", [("class", "container")])
+
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Full Echo Parity & Beyond")
+    b.element("h2", [], "Everything you need for production APIs")
+    b.open("p", [])
+    b.text("Built cleanly over Blood's official ")
+    b.element("code", [], "pkg/http")
+    b.text(" without hidden reflection, runtime traps, or bloat on the hot path.")
+    b.close("p")
+    b.close("div")
+
+    let feats: Vec<(str, str)> = [
+        ("Flat-Pool Radix Router", "Per-method POD radix trees with Static > :param > *, suffix params (/files/:name.json), single-walk 404/405 + Allow, auto-HEAD, virtual-host HostRouter, and reverse routing."),
+        ("23+ Zero-Copy Middleware", "8-byte MwSlot + MwStore side-tables, single-pass header prescan, and LIFO header fusion: CORS, JWT, CSRF, Sessions, RateLimiter, circular-slab ResponseCache, Compress/Decompress, W3C Trace, Metrics, Timeout."),
+        ("Typed Errors & needs DI", "Handlers return Response and fail with domain enums mapped via IntoHttpError (JSON envelope or RFC 9457 ProblemDetails). Real dependencies flow through Blood service + layer."),
+        ("Compile-Time Validation & OpenAPI 3.1", "Combine @derive(std.Json, pulse.Validate, pulse.ToSchema) with declarative constraints (min_len, email, one_of, min/max). Pre-baked /openapi.json + Swagger UI & Scalar."),
+        ("Real-Time, Probes & Static Bundles", "Zero-syscall pre-compressed StaticAssetBundle with RFC 9110 Range 206, Kubernetes /healthz & /readyz drain probes, SseBroker (Last-Event-ID replay), WsHub, and weighted ReverseProxy."),
+        ("Multi-Core Serving & Testing", "Native TLS 1.3 (start_tls), Unix sockets, ServerLifecycle hooks, SO_REUSEPORT, shared-nothing multi-core start_sharded_until, plus in-memory TestApp and cookie-jar TestSession."),
+    ]
+    b.open("div", [("class", "feature-grid")])
+    for (title, body) in feats {
+        b.open("article", [("class", "card")])
+        b.element("h3", [], title)
+        b.element("p", [], body)
+        b.close("article")
+    }
+    b.close("div")
+
+    b.close("div")
+    b.close("section")
+}
+
+priv fn write_docs_and_layout(mut b: html.Buffer) {
+    b.open("section", [("id", "docs"), ("class", "section")])
+    b.open("div", [("class", "container")])
+
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Documentation & Architecture")
+    b.element("h2", [], "Clean modular layout, zero breaking changes")
+    b.element("p", [], "Filter topics below, inspect the live OpenAPI 3.1 Swagger UI generated by pulse for this very site, or browse the source modules on GitHub.")
+    b.close("div")
+
+    b.open("div", [("class", "docs-search-wrap")])
+    b.void_element("input", [
+        ("id", "docs-search"),
+        ("class", "docs-search"),
+        ("type", "search"),
+        ("placeholder", "Search topics, middleware, APIs (e.g. jwt, openapi, rate limit, tls, sse, ml-kem)..."),
+        ("aria-label", "Search documentation topics"),
+    ])
+    b.element("span", [("id", "docs-count"), ("class", "docs-count")], "")
+    b.close("div")
+
+    b.element("div", [("id", "docs-grid"), ("class", "docs-grid")], "")
+
+    b.open("div", [("class", "layout-card")])
+    b.open("div", [("class", "layout-card-head")])
+    b.open("div", [])
+    b.open("h3", [])
+    b.text("Repository Structure (")
+    b.element("code", [], "namespace pulse")
+    b.text(")")
+    b.close("h3")
+    b.open("p", [])
+    b.text("Single cohesive namespace organized by domain under ")
+    b.element("code", [], "src/")
+    b.text(" and ")
+    b.element("code", [], "tests/")
+    b.text(" — plus this site generated by ")
+    b.element("code", [], "examples/site.blood")
+    b.text(".")
+    b.close("p")
+    b.close("div")
+
+    b.open("div", [("class", "doc-links-row")])
+    b.element("a", [("class", "btn btn-sm btn-primary"), ("href", "./docs/")], "Live Swagger UI")
+    b.element("a", [("class", "btn btn-sm btn-ghost"), ("href", "./openapi.json")], "openapi.json")
+    b.element("a", [("class", "btn btn-sm btn-ghost"), ("href", "https://github.com/simonepelosi/pulse/blob/main/docs/guide.md"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Developer Guide")
+    b.element("a", [("class", "btn btn-sm btn-ghost"), ("href", "https://github.com/simonepelosi/pulse/blob/main/docs/architecture.md"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Architecture")
+    b.element("a", [("class", "btn btn-sm btn-ghost"), ("href", "https://github.com/simonepelosi/pulse/blob/main/examples/site.blood"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Site Source (Blood)")
+    b.close("div")
+    b.close("div")
+
+    let tree = std.text.join([
+        "pulse/",
+        "├── src/",
+        "│   ├── app.blood          # App, Dispatch service, hot-path dispatch, PulseHttp layers",
+        "│   ├── core/              # context · error · cookies (PQ/AEAD) · multipart · html",
+        "│   ├── routing/           # router (flat POD radix) · group (AppGroup) · host_router",
+        "│   ├── binding/           # binder · validate (@derive(pulse.Validate))",
+        "│   ├── crypto/            # mlkem (FIPS 203 + X25519 hybrid) · mldsa (FIPS 204)",
+        "│   ├── middleware/        # 18 modules: pipeline · jwt · cors · rate_limit · cache · trace · metrics ...",
+        "│   ├── server/            # handler · server (TLS/Unix/Sharded) · static · health · realtime · proxy",
+        "│   ├── openapi/           # openapi (@derive(pulse.ToSchema), JSON Schema 2020-12, Swagger/Scalar)",
+        "│   └── testing/           # testing (TestApp & automatic cookie-jar TestSession)",
+        "├── tests/                 # 14 test suites · 84 tests · 100.0% symbol & line coverage",
+        "└── examples/              # rest_api.blood · site.blood (this GitHub Pages generator!)",
+    ], "\n")
+    b.open("pre", [("class", "tree-block")])
+    b.element("code", [], tree)
+    b.close("pre")
+    b.close("div")
+
+    b.close("div")
+    b.close("section")
+}
+
+priv fn write_footer(mut b: html.Buffer) {
+    b.open("footer", [("class", "site-footer")])
+    b.open("div", [("class", "container footer-inner")])
+
+    b.open("div", [("class", "footer-left")])
+    b.element("strong", [], "pulse")
+    b.element("span", [], "v0.2.0 · Rendered by pulse + Blood html DSL · MIT License · © 2026 Simone Pelosi")
+    b.close("div")
+
+    b.open("div", [("class", "footer-links")])
+    b.element("a", [("href", "./docs/")], "Swagger UI")
+    b.element("a", [("href", "./openapi.json")], "OpenAPI 3.1")
+    b.element("a", [("href", "https://github.com/simonepelosi/pulse"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Repository")
+    b.element("a", [("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Releases")
+    b.element("a", [("href", "https://github.com/simonepelosi/pulse/blob/main/CHANGELOG.md"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Changelog")
+    b.element("a", [("href", "https://github.com/anomalyco/blood"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Blood Lang")
+    b.close("div")
+
+    b.close("div")
+    b.close("footer")
+}
+
+/// Renders the complete official `pulse` website HTML5 document via Blood's XSS-safe `html.Buffer`.
+pub fn render_home_document() -> html.Html {
+    let b = html.Buffer.with_capacity(24_576u64)
+    b.doctype()
+    b.open("html", [("lang", "en"), ("data-theme", "dark")])
+    write_head(mut b)
+
+    b.open("body", [])
+    b.open("div", [("class", "bg-layer"), ("aria-hidden", "true")])
+    b.element("div", [("class", "bg-grid")], "")
+    b.element("div", [("class", "bg-glow bg-glow-crimson")], "")
+    b.element("div", [("class", "bg-glow bg-glow-violet")], "")
+    b.close("div")
+
+    write_header(mut b)
+
+    b.open("main", [("id", "top")])
+    write_hero(mut b)
+    write_quickstart(mut b)
+    write_post_quantum(mut b)
+    write_benchmarks(mut b)
+    write_features(mut b)
+    write_docs_and_layout(mut b)
+    b.close("main")
+
+    write_footer(mut b)
+    b.raw_trusted("<script src=\"./app.js\" defer></script>")
+    b.close("body")
+    b.close("html")
+    b.finish()
+}
+
+// --- 4. Pulse Route Handlers ---
+
+priv fn handle_home(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
+    .Ok(c.html_doc(200u16, render_home_document()))
+}
+
+priv fn handle_benchmarks(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
+    .Ok(c.json_pretty(200u16, build_bench_catalog()))
+}
+
+priv fn handle_modules(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
+    .Ok(c.json_pretty(200u16, build_module_catalog()))
+}
+
+/// Builds the official `pulse` website `App` (HTML5 landing page, JSON benchmark/module APIs,
+/// Kubernetes health probes, and auto-generated OpenAPI 3.1 + Swagger UI).
+pub fn build_site_app() -> pulse.App fails { pulse.RouteError } {
+    let app = pulse.new()
+    app.pre_remove_trailing_slash()
+    let _ = app.use_request_id()
+    let _ = app.use_secure()
+    let _ = app.use_cors()
+
+    let _ = app.mount_health("/healthz", "/readyz")?
+
+    let home_id = app.get("/", handle_home)?
+    app.name_route(home_id, "site.home")?
+    app.doc(
+        home_id,
+        pulse.RouteDoc.new()
+            .summary("Official pulse website (HTML5)")
+            .description("Rendered natively by pulse using Blood's XSS-safe html.Buffer adapter.")
+            .tag("Site"),
+    )
+
+    let bench_id = app.get("/api/benchmarks", handle_benchmarks)?
+    app.name_route(bench_id, "site.benchmarks")?
+    app.doc(
+        bench_id,
+        pulse.RouteDoc.new()
+            .summary("Measured benchmark suite vs Go Echo v5.5.0")
+            .tag("API")
+            .response_ref(200u16, "Benchmark catalog JSON", "BenchCatalog"),
+    )
+
+    let mods_id = app.get("/api/modules", handle_modules)?
+    app.name_route(mods_id, "site.modules")?
+    app.doc(
+        mods_id,
+        pulse.RouteDoc.new()
+            .summary("Pulse module & documentation catalog")
+            .tag("API")
+            .response_ref(200u16, "Module catalog JSON", "ModuleCatalog"),
+    )
+
+    let oapi_cfg = pulse.OpenApiConfig {
+        title: "pulse Official Website & Benchmarks API",
+        version: "0.2.0",
+        description: "Auto-generated by pulse v0.2.0 (Blood v0.0.25) from @derive(pulse.ToSchema) models.",
+        spec_path: "/openapi.json",
+        docs_path: "/docs",
+        ui: pulse.DocsUi.Swagger,
+    }
+        .with_schema<BenchEntry>("BenchEntry")
+        .with_schema<BenchCatalog>("BenchCatalog")
+        .with_schema<ModuleEntry>("ModuleEntry")
+        .with_schema<ModuleCatalog>("ModuleCatalog")
+    app.mount_openapi(oapi_cfg)?
+
+    app
+}
+
+priv fn write_with_lf(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if content.ends_with("\n") {
+        std.sys.write_text(path, content)?
+    } else {
+        std.sys.write_text(path, "${content}\n")?
+    }
+}
+
+priv fn load_site_asset_bundle(dir: str) -> pulse.StaticAssetBundle needs { std.sys.Fs } {
+    let bundle = pulse.StaticAssetBundle.new()
+    let assets: Vec<(str, str)> = [
+        ("styles.css", "text/css; charset=utf-8"),
+        ("app.js", "application/javascript; charset=utf-8"),
+        ("favicon.svg", "image/svg+xml"),
+        ("og-image.jpg", "image/jpeg"),
+    ]
+    for (name, ctype) in assets {
+        match try std.sys.Fs.read("$dir/$name") {
+            .Ok(raw) => bundle.add_bytes(name, ctype, move raw),
+            .Err(_) => {},
+        }
+    }
+    bundle
+}
+
+/// Exports the static GitHub Pages bundle into `out_dir` by dispatching real HTTP requests
+/// through `pulse.test_app(build_site_app()?)` over `http.Call.Loopback`.
+pub fn export_static_site(out_dir: str)
+    needs { std.sys.Fs }
+    fails { pulse.RouteError, http.ClientError, std.sys.IoError }
+{
+    let client = pulse.test_app(build_site_app()?)
+    std.sys.Fs.make_dir_all(out_dir)?
+    std.sys.Fs.make_dir_all("$out_dir/api")?
+    std.sys.Fs.make_dir_all("$out_dir/docs")?
+
+    let home = client.send(pulse.TestRequest.get("/"))?
+    write_with_lf("$out_dir/index.html", home.text()?)?
+
+    let benches = client.send(pulse.TestRequest.get("/api/benchmarks"))?
+    write_with_lf("$out_dir/api/benchmarks.json", benches.text()?)?
+
+    let mods = client.send(pulse.TestRequest.get("/api/modules"))?
+    write_with_lf("$out_dir/api/modules.json", mods.text()?)?
+
+    let spec = client.send(pulse.TestRequest.get("/openapi.json"))?
+    write_with_lf("$out_dir/openapi.json", spec.text()?)?
+
+    // Rewrite root-relative `/openapi.json` -> `../openapi.json` so Swagger UI works
+    // cleanly under project subpath `/pulse/docs/` on GitHub Pages.
+    let docs = client.send(pulse.TestRequest.get("/docs"))?
+    let docs_html = docs.text()?.replace("url: \"/openapi.json\"", "url: \"../openapi.json\"")
+    write_with_lf("$out_dir/docs/index.html", docs_html)?
+}
+
+/// Starts the official `pulse` website live on `addr` (e.g. `"127.0.0.1:8080"`),
+/// mounting pre-compressed static assets from `site/` with zero syscalls per request.
+pub fn run_site_server(addr: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { pulse.RouteError, pulse.AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let app = build_site_app()?
+    let bundle = load_site_asset_bundle("site")
+    app.mount_static_assets("/", move bundle)?
+    provide { pulse.Dispatch.None } {
+        app.start(addr)?
+    }
+}
+
+/// CLI dispatcher supporting `--export <dir>` (default `site`) and `--serve <addr>`.
+pub fn run_site_cli(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { pulse.RouteError, pulse.AddrError, http.ClientError, std.sys.IoError, http.RouteConflict }
+{
+    let n = args.len()
+    if n >= 1u64 && args[0] == "--serve" {
+        let addr = if n >= 2u64 { args[1].clone() } else { "127.0.0.1:8080" }
+        run_site_server(addr)?
+    } else if n >= 2u64 && args[0] == "--export" {
+        export_static_site(args[1].clone())?
+    } else {
+        export_static_site("site")?
+    }
+}
+
+/// Runnable entrypoint for `blood run pulse.examples.site.main -- --export site`
+/// or `blood run pulse.examples.site.main -- --serve 127.0.0.1:8080`.
+pub fn main()
+    fails { pulse.RouteError, pulse.AddrError, http.ClientError, std.sys.IoError, http.RouteConflict }
+{
+    provide { std.sys.Host } {
+        let forwarded: Vec<str> = []
+        let i = 0u64
+        while std.sys.Env.arg(i) is .Some(a) {
+            forwarded.push(a)
+            i += 1u64
+        }
+        run_site_cli(forwarded)?
+    }
+}
+
+// --- 5. Full In-Memory & Graceful-Shutdown Tests (100% Coverage) ---
+
+priv layer SiteAutoTermSignals: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let w = std.sys.Signals.open(signals)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        w
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(w)?
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+test "site generator exports HTML5, JSON APIs, OpenAPI 3.1, and Swagger UI via pulse TestApp" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+    } {
+        provide { SiteAutoTermSignals } {
+            // 1. Default export into `site`
+            run_site_cli([])?
+            let idx = std.sys.Fs.read_text("site/index.html")?
+            assert(idx.starts_with("<!DOCTYPE html>"))
+            assert(idx.contains("pulse v0.2.0 (Blood v0.0.25)"))
+            assert(idx.contains("Post-Quantum cryptography by default"))
+            assert(idx.contains("./docs/"))
+
+            // 2. Custom `--export out`
+            run_site_cli(["--export", "out"])?
+            let benches_raw = std.sys.Fs.read_text("out/api/benchmarks.json")?
+            let benches = std.json.decode<BenchCatalog>(benches_raw)?
+            assert(benches.version == "0.2.0")
+            assert(benches.entries.len() == 8u64)
+
+            let mods_raw = std.sys.Fs.read_text("out/api/modules.json")?
+            let mods = std.json.decode<ModuleCatalog>(mods_raw)?
+            assert(mods.total_symbols == 1142u64)
+            assert(mods.modules.len() == 9u64)
+
+            let spec_raw = std.sys.Fs.read_text("out/openapi.json")?
+            assert(spec_raw.contains("BenchCatalog"))
+            assert(spec_raw.contains("ModuleCatalog"))
+
+            let docs_html = std.sys.Fs.read_text("out/docs/index.html")?
+            assert(docs_html.contains("SwaggerUIBundle"))
+            assert(docs_html.contains("../openapi.json"))
+
+            // 3. StaticAssetBundle pre-compression + `--serve` graceful SIGTERM shutdown
+            std.sys.write_text("site/styles.css", "body{margin:0}\n")?
+            let bundle = load_site_asset_bundle("site")
+            assert(bundle.len() == 1u64)
+            run_site_cli(["--serve", "127.0.0.1:0"])?
+        }
+    }
+}
