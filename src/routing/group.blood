@@ -1,0 +1,545 @@
+namespace pulse
+
+/// Pending route entry collected inside a `RouteGroup` before mounting onto a `Router`.
+@derive(Eq, Show)
+pub struct GroupRoute {
+    pub method: http.Method
+    pub pattern: str
+    pub handler_id: u32
+    pub name: str
+    pub middleware_ids: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+}
+
+/// Nestable route group carrying a path prefix, scoped middleware IDs, and OpenAPI metadata.
+///
+/// Groups compose both as scoped brace-closure DSLs (`router.group("/api/v1") { mut v1 => ... }`)
+/// and as standalone values mounted later (`router.mount(move g)?`).
+pub struct RouteGroup {
+    pub prefix: str
+    pub middleware_ids: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+    pub entries: Vec<GroupRoute>
+}
+
+/// Joins a group prefix and a child path cleanly without duplicating boundary slashes,
+/// preserving intentional trailing slashes on child routes (e.g. `"/api/v1"` + `"/"` -> `"/api/v1/"`).
+pub fn join_route_path(prefix: str, child: str) -> str {
+    let p_bytes: [u8] = prefix
+    let c_bytes: [u8] = child
+    let p_len = p_bytes.len()
+    let c_len = c_bytes.len()
+
+    // Strip trailing slashes from prefix so `"/api/"` and `"/api"` behave identically.
+    let p_end = p_len
+    while p_end > 0u64 && p_bytes[p_end - 1u64] == '/' {
+        p_end -= 1u64
+    }
+
+    if c_len == 0u64 {
+        if p_end == 0u64 {
+            return if p_len > 0u64 { "/" } else { "" }
+        }
+        let out = std.bytes.Bytes.with_capacity(p_end + 1u64)
+        if p_bytes[0] != '/' {
+            out.push_byte('/')
+        }
+        out.push_bytes(p_bytes[0..p_end])
+        return out.into_str_lossy()
+    }
+
+    let need_slash = c_bytes[0] != '/'
+    let cap = p_end + c_len + 2u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    if p_end > 0u64 {
+        if p_bytes[0] != '/' {
+            out.push_byte('/')
+        }
+        out.push_bytes(p_bytes[0..p_end])
+    }
+    if need_slash {
+        out.push_byte('/')
+    }
+    out.push_bytes(c_bytes)
+    out.into_str_lossy()
+}
+
+/// Creates a new `RouteGroup` rooted at `prefix`.
+pub fn RouteGroup.new(prefix: str) -> RouteGroup {
+    RouteGroup {
+        prefix: join_route_path("", prefix),
+        middleware_ids: [],
+        tags: [],
+        security: [],
+        entries: [],
+    }
+}
+
+/// Appends a scoped middleware ID inherited by subsequent routes and nested subgroups.
+pub fn RouteGroup.use_mw(mut g: RouteGroup, mw_id: u32) {
+    g.middleware_ids.push(mw_id)
+}
+
+/// Appends an OpenAPI tag inherited by subsequent routes and nested subgroups.
+pub fn RouteGroup.tag(mut g: RouteGroup, tag_name: str) {
+    if !g.tags.contains(tag_name) {
+        g.tags.push(tag_name.clone())
+    }
+}
+
+/// Appends an OpenAPI security scheme name inherited by subsequent routes and nested subgroups.
+pub fn RouteGroup.security(mut g: RouteGroup, scheme: str) {
+    if !g.security.contains(scheme) {
+        g.security.push(scheme.clone())
+    }
+}
+
+/// Creates a nested child `RouteGroup` inheriting prefix, middleware IDs, tags, and security schemes.
+pub fn RouteGroup.subgroup(g: RouteGroup, sub_prefix: str) -> RouteGroup {
+    RouteGroup {
+        prefix: join_route_path(g.prefix, sub_prefix),
+        middleware_ids: g.middleware_ids.clone(),
+        tags: g.tags.clone(),
+        security: g.security.clone(),
+        entries: [],
+    }
+}
+
+/// Scoped nested group builder: inherits prefix, middleware, tags, and security from `g`,
+/// runs `body`, and moves all collected routes back into `g`.
+pub fn RouteGroup.group(mut g: RouteGroup, sub_prefix: str, body: (mut RouteGroup) -> ()) {
+    let sub = g.subgroup(sub_prefix)
+    body(mut sub)
+    Vec.append_move(mut g.entries, move sub.entries)
+}
+
+/// Mounts a pre-built child `RouteGroup` into `g`, applying `g`'s prefix, middleware, tags, and security
+/// ahead of the child's own metadata.
+pub fn RouteGroup.mount_group(mut g: RouteGroup, move child: RouteGroup) {
+    for entry in move child.entries {
+        let mws = g.middleware_ids.clone()
+        Vec.append_move(mut mws, move entry.middleware_ids)
+
+        let tags = g.tags.clone()
+        for t in entry.tags {
+            if !tags.contains(t) {
+                tags.push(t.clone())
+            }
+        }
+
+        let sec = g.security.clone()
+        for s in entry.security {
+            if !sec.contains(s) {
+                sec.push(s.clone())
+            }
+        }
+
+        g.entries.push(GroupRoute {
+            method: entry.method,
+            pattern: join_route_path(g.prefix, entry.pattern),
+            handler_id: entry.handler_id,
+            name: entry.name,
+            middleware_ids: move mws,
+            tags: move tags,
+            security: move sec,
+        })
+    }
+}
+
+/// Registers a route in `g` and returns its local entry index inside `g.entries`.
+pub fn RouteGroup.route(
+    mut g: RouteGroup,
+    method: http.Method,
+    path: str,
+    handler_id: u32 = NO_ROUTE,
+) -> u64 {
+    let idx = g.entries.len()
+    g.entries.push(GroupRoute {
+        method,
+        pattern: join_route_path(g.prefix, path),
+        handler_id,
+        name: "",
+        middleware_ids: g.middleware_ids.clone(),
+        tags: g.tags.clone(),
+        security: g.security.clone(),
+    })
+    idx
+}
+
+/// Registers a `GET` route in `g`.
+pub fn RouteGroup.get(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Get, path, handler_id)
+}
+
+/// Registers a `POST` route in `g`.
+pub fn RouteGroup.post(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Post, path, handler_id)
+}
+
+/// Registers a `PUT` route in `g`.
+pub fn RouteGroup.put(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Put, path, handler_id)
+}
+
+/// Registers a `PATCH` route in `g`.
+pub fn RouteGroup.patch(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Patch, path, handler_id)
+}
+
+/// Registers a `DELETE` route in `g`.
+pub fn RouteGroup.delete(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Delete, path, handler_id)
+}
+
+/// Registers a `HEAD` route in `g`.
+pub fn RouteGroup.head(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Head, path, handler_id)
+}
+
+/// Registers an `OPTIONS` route in `g`.
+pub fn RouteGroup.options(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> u64 {
+    g.route(http.Method.Options, path, handler_id)
+}
+
+/// Registers `path` for all standard HTTP methods in `g`.
+pub fn RouteGroup.any(mut g: RouteGroup, path: str, handler_id: u32 = NO_ROUTE) -> Vec<u64> {
+    g.match_methods(standard_methods(), path, handler_id)
+}
+
+/// Registers `path` for every method in `methods` inside `g`.
+pub fn RouteGroup.match_methods(
+    mut g: RouteGroup,
+    methods: Vec<http.Method>,
+    path: str,
+    handler_id: u32 = NO_ROUTE,
+) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(methods.len())
+    for m in methods {
+        out.push(g.route(m, path, handler_id))
+    }
+    out
+}
+
+/// Names a previously registered route entry in `g`.
+pub fn RouteGroup.name_entry(mut g: RouteGroup, entry_idx: u64, name: str) {
+    if entry_idx < g.entries.len() {
+        g.entries[entry_idx].name = name.clone()
+    }
+}
+
+/// Names the most recently registered route entry in `g`.
+pub fn RouteGroup.name_last(mut g: RouteGroup, name: str) {
+    let n = g.entries.len()
+    if n > 0u64 {
+        g.entries[n - 1u64].name = name.clone()
+    }
+}
+
+/// Appends a route-level middleware ID to a specific entry in `g`.
+pub fn RouteGroup.use_entry_mw(mut g: RouteGroup, entry_idx: u64, mw_id: u32) {
+    if entry_idx < g.entries.len() {
+        g.entries[entry_idx].middleware_ids.push(mw_id)
+    }
+}
+
+/// Appends an OpenAPI tag to a specific entry in `g`.
+pub fn RouteGroup.tag_entry(mut g: RouteGroup, entry_idx: u64, tag_name: str) {
+    if entry_idx < g.entries.len() && !g.entries[entry_idx].tags.contains(tag_name) {
+        g.entries[entry_idx].tags.push(tag_name.clone())
+    }
+}
+
+/// Appends an OpenAPI security scheme to a specific entry in `g`.
+pub fn RouteGroup.security_entry(mut g: RouteGroup, entry_idx: u64, scheme: str) {
+    if entry_idx < g.entries.len() && !g.entries[entry_idx].security.contains(scheme) {
+        g.entries[entry_idx].security.push(scheme.clone())
+    }
+}
+
+/// Mounts all routes collected in `g` onto `Router`, returning the assigned `route_id`s in order.
+pub fn Router.mount(mut r: Router, move g: RouteGroup) -> Vec<u32> fails { RouteError } {
+    let ids = Vec.with_capacity<u32>(g.entries.len())
+    for entry in move g.entries {
+        let id = r.add_with_meta(
+            entry.method,
+            entry.pattern,
+            entry.handler_id,
+            entry.name,
+            move entry.middleware_ids,
+            move entry.tags,
+            move entry.security,
+        )?
+        ids.push(id)
+    }
+    ids
+}
+
+/// Scoped group DSL directly on `Router`: builds a `RouteGroup` at `prefix`, invokes `body`,
+/// and commits all routes into `r`.
+pub fn Router.group(
+    mut r: Router,
+    prefix: str,
+    body: (mut RouteGroup) -> (),
+) -> Vec<u32> fails { RouteError } {
+    let g = RouteGroup.new(prefix)
+    body(mut g)
+    r.mount(move g)?
+}
+
+// --- AppGroup (Application-Level Nestable Route Groups) ---
+
+/// Pending route entry inside an `AppGroup` supporting both direct pure handlers and `Dispatch` IDs.
+pub struct AppGroupRoute {
+    pub method: http.Method
+    pub pattern: str
+    priv slot: HandlerSlot
+    pub name: str
+    pub middleware_ids: Vec<u32>
+    priv local_mw_indices: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+}
+
+/// Nestable route group for `App`, inheriting prefix, scoped middleware (by ID or inline), and OpenAPI metadata.
+pub struct AppGroup {
+    pub prefix: str
+    pub middleware_ids: Vec<u32>
+    priv pending_mws: Vec<Middleware>
+    priv scoped_local_mws: Vec<u32>
+    pub tags: Vec<str>
+    pub security: Vec<str>
+    pub entries: Vec<AppGroupRoute>
+}
+
+/// Creates a standalone `AppGroup` rooted at `prefix`.
+pub fn AppGroup.new(prefix: str) -> AppGroup {
+    AppGroup {
+        prefix: join_route_path("", prefix),
+        middleware_ids: [],
+        pending_mws: [],
+        scoped_local_mws: [],
+        tags: [],
+        security: [],
+        entries: [],
+    }
+}
+
+/// Appends a scoped middleware ID inherited by child routes and subgroups.
+pub fn AppGroup.use_mw(mut g: AppGroup, mw_id: u32) {
+    g.middleware_ids.push(mw_id)
+}
+
+/// Registers an inline scoped `Middleware` directly on `g` (registered automatically when mounted onto `App`).
+pub fn AppGroup.use_inline_mw(mut g: AppGroup, move mw: Middleware) {
+    let idx = g.pending_mws.len().to_u32()
+    g.pending_mws.push(move mw)
+    g.scoped_local_mws.push(idx)
+}
+
+/// Attaches scoped `CORS` middleware to `g`.
+pub fn AppGroup.use_cors(mut g: AppGroup, move cfg: CorsConfig = CorsConfig.default()) {
+    g.use_inline_mw(Middleware.Cors(move cfg))
+}
+
+/// Attaches scoped `JWT` middleware (Post-Quantum `ML-DSA-65` default) to `g`.
+pub fn AppGroup.use_jwt(mut g: AppGroup, move cfg: JwtConfig) {
+    g.use_inline_mw(Middleware.Jwt(move cfg))
+}
+
+/// Attaches scoped `KeyAuth` middleware to `g`.
+pub fn AppGroup.use_key_auth(mut g: AppGroup, move cfg: KeyAuthConfig) {
+    g.use_inline_mw(Middleware.KeyAuth(move cfg))
+}
+
+/// Attaches scoped `BasicAuth` middleware to `g`.
+pub fn AppGroup.use_basic_auth(mut g: AppGroup, move cfg: BasicAuthConfig) {
+    g.use_inline_mw(Middleware.BasicAuth(move cfg))
+}
+
+/// Attaches scoped `CSRF` middleware to `g`.
+pub fn AppGroup.use_csrf(mut g: AppGroup, move cfg: CsrfConfig = CsrfConfig.default()) {
+    g.use_inline_mw(Middleware.Csrf(move cfg))
+}
+
+/// Attaches scoped `RateLimiter` middleware to `g`.
+pub fn AppGroup.use_rate_limit(mut g: AppGroup, move cfg: RateLimitConfig = RateLimitConfig.default()) {
+    g.use_inline_mw(Middleware.RateLimit(move cfg))
+}
+
+/// Attaches scoped `Compress` middleware to `g`.
+pub fn AppGroup.use_compress(mut g: AppGroup, cfg: CompressConfig = CompressConfig.default()) {
+    g.use_inline_mw(Middleware.Compress(cfg))
+}
+
+/// Attaches scoped `Secure` security headers middleware to `g`.
+pub fn AppGroup.use_secure(mut g: AppGroup, move cfg: SecureConfig = SecureConfig.default()) {
+    g.use_inline_mw(Middleware.Secure(move cfg))
+}
+
+/// Attaches scoped `Timeout` middleware to `g`.
+pub fn AppGroup.use_timeout(mut g: AppGroup, move cfg: TimeoutConfig = TimeoutConfig.default()) {
+    g.use_inline_mw(Middleware.Timeout(move cfg))
+}
+
+/// Attaches scoped `ConcurrencyLimit` load-shedding middleware to `g`.
+pub fn AppGroup.use_concurrency_limit(mut g: AppGroup, cfg: ConcurrencyLimitConfig = ConcurrencyLimitConfig.default()) {
+    g.use_inline_mw(Middleware.ConcurrencyLimit(cfg))
+}
+
+/// Attaches scoped `ResponseCache` middleware to `g`.
+pub fn AppGroup.use_response_cache(mut g: AppGroup, cfg: CacheConfig = CacheConfig.default()) {
+    g.use_inline_mw(Middleware.ResponseCache(cfg))
+}
+
+/// Attaches scoped W3C `Trace` context middleware to `g`.
+pub fn AppGroup.use_trace(mut g: AppGroup, move cfg: TraceConfig = TraceConfig.default()) {
+    g.use_inline_mw(Middleware.Trace(move cfg))
+}
+
+/// Attaches scoped `Metrics` middleware to `g`.
+pub fn AppGroup.use_metrics(mut g: AppGroup, move cfg: MetricsConfig = MetricsConfig.default()) {
+    g.use_inline_mw(Middleware.Metrics(move cfg))
+}
+
+/// Appends an OpenAPI tag inherited by child routes and subgroups.
+pub fn AppGroup.tag(mut g: AppGroup, tag_name: str) {
+    if !g.tags.contains(tag_name) {
+        g.tags.push(tag_name.clone())
+    }
+}
+
+/// Appends an OpenAPI security scheme inherited by child routes and subgroups.
+pub fn AppGroup.security(mut g: AppGroup, scheme: str) {
+    if !g.security.contains(scheme) {
+        g.security.push(scheme.clone())
+    }
+}
+
+/// Scoped nested group builder inside `AppGroup`.
+pub fn AppGroup.group(mut g: AppGroup, sub_prefix: str, body: (mut AppGroup) -> ()) {
+    let sub = AppGroup {
+        prefix: join_route_path(g.prefix, sub_prefix),
+        middleware_ids: g.middleware_ids.clone(),
+        pending_mws: [],
+        scoped_local_mws: [],
+        tags: g.tags.clone(),
+        security: g.security.clone(),
+        entries: [],
+    }
+    body(mut sub)
+    let base = g.pending_mws.len().to_u32()
+    Vec.append_move(mut g.pending_mws, move sub.pending_mws)
+    for entry in move sub.entries {
+        let merged = g.scoped_local_mws.clone()
+        for lidx in entry.local_mw_indices {
+            merged.push(base + lidx)
+        }
+        g.entries.push(AppGroupRoute {
+            method: entry.method,
+            pattern: move entry.pattern,
+            slot: entry.slot,
+            name: move entry.name,
+            middleware_ids: move entry.middleware_ids,
+            local_mw_indices: move merged,
+            tags: move entry.tags,
+            security: move entry.security,
+        })
+    }
+}
+
+priv fn AppGroup.push_slot(mut g: AppGroup, method: http.Method, path: str, slot: HandlerSlot) -> u64 {
+    let idx = g.entries.len()
+    g.entries.push(AppGroupRoute {
+        method,
+        pattern: join_route_path(g.prefix, path),
+        slot,
+        name: "",
+        middleware_ids: g.middleware_ids.clone(),
+        local_mw_indices: g.scoped_local_mws.clone(),
+        tags: g.tags.clone(),
+        security: g.security.clone(),
+    })
+    idx
+}
+
+/// Registers a pure `GET` handler inside `g`.
+pub fn AppGroup.get(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Get, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `POST` handler inside `g`.
+pub fn AppGroup.post(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Post, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `PUT` handler inside `g`.
+pub fn AppGroup.put(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Put, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `PATCH` handler inside `g`.
+pub fn AppGroup.patch(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Patch, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `DELETE` handler inside `g`.
+pub fn AppGroup.delete(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Delete, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `HEAD` handler inside `g`.
+pub fn AppGroup.head(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Head, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a pure `OPTIONS` handler inside `g`.
+pub fn AppGroup.options(mut g: AppGroup, path: str, handler: fn(move Context) -> Result<Response, HttpError>) -> u64 {
+    g.push_slot(http.Method.Options, path, HandlerSlot.Pure { run: handler })
+}
+
+/// Registers a `Dispatch`-backed (`needs`-DI) route inside `g`.
+pub fn AppGroup.route_id(mut g: AppGroup, method: http.Method, path: str, handler_id: u32) -> u64 {
+    g.push_slot(method, path, HandlerSlot.Service { id: handler_id })
+}
+
+/// Registers a `Dispatch`-backed `GET` route inside `g`.
+pub fn AppGroup.get_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Get, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `POST` route inside `g`.
+pub fn AppGroup.post_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Post, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `PUT` route inside `g`.
+pub fn AppGroup.put_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Put, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `PATCH` route inside `g`.
+pub fn AppGroup.patch_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Patch, path, handler_id)
+}
+
+/// Registers a `Dispatch`-backed `DELETE` route inside `g`.
+pub fn AppGroup.delete_id(mut g: AppGroup, path: str, handler_id: u32) -> u64 {
+    g.route_id(http.Method.Delete, path, handler_id)
+}
+
+/// Names the most recently registered route inside `g`.
+pub fn AppGroup.name_last(mut g: AppGroup, name: str) {
+    let n = g.entries.len()
+    if n > 0u64 {
+        g.entries[n - 1u64].name = name.clone()
+    }
+}
+
+/// Names a specific route entry inside `g`.
+pub fn AppGroup.name_entry(mut g: AppGroup, entry_idx: u64, name: str) {
+    if entry_idx < g.entries.len() {
+        g.entries[entry_idx].name = name.clone()
+    }
+}
