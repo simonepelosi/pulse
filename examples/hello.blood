@@ -1,0 +1,53 @@
+namespace pulse.examples.hello
+
+// ============================================================================
+// Minimal `pulse` Starter (`examples/hello.blood`)
+//
+// Shows how little code it takes to build a fast, typed HTTP service in Blood:
+//   - Value-returning handlers (`fn(move pulse.Context) -> Result<pulse.Response, pulse.HttpError>`)
+//   - Path parameters + compile-time JSON serialization (`@derive(std.Json)`)
+//   - Built-in Kubernetes health probes (`/healthz`, `/readyz`)
+//   - Zero-socket in-memory testing (`pulse.test_app`)
+// ============================================================================
+
+/// JSON greeting returned by `GET /hello/:name`.
+@derive(std.Json, Eq, Show)
+pub struct Greeting {
+    pub message: str
+    pub name: str
+}
+
+priv fn index(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
+    .Ok(c.text(200u16, "Hello from pulse!"))
+}
+
+priv fn greet(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpError> {
+    let name = c.param("name") ?? "world"
+    .Ok(c.json(200u16, Greeting { message: "hello", name }))
+}
+
+/// Builds the minimal `pulse` application with `/`, `/hello/:name`, `/healthz`, and `/readyz`.
+pub fn build_hello_app() -> pulse.App fails { pulse.RouteError } {
+    let app = pulse.new()
+    let _ = app.use_request_id()
+    let _ = app.get("/", index)?
+    let _ = app.get("/hello/:name", greet)?
+    let _ = app.mount_health("/healthz", "/readyz")?
+    app
+}
+
+test "examples: hello starter serves text, typed JSON param, and health probes" {
+    let client = pulse.test_app(build_hello_app()?)
+
+    let root = client.send(pulse.TestRequest.get("/"))?
+    assert root.status() == 200u16
+    assert root.text()? == "Hello from pulse!"
+    assert root.header("X-Request-ID") is .Some(_)
+
+    let json_resp = client.send(pulse.TestRequest.get("/hello/blood"))?
+    assert json_resp.status() == 200u16
+    assert json_resp.json<Greeting>()? == Greeting { message: "hello", name: "blood" }
+
+    let health = client.send(pulse.TestRequest.get("/healthz"))?
+    assert health.status() == 200u16
+}
