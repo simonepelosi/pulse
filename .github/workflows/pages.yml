@@ -32,11 +32,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Cache Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-v${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install Blood (SHA-256 verified)
         run: bash scripts/install-blood.sh
 
-      - name: Fetch locked dependencies
-        run: blood pkg fetch --frozen
+      - name: Fetch and verify locked dependencies
+        run: |
+          blood pkg fetch
+          blood pkg fetch --frozen
 
       - name: Generate static site using pulse (html.Buffer + OpenAPI 3.1 + TestApp)
         run: blood run pulse.examples.site.main -- --export site
