@@ -1468,7 +1468,7 @@ priv fn push_operation_json(
     auto_error_responses: bool,
 ) {
     let doc = match doc_opt {
-        .Some(d) => d,
+        .Some(d) => d.clone(),
         .None => RouteDoc.new(),
     }
 

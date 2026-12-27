@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - 2026-12-27
 
-Major feature, performance, and **Post-Quantum Cryptography by Default** release — surpassing Go Echo `v5.5.0` across router, middleware pipeline, JSON bind+validate, and real HTTP/1.1 Keep-Alive throughput while preserving **zero `std.Unsafe`, zero FFI, zero traps, and 100.0% symbol & line coverage (`1,142/1,142` symbols, `17,451/17,451` lines)**.
+Major feature, performance, and **Post-Quantum Cryptography by Default** release — built and verified on **Blood `v0.0.25`**, surpassing Go Echo `v5.5.0` across router, middleware pipeline, JSON bind+validate, and real HTTP/1.1 Keep-Alive throughput while preserving **zero `std.Unsafe`, zero FFI, zero traps, and 100.0% symbol & line coverage (`1,142/1,142` symbols, `17,475/17,475` lines)**.
 
 ### Post-Quantum Cryptography by Default (Pure Blood, Zero FFI)
 - **NIST FIPS 203 `ML-KEM-768` & Hybrid `X25519-MLKEM768` ([`crypto_mlkem.blood`](crypto_mlkem.blood)):**

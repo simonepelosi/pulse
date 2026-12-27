@@ -252,7 +252,31 @@ pub fn TestApp.send_full(t: TestApp, req: TestRequest) -> TestResponse
             kind: http.ResponseError.Malformed { detail: "failed to parse HTTP/1.1 test reply" },
         },
     }
-    let hdrs = http.from_fetch_headers(reply.headers)?
+    let hdrs = http.ClientHeaders.new()
+    for line in reply.headers.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let lb: [u8] = trimmed
+        let colon = std.bytes.find_byte(lb, 0u64, lb.len(), ':')
+        if colon > 0u64 && colon < lb.len() {
+            let name = (std.text.from_utf8_slice(lb[0..colon]) ?? "").trim()
+            let val = (std.text.from_utf8_slice(lb[(colon + 1u64)..lb.len()]) ?? "").trim()
+            try {
+                hdrs.append(name, val)?
+            } catch {
+                e => fail http.ClientError.Response {
+                    method: req.method,
+                    url: req.path.clone(),
+                    status: reply.status,
+                    headers: http.ClientHeaders.new(),
+                    body: [],
+                    kind: http.ResponseError.Malformed { detail: std.text.show(e) },
+                },
+            }
+        }
+    }
     TestResponse {
         raw: http.ClientResponse {
             status: reply.status,
