@@ -250,6 +250,12 @@ priv fn wire_find_header_ci(head: http.RequestHead, rx: [u8], lower_name: [u8]) 
     .None
 }
 
+priv fn wire_build_request(req: http.WireRequest, rx: [u8]) -> http.Request {
+    let buf = std.bytes.Bytes.with_capacity(rx.len())
+    buf.push_bytes(rx)
+    http.Request.from_wire(req, move buf)
+}
+
 impl http.Handler for PulseHandler {
     fn check_head(mut h: PulseHandler, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         if !head.chunked && head.content_length > h.max_body {
@@ -263,60 +269,180 @@ impl http.Handler for PulseHandler {
     }
 
     fn handle(mut h: PulseHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        let req_method = req.head.method
+        let is_head = req_method is http.Method.Head
+        let mode = if is_head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
 
-        // Zero-alloc / zero-copy fast paths for pre-baked static OpenAPI assets & StaticAssetBundle
-        // when no pre-mw or route-mw applies.
-        if h.app.pre_middlewares.is_empty() && (req.head.method is http.Method.Get | http.Method.Head) {
+        // Single-lookup wire fast path when no pre-middlewares rewrite path/method:
+        // - Zero-alloc, zero-rx-copy for StaticAsset (GET/HEAD), StaticBundle, MetricsAsset, HealthAsset
+        // - Zero-alloc, zero-rx-copy for default 404/405 (non-OPTIONS) when no global MW or custom handler is set
+        // - Single radix lookup + zero PreparedDispatch wrapper for Pure and middleware-chained routes
+        if h.app.pre_middlewares.is_empty() {
             let toff = req.head.target.off.to_u64()
             let plen = req.head.path_len.to_u64()
             if toff <= rx.len() && plen <= rx.len() - toff {
                 let pslice = rx[toff..(toff + plen)]
                 let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
-                if h.app.router.lookup_into(req.head.method, pslice, mut spans) is .Found { route_id, param_count, .. } {
-                    let ridx = route_id.to_u64()
-                    if ridx < h.app.handlers.len() && app_chain_for(h.app, route_id).len() == 0u64 {
-                        match h.app.handlers[ridx] {
-                            .StaticAsset { kind } if (req.head.method is http.Method.Get) => {
-                                if kind == ASSET_OPENAPI_SPEC {
-                                    if std.mem.replace(mut h.spec_reply, .None) is .Some(sr) {
-                                        sr.write(mut tx, date, close, mode)
-                                        h.spec_reply = .Some(move sr)
+                let first = h.app.router.lookup_into(req_method, pslice, mut spans)
+                let outcome = if h.app.auto_head && is_head && !(first is .Found { .. }) {
+                    let get_hit = h.app.router.lookup_into(http.Method.Get, pslice, mut spans)
+                    if get_hit is .Found { .. } { get_hit } else { first }
+                } else {
+                    first
+                }
+                match outcome {
+                    .Found { route_id, param_count, .. } => {
+                        let ridx = route_id.to_u64()
+                        if ridx < h.app.handlers.len() {
+                            let chain_slice = app_chain_for(h.app, route_id)
+                            if chain_slice.len() == 0u64 {
+                                match h.app.handlers[ridx] {
+                                    .StaticAsset { kind } => {
+                                        if kind == ASSET_OPENAPI_SPEC {
+                                            if std.mem.replace(mut h.spec_reply, .None) is .Some(sr) {
+                                                sr.write(mut tx, date, close, mode)
+                                                h.spec_reply = .Some(move sr)
+                                                return
+                                            }
+                                        } else if std.mem.replace(mut h.docs_reply, .None) is .Some(dr) {
+                                            dr.write(mut tx, date, close, mode)
+                                            h.docs_reply = .Some(move dr)
+                                            return
+                                        }
+                                    },
+                                    .StaticBundle { bundle_idx } => {
+                                        let bidx = bundle_idx.to_u64()
+                                        if bidx < h.app.static_bundles.len() {
+                                            let rel = if param_count > 0u8 {
+                                                percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(pslice, 0u64))
+                                            } else {
+                                                ""
+                                            }
+                                            let inm = wire_find_header_ci(req.head, rx, b"if-none-match")
+                                            let ae = wire_find_header_ci(req.head, rx, b"accept-encoding")
+                                            let rng = wire_find_header_ci(req.head, rx, b"range")
+                                            if static_bundle_serve_parts(h.app.static_bundles[bidx], req_method, rel, inm, ae, rng) is .Ok(resp) {
+                                                http.write_response(mut tx, resp.into_raw(), date, close, mode)
+                                                return
+                                            }
+                                        }
+                                    },
+                                    .MetricsAsset { reg_idx } => {
+                                        let ri = reg_idx.to_u64()
+                                        if ri < h.app.metrics_registries.len() {
+                                            let raw = Response.text(200u16, h.app.metrics_registries[ri].render_prometheus())
+                                                .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+                                                .into_raw()
+                                            http.write_response(mut tx, move raw, date, close, mode)
+                                            return
+                                        }
+                                    },
+                                    .HealthAsset { state_idx, is_ready } => {
+                                        let si = state_idx.to_u64()
+                                        if si < h.app.health_states.len() {
+                                            let raw = if is_ready {
+                                                h.app.health_states[si].readiness_response().into_raw()
+                                            } else {
+                                                h.app.health_states[si].liveness_response().into_raw()
+                                            }
+                                            http.write_response(mut tx, move raw, date, close, mode)
+                                            return
+                                        }
+                                    },
+                                    .Pure { run } => {
+                                        let hreq = wire_build_request(req, rx)
+                                        let ctx = build_matched_context(h.app, move hreq, route_id, spans, param_count, "")
+                                        let raw = match run(move ctx) {
+                                            .Ok(resp) => resp.into_raw(),
+                                            .Err(err) => {
+                                                let rpat = match h.app.router.route_info(route_id) {
+                                                    .Some(info) => info.pattern.clone(),
+                                                    .None => "",
+                                                }
+                                                let err_ctx = context_snapshot(route_id, move rpat, "", "X-Request-ID", h.app.proxy_cfg.trust_proxy)
+                                                let err_fn = h.app.error_handler
+                                                err_fn(move err, move err_ctx, h.app.debug).into_raw()
+                                            },
+                                        }
+                                        http.write_response(mut tx, move raw, date, close, mode)
                                         return
-                                    }
-                                } else if std.mem.replace(mut h.docs_reply, .None) is .Some(dr) {
-                                    dr.write(mut tx, date, close, mode)
-                                    h.docs_reply = .Some(move dr)
-                                    return
+                                    },
+                                    .Service { .. } => {},
                                 }
-                            },
-                            .StaticBundle { bundle_idx } => {
-                                let bidx = bundle_idx.to_u64()
-                                if bidx < h.app.static_bundles.len() {
-                                    let rel = if param_count > 0u8 {
-                                        percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(pslice, 0u64))
-                                    } else {
-                                        ""
-                                    }
-                                    let inm = wire_find_header_ci(req.head, rx, b"if-none-match")
-                                    let ae = wire_find_header_ci(req.head, rx, b"accept-encoding")
-                                    let rng = wire_find_header_ci(req.head, rx, b"range")
-                                    if static_bundle_serve_parts(h.app.static_bundles[bidx], req.head.method, rel, inm, ae, rng) is .Ok(resp) {
-                                        http.write_response(mut tx, resp.into_raw(), date, close, mode)
-                                        return
-                                    }
+                            } else {
+                                // Single-lookup middleware pipeline fast path (skips 2nd router lookup + PreparedDispatch)
+                                let hreq = wire_build_request(req, rx)
+                                let ctx = build_matched_context(h.app, move hreq, route_id, spans, param_count, "")
+                                let rflags = app_chain_flags_for(h.app, route_id)
+                                let raw = provide { Dispatch.None, std.Log.Null } {
+                                    execute_pipeline(
+                                        h.app.mw_store,
+                                        h.app.req_id_counters.view_of(),
+                                        h.app.rate_tables.view_of(),
+                                        h.app.concurrency_counters.view_of(),
+                                        h.app.metrics_registries.view_of(),
+                                        h.app.cache_tables.view_of(),
+                                        h.app.static_bundles.view_of(),
+                                        h.app.health_states.view_of(),
+                                        chain_slice,
+                                        rflags,
+                                        move ctx,
+                                        .Some(h.app.handlers[ridx]),
+                                        h.app.openapi_cache,
+                                        0u16,
+                                        false,
+                                        h.app.not_found_handler,
+                                        h.app.method_not_allowed_handler,
+                                        h.app.error_handler,
+                                        h.app.debug,
+                                    ).into_raw()
                                 }
-                            },
-                            _ => {},
+                                http.write_response(mut tx, move raw, date, close, mode)
+                                return
+                            }
                         }
-                    }
+                    },
+                    .MethodNotAllowed { allow_mask } => {
+                        if h.app.global_mw_ids.is_empty()
+                            && (h.app.method_not_allowed_handler is .None)
+                            && !(req_method is http.Method.Options)
+                        {
+                            let allow = format_allow_header(allow_mask)
+                            let err_ctx = context_snapshot(
+                                NO_ROUTE,
+                                "",
+                                "",
+                                "X-Request-ID",
+                                h.app.proxy_cfg.trust_proxy,
+                                std.text.from_utf8_lossy(pslice),
+                            )
+                            let err_fn = h.app.error_handler
+                            let raw = err_fn(HttpError.method_not_allowed(allow), move err_ctx, h.app.debug).into_raw()
+                            http.write_response(mut tx, move raw, date, close, mode)
+                            return
+                        }
+                    },
+                    .NotFound => {
+                        if h.app.global_mw_ids.is_empty() && (h.app.not_found_handler is .None) {
+                            let err_ctx = context_snapshot(
+                                NO_ROUTE,
+                                "",
+                                "",
+                                "X-Request-ID",
+                                h.app.proxy_cfg.trust_proxy,
+                                std.text.from_utf8_lossy(pslice),
+                            )
+                            let err_fn = h.app.error_handler
+                            let raw = err_fn(HttpError.not_found("not found"), move err_ctx, h.app.debug).into_raw()
+                            http.write_response(mut tx, move raw, date, close, mode)
+                            return
+                        }
+                    },
                 }
             }
         }
 
-        let buf = std.bytes.Bytes.with_capacity(rx.len())
-        buf.push_bytes(rx)
-        let hreq = http.Request.from_wire(req, move buf)
+        let hreq = wire_build_request(req, rx)
         let hresp = provide { Dispatch.None, std.Log.Null } {
             app_handle_owned_request_with_log(h.app, move hreq)
         }
