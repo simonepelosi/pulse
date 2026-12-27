@@ -1,0 +1,159 @@
+namespace pulse
+
+priv fn pq_jwt_sub_handler(move c: Context) -> Result<Response, HttpError> {
+    let sub = c.get("jwt_sub") ?? ""
+    .Ok(Response.text(200u16, "pq-sub:$sub"))
+}
+
+test "post-quantum default policy and security status report" {
+    assert default_crypto_policy() == CryptoPolicy.PostQuantum
+    let st = pulse_pq_status()
+    assert st.policy == "post-quantum"
+    assert st.jwt_default_alg == "ML-DSA-65"
+    assert st.jwt_hmac_default_alg == "HS512"
+    assert st.token_entropy_bits == 256u64
+    assert st.tls_ciphers_pq_safe
+    assert JwtConfig.default().alg == JwtAlg.MLDSA65
+    assert JwtConfig.hmac(b"test-pq-hmac-key-material-32bytes").alg == JwtAlg.HS512
+
+    // Post-Quantum policy rejects weak 16-byte AES-128 cookie keys by default
+    let weak_key: [u8; 16] = [0x11u8; 16]
+    let nonce: [u8; 12] = [0x22u8; 12]
+    assert (try Response.no_content(200u16).with_encrypted_cookie("v", "secret", weak_key, nonce)) is .Err(_)
+    let raw_req = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: v=abc\r\n\r\n")
+    let ctx = context_new_inline(move raw_req, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+    assert ctx.encrypted_cookie("v", weak_key) is .None
+}
+
+test "NIST FIPS 203 ML-KEM-768 keygen encaps decaps and implicit rejection" {
+    let d: [u8; 32] = [0x42u8; 32]
+    let z: [u8; 32] = [0x99u8; 32]
+    let m: [u8; 32] = [0x7Au8; 32]
+
+    let (ek, dk) = mlkem768_keygen_deterministic(d, z)
+    assert ek.len() == MLKEM768_EK_LEN
+    assert dk.len() == MLKEM768_DK_LEN
+
+    let (ct, ss_enc) = mlkem768_encaps_deterministic(ek.view_of(), m)?
+    assert ct.len() == MLKEM768_CT_LEN
+    assert MLKEM768_SS_LEN == 32u64
+    let ss_dec = mlkem768_decaps(dk.view_of(), ct.view_of())?
+    assert std.crypto.ct_eq(ss_enc, ss_dec)
+
+    // Ciphertext tamper triggers FIPS 203 constant-time implicit rejection (different deterministic secret)
+    let bad_ct = ct.clone()
+    bad_ct[0] = bad_ct[0] ^ 0xFFu8
+    let ss_rej1 = mlkem768_decaps(dk.view_of(), bad_ct.view_of())?
+    let ss_rej2 = mlkem768_decaps(dk.view_of(), bad_ct.view_of())?
+    assert std.crypto.ct_eq(ss_rej1, ss_rej2)
+    assert !std.crypto.ct_eq(ss_enc, ss_rej1)
+
+    // Input validation: wrong lengths and invalid modulus (>= 3329) rejected cleanly
+    assert (try mlkem768_encaps_deterministic([0u8; 16], m)) is .Err(_)
+    assert (try mlkem768_decaps([0u8; 16], ct.view_of())) is .Err(_)
+    let bad_ek = ek.clone()
+    bad_ek[0] = 0xFFu8
+    bad_ek[1] = 0xFFu8
+    assert (try mlkem768_encaps_deterministic(bad_ek.view_of(), m)) is .Err(_)
+
+    // Randomized OS CSPRNG keygen + encaps + decaps
+    provide { std.sys.Random.Live } {
+        let (ek_r, dk_r) = mlkem768_keygen()?
+        let (ct_r, ss_r1) = mlkem768_encaps(ek_r.view_of())?
+        let ss_r2 = mlkem768_decaps(dk_r.view_of(), ct_r.view_of())?
+        assert std.crypto.ct_eq(ss_r1, ss_r2)
+    }
+}
+
+test "Hybrid X25519-MLKEM768 KEM PQ sealed envelopes and PQ sealed cookies" {
+    let d: [u8; 32] = [0x11u8; 32]
+    let z: [u8; 32] = [0x22u8; 32]
+    let xsk: [u8; 32] = [0x33u8; 32]
+    let m: [u8; 32] = [0x44u8; 32]
+    let xeph: [u8; 32] = [0x55u8; 32]
+
+    let (ek, dk) = pq_hybrid_keygen_deterministic(d, z, xsk)
+    assert ek.len() == X25519_MLKEM768_EK_LEN
+    assert dk.len() == X25519_MLKEM768_DK_LEN
+
+    let (ct, ss1) = pq_hybrid_encaps_deterministic(ek.view_of(), m, xeph)?
+    assert ct.len() == X25519_MLKEM768_CT_LEN
+    let ss2 = pq_hybrid_decaps(dk.view_of(), ct.view_of())?
+    assert std.crypto.ct_eq(ss1, ss2)
+
+    assert (try pq_hybrid_encaps_deterministic([0u8; 10], m, xeph)) is .Err(_)
+    assert (try pq_hybrid_decaps([0u8; 10], ct.view_of())) is .Err(_)
+    assert (try pq_open_envelope(dk.view_of(), b"aad", [0u8; 16])) is .Err(_)
+
+    provide { std.sys.Random.Live } {
+        let (ek2, dk2) = pq_hybrid_keygen()?
+        let sealed = pq_seal_envelope(ek2.view_of(), b"pulse-aad", b"quantum-safe-payload")?
+        let opened = pq_open_envelope(dk2.view_of(), b"pulse-aad", sealed.view_of())?
+        assert std.text.from_utf8_slice(opened.view_of())? == "quantum-safe-payload"
+
+        // Wrong AAD fails authentication
+        assert (try pq_open_envelope(dk2.view_of(), b"wrong-aad", sealed.view_of())) is .Err(_)
+
+        // Asymmetric PQ sealed cookie roundtrip
+        let res = Response.text(200u16, "ok").with_pq_sealed_cookie("pq_vault", "session-secret-42", ek2.view_of())?
+        let sc = res.header("Set-Cookie") ?? ""
+        let pair = sc.split(";")[0]
+        let req = parse_raw_http_request("GET / HTTP/1.1\r\nHost: localhost\r\nCookie: $pair\r\n\r\n")
+        let ctx = context_new_inline(move req, 0u32, "/", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+        assert ctx.pq_sealed_cookie("pq_vault", dk2.view_of()) == .Some("session-secret-42")
+        assert ctx.pq_sealed_cookie("other_name", dk2.view_of()) is .None
+        assert ctx.pq_sealed_cookie("pq_vault", dk.view_of()) is .None
+    }
+}
+
+test "NIST FIPS 204 ML-DSA-65 signatures PQ default JWT and JWKS AKP" {
+    let seed: [u8; 32] = [0xABu8; 32]
+    let (pk, sk) = mldsa65_keygen_deterministic(seed)
+    assert pk.len() == MLDSA65_PK_LEN
+    assert sk.len() == MLDSA65_SK_LEN
+
+    // Deterministic signing + verification + context binding
+    let sig_det = mldsa65_sign_deterministic(sk.view_of(), b"hello post-quantum world", b"pulse-ctx")?
+    assert sig_det.len() == MLDSA65_SIG_LEN
+    assert mldsa65_verify(pk.view_of(), b"hello post-quantum world", sig_det.view_of(), b"pulse-ctx")
+    assert !mldsa65_verify(pk.view_of(), b"tampered message", sig_det.view_of(), b"pulse-ctx")
+    assert !mldsa65_verify(pk.view_of(), b"hello post-quantum world", sig_det.view_of(), b"wrong-ctx")
+
+    // Tampered signature byte fails verification
+    let bad_sig = sig_det.clone()
+    bad_sig[0] = bad_sig[0] ^ 0x01u8
+    assert !mldsa65_verify(pk.view_of(), b"hello post-quantum world", bad_sig.view_of(), b"pulse-ctx")
+    assert !mldsa65_verify([0u8; 10], b"m", sig_det.view_of(), b"")
+    assert (try mldsa65_sign_deterministic([0u8; 10], b"m", b"")) is .Err(_)
+
+    // Randomized OS CSPRNG keygen + hedged signing
+    provide { std.sys.Random.Live } {
+        let (pk_r, sk_r) = mldsa65_keygen()?
+        let sig_r = mldsa65_sign(sk_r.view_of(), b"hedged-message", b"")?
+        assert mldsa65_verify(pk_r.view_of(), b"hedged-message", sig_r.view_of(), b"")
+    }
+
+    // End-to-end Post-Quantum JWT (alg: "ML-DSA-65") + App.use_jwt + JWKS kty:"AKP"
+    let claims = "{\"sub\":\"pq-alice\",\"exp\":2000000000}"
+    let tok = jwt_sign_pq(sk.view_of(), claims, "pq-key-1")?
+    let cfg = JwtConfig.mldsa65(pk.view_of())
+    let verified = jwt_verify(cfg, tok, .Some(1_900_000_000))?
+    assert verified.sub == "pq-alice"
+
+    // JWKS AKP parsing & kid rotation
+    let pk_b64 = std.enc.base64_str(pk.view_of(), std.enc.Base64.UrlNoPad)
+    let jwks = "{\"keys\":[{\"kty\":\"AKP\",\"alg\":\"ML-DSA-65\",\"kid\":\"pq-key-1\",\"pub\":\"$pk_b64\"}]}"
+    let keys = jwt_keys_from_jwks(jwks)?
+    assert keys.len() == 1u64
+    let jwks_cfg = JwtConfig.with_key_set(move keys)
+    assert jwt_verify(jwks_cfg, tok, .Some(1_900_000_000))?.sub == "pq-alice"
+
+    // Middleware dispatch with ML-DSA-65 JWT
+    let app = App.new()
+    let _ = app.use_jwt(JwtConfig { clock_fn: .Some(jwt_fixed_clock), ..JwtConfig.mldsa65(pk.view_of()) })
+    let _ = app.get("/pq", pq_jwt_sub_handler)?
+    let ta = test_app(move app)
+    let ok = ta.send(TestRequest.get("/pq").bearer(tok))?
+    assert ok.status() == 200u16
+    assert ok.text()? == "pq-sub:pq-alice"
+}

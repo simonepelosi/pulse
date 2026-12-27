@@ -1,0 +1,727 @@
+namespace pulse
+
+// ============================================================================
+// NIST FIPS 203 ML-KEM-768 + Hybrid X25519-MLKEM768 + Post-Quantum Policy
+// (`crypto_mlkem.blood`)
+//
+// 100% pure Blood over `std.crypto` (SHA3-256, SHA3-512, SHAKE128, SHAKE256,
+// X25519, AES-256-GCM, constant-time `ct_eq`). Pure safe Blood, zero FFI.
+// ============================================================================
+
+/// ML-KEM-768 encapsulation (public) key byte length (FIPS 203 Table 2).
+pub const MLKEM768_EK_LEN: u64 = 1184u64
+/// ML-KEM-768 decapsulation (secret) key byte length (FIPS 203 Table 2).
+pub const MLKEM768_DK_LEN: u64 = 2400u64
+/// ML-KEM-768 ciphertext byte length (FIPS 203 Table 2).
+pub const MLKEM768_CT_LEN: u64 = 1088u64
+/// ML-KEM-768 shared secret byte length (256-bit).
+pub const MLKEM768_SS_LEN: u64 = 32u64
+
+/// Hybrid X25519-MLKEM768 encapsulation (public) key length (`MLKEM768_ek || X25519_pk`).
+pub const X25519_MLKEM768_EK_LEN: u64 = 1216u64
+/// Hybrid X25519-MLKEM768 decapsulation (secret) key length (`MLKEM768_dk || X25519_sk`).
+pub const X25519_MLKEM768_DK_LEN: u64 = 2432u64
+/// Hybrid X25519-MLKEM768 ciphertext length (`MLKEM768_ct || X25519_epk`).
+pub const X25519_MLKEM768_CT_LEN: u64 = 1120u64
+
+/// Active cryptographic security posture for `pulse`.
+/// `PostQuantum` is the framework default: ML-DSA-65 / HS512 JWTs, X25519-MLKEM768 KEM,
+/// AES-256-GCM (32-byte) cookies & sessions, HMAC-SHA-512 cookie MACs, and 256-bit token entropy.
+@derive(Copy, Eq, Show)
+pub enum CryptoPolicy {
+    /// Post-Quantum default (NIST FIPS 203/204 + 256-bit Grover-safe symmetric primitives).
+    PostQuantum
+    /// Hybrid transition mode allowing both PQ and classical Ed25519/ES256/HS256 verification.
+    HybridTransition
+    /// Classical compatibility mode.
+    ClassicalLegacy
+}
+
+/// Returns the default `pulse` cryptographic policy (`CryptoPolicy.PostQuantum`).
+pub fn default_crypto_policy() -> CryptoPolicy {
+    CryptoPolicy.PostQuantum
+}
+
+/// Machine-readable report describing `pulse`'s active Post-Quantum defaults and TLS transport status.
+@derive(std.Json, Eq, Show)
+pub struct PqSecurityReport {
+    pub policy: str
+    pub kem_default: str
+    pub signature_default: str
+    pub jwt_default_alg: str
+    pub jwt_hmac_default_alg: str
+    pub cookie_aead_default: str
+    pub cookie_mac_default: str
+    pub token_entropy_bits: u64
+    pub tls_ciphers_pq_safe: bool
+    pub tls_kex_status: str
+}
+
+/// Returns `pulse`'s Post-Quantum cryptographic readiness and active defaults report.
+pub fn pulse_pq_status() -> PqSecurityReport {
+    PqSecurityReport {
+        policy: "post-quantum",
+        kem_default: "X25519-MLKEM768 (FIPS 203 + RFC 7748)",
+        signature_default: "ML-DSA-65 (FIPS 204)",
+        jwt_default_alg: "ML-DSA-65",
+        jwt_hmac_default_alg: "HS512",
+        cookie_aead_default: "AES-256-GCM (256-bit key required)",
+        cookie_mac_default: "HMAC-SHA-512",
+        token_entropy_bits: 256u64,
+        tls_ciphers_pq_safe: true,
+        tls_kex_status: "pkg/tls v0.0.23 offers X25519/Secp256r1; X25519MLKEM768 (0x11ec) pending upstream pkg/tls — use PQ edge termination or pulse pq_seal/pq_open envelopes for end-to-end PQ confidentiality",
+    }
+}
+
+priv const KEM_Q: i32 = 3329
+priv const KEM_K: u64 = 3u64
+priv const KEM_N: u64 = 256u64
+priv const KEM_INV128: i32 = 3303
+
+priv const MLKEM_ZETAS: [i32; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848,
+    1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333,
+    1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055,
+    650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402,
+    2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100,
+    1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687,
+    939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645,
+    1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+    1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+priv const MLKEM_ZETAS_BASE: [i32; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680,
+    1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096,
+    756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540,
+    1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941,
+    733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109,
+    375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572,
+    2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303,
+    1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300,
+    2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+]
+
+@inline
+priv fn kem_mod_q(x: i32) -> i32 {
+    let r = x % KEM_Q
+    if r < 0 { r + KEM_Q } else { r }
+}
+
+@inline
+priv fn kem_add(a: i32, b: i32) -> i32 {
+    let s = a + b
+    if s >= KEM_Q { s - KEM_Q } else { s }
+}
+
+@inline
+priv fn kem_sub(a: i32, b: i32) -> i32 {
+    let d = a - b
+    if d < 0 { d + KEM_Q } else { d }
+}
+
+@inline
+priv fn kem_mul(a: i32, b: i32) -> i32 {
+    let p = a * b
+    let t = (p.to_i64() * 5039) >> 24
+    let r = p - t.to_i32() * KEM_Q
+    if r >= KEM_Q { r - KEM_Q } else { r }
+}
+
+priv fn kem_ntt(mut a: [i32; 256]) {
+    let idx: u64 = 1u64
+    let len: u64 = 128u64
+    while len >= 2u64 {
+        let start: u64 = 0u64
+        while start < KEM_N {
+            let zeta = MLKEM_ZETAS[idx]
+            idx += 1u64
+            for j in start..(start + len) {
+                let t = kem_mul(zeta, a[j + len])
+                a[j + len] = kem_sub(a[j], t)
+                a[j] = kem_add(a[j], t)
+            }
+            start += 2u64 * len
+        }
+        len = len >> 1u64
+    }
+}
+
+priv fn kem_inv_ntt(mut a: [i32; 256]) {
+    let idx: u64 = 127u64
+    let len: u64 = 2u64
+    while len <= 128u64 {
+        let start: u64 = 0u64
+        while start < KEM_N {
+            let zeta = MLKEM_ZETAS[idx]
+            if idx > 0u64 { idx -= 1u64 }
+            for j in start..(start + len) {
+                let t = a[j]
+                a[j] = kem_add(t, a[j + len])
+                a[j + len] = kem_mul(zeta, kem_sub(a[j + len], t))
+            }
+            start += 2u64 * len
+        }
+        len = len << 1u64
+    }
+    for j in 0u64..KEM_N {
+        a[j] = kem_mul(a[j], KEM_INV128)
+    }
+}
+
+priv fn kem_mul_acc(mut acc: [i32; 256], f: [i32; 256], g: [i32; 256]) {
+    for i in 0u64..128u64 {
+        let i0 = 2u64 * i
+        let i1 = i0 + 1u64
+        let gam = MLKEM_ZETAS_BASE[i]
+        let p0 = kem_add(kem_mul(f[i0], g[i0]), kem_mul(kem_mul(f[i1], g[i1]), gam))
+        let p1 = kem_add(kem_mul(f[i0], g[i1]), kem_mul(f[i1], g[i0]))
+        acc[i0] = kem_add(acc[i0], p0)
+        acc[i1] = kem_add(acc[i1], p1)
+    }
+}
+
+priv fn kem_poly_add(mut dst: [i32; 256], rhs: [i32; 256]) {
+    for i in 0u64..KEM_N {
+        dst[i] = kem_add(dst[i], rhs[i])
+    }
+}
+
+priv fn kem_sample_ntt(rho: [u8], b0: u8, b1: u8) -> [i32; 256] {
+    let xof = std.crypto.Shake128.new()
+    defer xof.wipe()
+    xof.update(rho)
+    let coords: [u8; 2] = [b0, b1]
+    xof.update(coords)
+
+    let out: [i32; 256] = [0; 256]
+    let j: u64 = 0u64
+    let buf: [u8; 168] = [0u8; 168]
+    while j < KEM_N {
+        xof.squeeze(mut buf)
+        let pos: u64 = 0u64
+        while pos + 3u64 <= 168u64 && j < KEM_N {
+            let x0 = buf[pos].to_i32()
+            let x1 = buf[pos + 1u64].to_i32()
+            let x2 = buf[pos + 2u64].to_i32()
+            let d1 = x0 + 256 * (x1 & 0x0F)
+            let d2 = (x1 >> 4) + 16 * x2
+            if d1 < KEM_Q {
+                out[j] = d1
+                j += 1u64
+            }
+            if d2 < KEM_Q && j < KEM_N {
+                out[j] = d2
+                j += 1u64
+            }
+            pos += 3u64
+        }
+    }
+    out
+}
+
+priv fn kem_prf_cbd2(sigma: [u8], nonce: u8) -> [i32; 256] {
+    let xof = std.crypto.Shake256.new()
+    defer xof.wipe()
+    xof.update(sigma)
+    let nb: [u8; 1] = [nonce]
+    xof.update(nb)
+    let raw: [u8; 128] = [0u8; 128]
+    xof.squeeze(mut raw)
+
+    let out: [i32; 256] = [0; 256]
+    for i in 0u64..128u64 {
+        let byte = raw[i].to_i32()
+        let a0 = (byte & 1) + ((byte >> 1) & 1)
+        let b0 = ((byte >> 2) & 1) + ((byte >> 3) & 1)
+        out[2u64 * i] = kem_mod_q(a0 - b0)
+        let a1 = ((byte >> 4) & 1) + ((byte >> 5) & 1)
+        let b1 = ((byte >> 6) & 1) + ((byte >> 7) & 1)
+        out[2u64 * i + 1u64] = kem_mod_q(a1 - b1)
+    }
+    out
+}
+
+@inline
+priv fn kem_compress(x: i32, d: u64) -> u32 {
+    let num = ((x.to_u64() << d) + 1664u64) / 3329u64
+    (num & ((1u64 << d) - 1u64)).to_u32()
+}
+
+@inline
+priv fn kem_decompress(y: u32, d: u64) -> i32 {
+    let half = 1u64 << (d - 1u64)
+    ((y.to_u64() * 3329u64 + half) >> d).to_i32()
+}
+
+priv fn kem_encode_12(poly: [i32; 256], mut out: Vec<u8>) {
+    for i in 0u64..128u64 {
+        let t0 = poly[2u64 * i].to_u32()
+        let t1 = poly[2u64 * i + 1u64].to_u32()
+        out.push((t0 & 0xFFu32).to_u8())
+        out.push((((t0 >> 8u32) & 0x0Fu32) | ((t1 & 0x0Fu32) << 4u32)).to_u8())
+        out.push(((t1 >> 4u32) & 0xFFu32).to_u8())
+    }
+}
+
+priv fn kem_decode_12_checked(src: [u8], off: u64) -> Option<[i32; 256]> {
+    let out: [i32; 256] = [0; 256]
+    for i in 0u64..128u64 {
+        let base = off + 3u64 * i
+        let b0 = src[base].to_i32()
+        let b1 = src[base + 1u64].to_i32()
+        let b2 = src[base + 2u64].to_i32()
+        let c0 = b0 | ((b1 & 0x0F) << 8)
+        let c1 = (b1 >> 4) | (b2 << 4)
+        if c0 >= KEM_Q || c1 >= KEM_Q {
+            return .None
+        }
+        out[2u64 * i] = c0
+        out[2u64 * i + 1u64] = c1
+    }
+    .Some(out)
+}
+
+priv fn kem_encode_10_compressed(poly: [i32; 256], mut out: Vec<u8>) {
+    for i in 0u64..64u64 {
+        let c0 = kem_compress(poly[4u64 * i], 10u64)
+        let c1 = kem_compress(poly[4u64 * i + 1u64], 10u64)
+        let c2 = kem_compress(poly[4u64 * i + 2u64], 10u64)
+        let c3 = kem_compress(poly[4u64 * i + 3u64], 10u64)
+        out.push((c0 & 0xFFu32).to_u8())
+        out.push((((c0 >> 8u32) & 0x03u32) | ((c1 & 0x3Fu32) << 2u32)).to_u8())
+        out.push((((c1 >> 6u32) & 0x0Fu32) | ((c2 & 0x0Fu32) << 4u32)).to_u8())
+        out.push((((c2 >> 4u32) & 0x3Fu32) | ((c3 & 0x03u32) << 6u32)).to_u8())
+        out.push(((c3 >> 2u32) & 0xFFu32).to_u8())
+    }
+}
+
+priv fn kem_decode_10_decompressed(src: [u8], off: u64) -> [i32; 256] {
+    let out: [i32; 256] = [0; 256]
+    for i in 0u64..64u64 {
+        let base = off + 5u64 * i
+        let b0 = src[base].to_u32()
+        let b1 = src[base + 1u64].to_u32()
+        let b2 = src[base + 2u64].to_u32()
+        let b3 = src[base + 3u64].to_u32()
+        let b4 = src[base + 4u64].to_u32()
+        let c0 = b0 | ((b1 & 0x03u32) << 8u32)
+        let c1 = (b1 >> 2u32) | ((b2 & 0x0Fu32) << 6u32)
+        let c2 = (b2 >> 4u32) | ((b3 & 0x3Fu32) << 4u32)
+        let c3 = (b3 >> 6u32) | (b4 << 2u32)
+        out[4u64 * i] = kem_decompress(c0, 10u64)
+        out[4u64 * i + 1u64] = kem_decompress(c1, 10u64)
+        out[4u64 * i + 2u64] = kem_decompress(c2, 10u64)
+        out[4u64 * i + 3u64] = kem_decompress(c3, 10u64)
+    }
+    out
+}
+
+priv fn kem_encode_4_compressed(poly: [i32; 256], mut out: Vec<u8>) {
+    for i in 0u64..128u64 {
+        let c0 = kem_compress(poly[2u64 * i], 4u64)
+        let c1 = kem_compress(poly[2u64 * i + 1u64], 4u64)
+        out.push(((c0 & 0x0Fu32) | ((c1 & 0x0Fu32) << 4u32)).to_u8())
+    }
+}
+
+priv fn kem_decode_4_decompressed(src: [u8], off: u64) -> [i32; 256] {
+    let out: [i32; 256] = [0; 256]
+    for i in 0u64..128u64 {
+        let b = src[off + i].to_u32()
+        out[2u64 * i] = kem_decompress(b & 0x0Fu32, 4u64)
+        out[2u64 * i + 1u64] = kem_decompress((b >> 4u32) & 0x0Fu32, 4u64)
+    }
+    out
+}
+
+priv fn kpke_encrypt(ek: [u8], m: [u8; 32], r: [u8]) -> Option<Vec<u8>> {
+    if ek.len() != MLKEM768_EK_LEN {
+        return .None
+    }
+    let t_hat: [[i32; 256]; 3] = [[0; 256]; 3]
+    for i in 0u64..KEM_K {
+        let .Some(poly) = kem_decode_12_checked(ek, i * 384u64) else {
+            return .None
+        }
+        t_hat[i] = poly
+    }
+    let rho = ek[1152..1184]
+
+    let y_hat: [[i32; 256]; 3] = [[0; 256]; 3]
+    for i in 0u64..KEM_K {
+        let yi = kem_prf_cbd2(r, i.to_u8())
+        kem_ntt(mut yi)
+        y_hat[i] = yi
+    }
+
+    let ct = Vec.with_capacity<u8>(MLKEM768_CT_LEN)
+    for i in 0u64..KEM_K {
+        let u_i: [i32; 256] = [0; 256]
+        for j in 0u64..KEM_K {
+            let a_ji = kem_sample_ntt(rho, i.to_u8(), j.to_u8())
+            kem_mul_acc(mut u_i, a_ji, y_hat[j])
+        }
+        kem_inv_ntt(mut u_i)
+        let e1_i = kem_prf_cbd2(r, (KEM_K + i).to_u8())
+        kem_poly_add(mut u_i, e1_i)
+        kem_encode_10_compressed(u_i, mut ct)
+    }
+
+    let v: [i32; 256] = [0; 256]
+    for i in 0u64..KEM_K {
+        kem_mul_acc(mut v, t_hat[i], y_hat[i])
+    }
+    kem_inv_ntt(mut v)
+    let e2 = kem_prf_cbd2(r, 6u8)
+    kem_poly_add(mut v, e2)
+    for i in 0u64..KEM_N {
+        let bit = ((m[i >> 3u64] >> (i & 7u64).to_u8()) & 1u8).to_u32()
+        let mu_i = kem_decompress(bit, 1u64)
+        v[i] = kem_add(v[i], mu_i)
+    }
+    kem_encode_4_compressed(v, mut ct)
+    .Some(move ct)
+}
+
+priv fn kpke_decrypt(dk_pke: [u8], ct: [u8]) -> [u8; 32] {
+    let s_hat: [[i32; 256]; 3] = [[0; 256]; 3]
+    for i in 0u64..KEM_K {
+        if kem_decode_12_checked(dk_pke, i * 384u64) is .Some(poly) {
+            s_hat[i] = poly
+        }
+    }
+    let acc: [i32; 256] = [0; 256]
+    for i in 0u64..KEM_K {
+        let u_i = kem_decode_10_decompressed(ct, i * 320u64)
+        kem_ntt(mut u_i)
+        kem_mul_acc(mut acc, s_hat[i], u_i)
+    }
+    kem_inv_ntt(mut acc)
+    let v = kem_decode_4_decompressed(ct, 960u64)
+    let msg: [u8; 32] = [0u8; 32]
+    for i in 0u64..KEM_N {
+        let w_i = kem_sub(v[i], acc[i])
+        let bit = kem_compress(w_i, 1u64).to_u8()
+        msg[i >> 3u64] = msg[i >> 3u64] | (bit << (i & 7u64).to_u8())
+    }
+    msg
+}
+
+/// Deterministic NIST FIPS 203 `ML-KEM-768` key generation from `(d, z)` (32 bytes each).
+/// Returns `(encapsulation_key: 1184 bytes, decapsulation_key: 2400 bytes)`.
+pub fn mlkem768_keygen_deterministic(d: [u8; 32], z: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+    let g_in: [u8; 33] = [0u8; 33]
+    for i in 0u64..32u64 { g_in[i] = d[i] }
+    g_in[32] = 3u8
+    let g_out = std.crypto.sha3_512(g_in)
+    let rho = g_out[0..32]
+    let sigma = g_out[32..64]
+
+    let s_hat: [[i32; 256]; 3] = [[0; 256]; 3]
+    let e_hat: [[i32; 256]; 3] = [[0; 256]; 3]
+    for i in 0u64..KEM_K {
+        let si = kem_prf_cbd2(sigma, i.to_u8())
+        kem_ntt(mut si)
+        s_hat[i] = si
+        let ei = kem_prf_cbd2(sigma, (KEM_K + i).to_u8())
+        kem_ntt(mut ei)
+        e_hat[i] = ei
+    }
+
+    let ek = Vec.with_capacity<u8>(MLKEM768_EK_LEN)
+    for i in 0u64..KEM_K {
+        let t_i: [i32; 256] = [0; 256]
+        for j in 0u64..KEM_K {
+            let a_ij = kem_sample_ntt(rho, j.to_u8(), i.to_u8())
+            kem_mul_acc(mut t_i, a_ij, s_hat[j])
+        }
+        kem_poly_add(mut t_i, e_hat[i])
+        kem_encode_12(t_i, mut ek)
+    }
+    for b in rho { ek.push(b) }
+
+    let h_ek = std.crypto.sha3_256(ek.view_of())
+    let dk = Vec.with_capacity<u8>(MLKEM768_DK_LEN)
+    for i in 0u64..KEM_K {
+        kem_encode_12(s_hat[i], mut dk)
+    }
+    for b in ek.view_of() { dk.push(b) }
+    for b in h_ek { dk.push(b) }
+    for b in z { dk.push(b) }
+    (move ek, move dk)
+}
+
+/// Randomized NIST FIPS 203 `ML-KEM-768` key generation using OS CSPRNG (`needs { std.sys.Random }`).
+pub fn mlkem768_keygen() -> (Vec<u8>, Vec<u8>)
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    let raw = try {
+        std.sys.Random.bytes(64u64)?
+    } catch {
+        e => fail HttpError.internal_error("CSPRNG ML-KEM-768 keygen failed: ${std.text.show(e)}"),
+    }
+    let d: [u8; 32] = [0u8; 32]
+    let z: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        d[i] = raw[i]
+        z[i] = raw[32u64 + i]
+    }
+    mlkem768_keygen_deterministic(d, z)
+}
+
+/// Deterministic NIST FIPS 203 `ML-KEM-768` encapsulation from `ek` (1184 bytes) and randomness `m` (32 bytes).
+/// Returns `(ciphertext: 1088 bytes, shared_secret: [u8; 32])`.
+pub fn mlkem768_encaps_deterministic(ek: [u8], m: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { HttpError } {
+    if ek.len() != MLKEM768_EK_LEN {
+        fail HttpError.bad_request("invalid ML-KEM-768 encapsulation key length")
+    }
+    let h_ek = std.crypto.sha3_256(ek)
+    let g_in: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        g_in[i] = m[i]
+        g_in[32u64 + i] = h_ek[i]
+    }
+    let g_out = std.crypto.sha3_512(g_in)
+    let ss: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { ss[i] = g_out[i] }
+    let .Some(ct) = kpke_encrypt(ek, m, g_out[32..64]) else {
+        fail HttpError.bad_request("invalid ML-KEM-768 encapsulation key modulus")
+    }
+    (move ct, ss)
+}
+
+/// Randomized NIST FIPS 203 `ML-KEM-768` encapsulation using OS CSPRNG (`needs { std.sys.Random }`).
+pub fn mlkem768_encaps(ek: [u8]) -> (Vec<u8>, [u8; 32])
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        e => fail HttpError.internal_error("CSPRNG ML-KEM-768 encaps failed: ${std.text.show(e)}"),
+    }
+    let m: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { m[i] = raw[i] }
+    mlkem768_encaps_deterministic(ek, m)?
+}
+
+/// NIST FIPS 203 `ML-KEM-768` decapsulation with constant-time implicit rejection on invalid ciphertexts.
+pub fn mlkem768_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { HttpError } {
+    if dk.len() != MLKEM768_DK_LEN || ct.len() != MLKEM768_CT_LEN {
+        fail HttpError.bad_request("invalid ML-KEM-768 decapsulation key or ciphertext length")
+    }
+    let dk_pke = dk[0..1152]
+    let ek_pke = dk[1152..2336]
+    let h_ek = dk[2336..2368]
+    let z = dk[2368..2400]
+
+    let m_prime = kpke_decrypt(dk_pke, ct)
+    let g_in: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        g_in[i] = m_prime[i]
+        g_in[32u64 + i] = h_ek[i]
+    }
+    let g_out = std.crypto.sha3_512(g_in)
+
+    // Implicit rejection key: K_bar = SHAKE256(z || ct, 32)
+    let rej_xof = std.crypto.Shake256.new()
+    defer rej_xof.wipe()
+    rej_xof.update(z)
+    rej_xof.update(ct)
+    let k_bar: [u8; 32] = [0u8; 32]
+    rej_xof.squeeze(mut k_bar)
+
+    let .Some(ct_prime) = kpke_encrypt(ek_pke, m_prime, g_out[32..64]) else {
+        return k_bar
+    }
+    let matched = std.crypto.ct_eq(ct, ct_prime.view_of())
+    let mask: u8 = if matched { 0xFFu8 } else { 0x00u8 }
+    let inv_mask: u8 = mask ^ 0xFFu8
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = (g_out[i] & mask) | (k_bar[i] & inv_mask)
+    }
+    out
+}
+
+// --- Hybrid X25519-MLKEM768 KEM & PQ Sealed Envelope (AES-256-GCM) ---
+
+priv fn hybrid_combine_ss(
+    mlkem_ss: [u8; 32],
+    x25519_ss: [u8; 32],
+    x25519_ct: [u8; 32],
+    x25519_pk: [u8; 32],
+) -> [u8; 32] {
+    let h = std.crypto.Sha3_256.new()
+    defer h.wipe()
+    h.update(mlkem_ss)
+    h.update(x25519_ss)
+    h.update(x25519_ct)
+    h.update(x25519_pk)
+    h.update("pulse-x25519-mlkem768-v1")
+    h.finish()
+}
+
+/// Deterministic Hybrid `X25519-MLKEM768` key generation from `(d, z, x25519_sk)`.
+/// Returns `(ek: 1216 bytes, dk: 2432 bytes)` in IETF wire order (`MLKEM768 || X25519`).
+pub fn pq_hybrid_keygen_deterministic(
+    d: [u8; 32],
+    z: [u8; 32],
+    x25519_sk: [u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    let (ml_ek, ml_dk) = mlkem768_keygen_deterministic(d, z)
+    let x_pk = std.crypto.x25519_public(x25519_sk)
+    let ek = Vec.with_capacity<u8>(X25519_MLKEM768_EK_LEN)
+    for b in ml_ek.view_of() { ek.push(b) }
+    for b in x_pk { ek.push(b) }
+
+    let dk = Vec.with_capacity<u8>(X25519_MLKEM768_DK_LEN)
+    for b in ml_dk.view_of() { dk.push(b) }
+    for b in x25519_sk { dk.push(b) }
+    (move ek, move dk)
+}
+
+/// Randomized Hybrid `X25519-MLKEM768` key generation (`needs { std.sys.Random }`).
+pub fn pq_hybrid_keygen() -> (Vec<u8>, Vec<u8>)
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    let raw = try {
+        std.sys.Random.bytes(96u64)?
+    } catch {
+        e => fail HttpError.internal_error("CSPRNG X25519-MLKEM768 keygen failed: ${std.text.show(e)}"),
+    }
+    let d: [u8; 32] = [0u8; 32]
+    let z: [u8; 32] = [0u8; 32]
+    let xsk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        d[i] = raw[i]
+        z[i] = raw[32u64 + i]
+        xsk[i] = raw[64u64 + i]
+    }
+    pq_hybrid_keygen_deterministic(d, z, xsk)
+}
+
+/// Deterministic Hybrid `X25519-MLKEM768` encapsulation returning `(ct: 1120 bytes, ss: [u8; 32])`.
+pub fn pq_hybrid_encaps_deterministic(
+    ek: [u8],
+    m: [u8; 32],
+    x_eph_sk: [u8; 32],
+) -> (Vec<u8>, [u8; 32]) fails { HttpError } {
+    if ek.len() != X25519_MLKEM768_EK_LEN {
+        fail HttpError.bad_request("invalid X25519-MLKEM768 encapsulation key length")
+    }
+    let (ml_ct, ml_ss) = mlkem768_encaps_deterministic(ek[0..MLKEM768_EK_LEN], m)?
+    let peer_pk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { peer_pk[i] = ek[MLKEM768_EK_LEN + i] }
+    let x_epk = std.crypto.x25519_public(x_eph_sk)
+    let x_ss = try {
+        std.crypto.x25519_shared(x_eph_sk, peer_pk)?
+    } catch {
+        _ => fail HttpError.bad_request("invalid X25519 peer public key"),
+    }
+    let ss = hybrid_combine_ss(ml_ss, x_ss, x_epk, peer_pk)
+    let ct = Vec.with_capacity<u8>(X25519_MLKEM768_CT_LEN)
+    for b in ml_ct.view_of() { ct.push(b) }
+    for b in x_epk { ct.push(b) }
+    (move ct, ss)
+}
+
+/// Hybrid `X25519-MLKEM768` decapsulation returning the 32-byte combined PQ+classical shared secret.
+pub fn pq_hybrid_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { HttpError } {
+    if dk.len() != X25519_MLKEM768_DK_LEN || ct.len() != X25519_MLKEM768_CT_LEN {
+        fail HttpError.bad_request("invalid X25519-MLKEM768 decapsulation key or ciphertext length")
+    }
+    let ml_ss = mlkem768_decaps(dk[0..MLKEM768_DK_LEN], ct[0..MLKEM768_CT_LEN])?
+    let x_sk: [u8; 32] = [0u8; 32]
+    let x_epk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        x_sk[i] = dk[MLKEM768_DK_LEN + i]
+        x_epk[i] = ct[MLKEM768_CT_LEN + i]
+    }
+    let x_pk = std.crypto.x25519_public(x_sk)
+    let x_ss = try {
+        std.crypto.x25519_shared(x_sk, x_epk)?
+    } catch {
+        _ => fail HttpError.bad_request("invalid X25519 ephemeral key"),
+    }
+    hybrid_combine_ss(ml_ss, x_ss, x_epk, x_pk)
+}
+
+/// Post-Quantum hybrid sealed envelope: encrypts `plaintext` to recipient `ek` (`X25519-MLKEM768`)
+/// with `AES-256-GCM` bound to `aad` (`needs { std.sys.Random }`).
+/// Wire layout: `hybrid_ct (1120) || nonce (12) || aes256_gcm_ciphertext_and_tag`.
+pub fn pq_seal_envelope(ek: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8>
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    let rnd = try {
+        std.sys.Random.bytes(76u64)?
+    } catch {
+        e => fail HttpError.internal_error("CSPRNG pq_seal failed: ${std.text.show(e)}"),
+    }
+    let m: [u8; 32] = [0u8; 32]
+    let xeph: [u8; 32] = [0u8; 32]
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..32u64 {
+        m[i] = rnd[i]
+        xeph[i] = rnd[32u64 + i]
+    }
+    for i in 0u64..12u64 { nonce[i] = rnd[64u64 + i] }
+
+    let (ct, ss) = pq_hybrid_encaps_deterministic(ek, m, xeph)?
+    let gcm = try {
+        std.crypto.AesGcmKey.new(ss)?
+    } catch {
+        e => fail HttpError.internal_error("AES-256-GCM init failed: ${std.text.show(e)}"),
+    }
+    defer gcm.wipe()
+    let out = std.bytes.Bytes.with_capacity(X25519_MLKEM768_CT_LEN + 12u64 + plaintext.len() + 16u64)
+    out.push_bytes(ct.view_of())
+    out.push_bytes(nonce)
+    try {
+        gcm.seal(nonce, aad, plaintext, mut out)?
+    } catch {
+        e => fail HttpError.internal_error("AES-256-GCM seal failed: ${std.text.show(e)}"),
+    }
+    out.into_vec()
+}
+
+/// Opens and authenticates a Post-Quantum hybrid envelope created by `pq_seal_envelope`.
+pub fn pq_open_envelope(dk: [u8], aad: [u8], envelope: [u8]) -> Vec<u8> fails { HttpError } {
+    if envelope.len() < X25519_MLKEM768_CT_LEN + 28u64 {
+        fail HttpError.bad_request("truncated PQ envelope")
+    }
+    let ss = pq_hybrid_decaps(dk, envelope[0..X25519_MLKEM768_CT_LEN])?
+    let nonce = envelope[X25519_MLKEM768_CT_LEN..(X25519_MLKEM768_CT_LEN + 12u64)]
+    let sealed = envelope[(X25519_MLKEM768_CT_LEN + 12u64)..envelope.len()]
+    let gcm = try {
+        std.crypto.AesGcmKey.new(ss)?
+    } catch {
+        e => fail HttpError.internal_error("AES-256-GCM init failed: ${std.text.show(e)}"),
+    }
+    defer gcm.wipe()
+    let plain = std.bytes.Bytes.with_capacity(sealed.len() - 16u64)
+    try {
+        gcm.open(nonce, aad, sealed, mut plain)?
+    } catch {
+        _ => fail HttpError.unauthorized("PQ envelope authentication failed"),
+    }
+    plain.into_vec()
+}

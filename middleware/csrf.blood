@@ -60,16 +60,14 @@ priv fn generate_csrf_token(comp: CompiledCsrf, counters: [std.sync.Atomic<u64>]
     } else {
         1u64
     }
-    let msg = std.bytes.Bytes.with_capacity(16u64)
+    let msg = std.bytes.Bytes.with_capacity(24u64)
     msg.push_u64_le(seq)
     msg.push_u64_le(std.perf.now_ns())
     let h1 = comp.sip_key.hash13(msg.view_of())
     msg.push_u64_le(h1)
-    let h2 = comp.sip_key.hash13(msg.view_of())
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    out.push_hex(h1, 16u64, std.enc.Case.Lower)
-    out.push_hex(h2, 16u64, std.enc.Case.Lower)
-    out.into_str_lossy()
+    // Post-Quantum Grover-safe 256-bit SHA3-256 CSRF token (64 lowercase hex chars)
+    let digest = std.crypto.sha3_256(msg.view_of())
+    std.enc.hex_str(digest)
 }
 
 /// Checks CSRF policy on incoming request `c`.

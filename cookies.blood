@@ -1,7 +1,8 @@
 namespace pulse
 
 priv fn sign_cookie_payload(name: str, value: str, secret: [u8]) -> str {
-    let mac = std.crypto.HmacSha256.new(secret)
+    // Post-Quantum Grover-safe HMAC-SHA-512 (512-bit tag -> 256-bit PQ collision/preimage security)
+    let mac = std.crypto.HmacSha512.new(secret)
     mac.update(name)
     mac.update("=")
     mac.update(value)
@@ -11,7 +12,8 @@ priv fn sign_cookie_payload(name: str, value: str, secret: [u8]) -> str {
     "$val_b64.$tag_b64"
 }
 
-/// Appends an HMAC-SHA256 authenticated `Set-Cookie` header (bound to cookie `name` to prevent cookie swapping).
+/// Appends a Post-Quantum-safe HMAC-SHA-512 authenticated `Set-Cookie` header
+/// (bound to cookie `name` to prevent cookie swapping).
 pub fn Response.with_signed_cookie(
     move r: Response,
     name: str,
@@ -23,7 +25,7 @@ pub fn Response.with_signed_cookie(
     r.with_cookie(name, signed, opts)
 }
 
-/// Reads and verifies an HMAC-SHA256 signed cookie in constant time (`std.crypto.ct_eq`).
+/// Reads and verifies an HMAC-SHA-512 signed cookie in constant time (`std.crypto.ct_eq`).
 /// Returns `.None` if the cookie is missing, malformed, tampered with, or signed for a different name.
 pub fn Context.signed_cookie(c: Context, name: str, secret: [u8]) -> Option<str> {
     let .Some(raw_val) = c.cookie(name) else {
@@ -42,7 +44,7 @@ pub fn Context.signed_cookie(c: Context, name: str, secret: [u8]) -> Option<str>
         .Ok(t) => t,
         .Err(_) => return .None,
     }
-    let mac = std.crypto.HmacSha256.new(secret)
+    let mac = std.crypto.HmacSha512.new(secret)
     mac.update(name)
     mac.update("=")
     mac.update(val_bytes.view_of())
@@ -56,8 +58,9 @@ pub fn Context.signed_cookie(c: Context, name: str, secret: [u8]) -> Option<str>
     }
 }
 
-/// Appends an AES-128-GCM or AES-256-GCM AEAD encrypted `Set-Cookie` header using explicit 12-byte `nonce`
-/// (AAD bound to cookie `name`). Key length must be 16 or 32 bytes; nonce length must be 12 bytes.
+/// Appends a Post-Quantum Grover-safe AES-256-GCM AEAD encrypted `Set-Cookie` header using
+/// an explicit 12-byte `nonce` (AAD bound to cookie `name`).
+/// Enforces 32-byte (256-bit) keys by default (`CryptoPolicy.PostQuantum`).
 pub fn Response.with_encrypted_cookie(
     move r: Response,
     name: str,
@@ -66,13 +69,16 @@ pub fn Response.with_encrypted_cookie(
     nonce: [u8],
     opts: http.CookieOptions = http.CookieOptions { http_only: true, path: "/" },
 ) -> Response fails { HttpError } {
+    if key.len() != std.crypto.AES256_KEY_LEN {
+        fail HttpError.internal_error("Post-Quantum policy requires a 32-byte AES-256-GCM cookie key")
+    }
     if nonce.len() != std.crypto.AEAD_NONCE_LEN {
         fail HttpError.internal_error("encrypted cookie nonce must be 12 bytes")
     }
     let gcm = try {
         std.crypto.AesGcmKey.new(key)?
     } catch {
-        e => fail HttpError.internal_error("invalid AES-GCM cookie key: ${std.text.show(e)}"),
+        e => fail HttpError.internal_error("invalid AES-256-GCM cookie key: ${std.text.show(e)}"),
     }
     defer gcm.wipe()
     let sealed = std.bytes.Bytes.with_capacity(12u64 + value.len() + 16u64)
@@ -80,13 +86,13 @@ pub fn Response.with_encrypted_cookie(
     try {
         gcm.seal(nonce, name, value, mut sealed)?
     } catch {
-        e => fail HttpError.internal_error("AES-GCM cookie seal failed: ${std.text.show(e)}"),
+        e => fail HttpError.internal_error("AES-256-GCM cookie seal failed: ${std.text.show(e)}"),
     }
     let encoded = std.enc.base64_str(sealed.view_of(), std.enc.Base64.UrlNoPad)
     r.with_cookie(name, encoded, opts)
 }
 
-/// Appends an AES-GCM encrypted `Set-Cookie` header using a fresh OS-CSPRNG 12-byte nonce (`needs { std.sys.Random }`).
+/// Appends an AES-256-GCM encrypted `Set-Cookie` header using a fresh OS-CSPRNG 12-byte nonce.
 pub fn Response.with_encrypted_cookie_random(
     move r: Response,
     name: str,
@@ -105,9 +111,12 @@ pub fn Response.with_encrypted_cookie_random(
     r.with_encrypted_cookie(name, value, key, nonce.view_of(), opts)?
 }
 
-/// Reads, authenticates, and decrypts an AES-128/256-GCM encrypted cookie (AAD bound to cookie `name`).
-/// Returns `.None` if missing, malformed, tampered with, or encrypted under a different key or cookie name.
+/// Reads, authenticates, and decrypts a Post-Quantum AES-256-GCM encrypted cookie (32-byte key required,
+/// AAD bound to cookie `name`). Returns `.None` if missing, weak key, tampered, or mismatched name.
 pub fn Context.encrypted_cookie(c: Context, name: str, key: [u8]) -> Option<str> {
+    if key.len() != std.crypto.AES256_KEY_LEN {
+        return .None
+    }
     let .Some(raw_val) = c.cookie(name) else {
         return .None
     }
@@ -127,6 +136,46 @@ pub fn Context.encrypted_cookie(c: Context, name: str, key: [u8]) -> Option<str>
     let plain = std.bytes.Bytes.with_capacity(dslice.len() - 28u64)
     match try gcm.open(dslice[0..12], name, dslice[12..dslice.len()], mut plain) {
         .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match try std.text.from_utf8_slice(plain.view_of()) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+/// Appends an asymmetric Post-Quantum `X25519-MLKEM768 + AES-256-GCM` sealed `Set-Cookie` header
+/// (bound to cookie `name` via AAD), allowing stateless encryption to a public encapsulation key `ek`.
+pub fn Response.with_pq_sealed_cookie(
+    move r: Response,
+    name: str,
+    value: str,
+    ek: [u8],
+    opts: http.CookieOptions = http.CookieOptions { http_only: true, path: "/" },
+) -> Response
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    let aad: [u8] = name
+    let plain: [u8] = value
+    let env = pq_seal_envelope(ek, aad, plain)?
+    let encoded = std.enc.base64_str(env.view_of(), std.enc.Base64.UrlNoPad)
+    r.with_cookie(name, encoded, opts)
+}
+
+/// Opens and authenticates an asymmetric Post-Quantum `X25519-MLKEM768 + AES-256-GCM` sealed cookie
+/// using decapsulation key `dk`. Returns `.None` if missing, malformed, or tampered.
+pub fn Context.pq_sealed_cookie(c: Context, name: str, dk: [u8]) -> Option<str> {
+    let .Some(raw_val) = c.cookie(name) else {
+        return .None
+    }
+    let decoded = match try std.enc.base64_decode_vec(raw_val, std.enc.Base64.UrlNoPad) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let aad: [u8] = name
+    let plain = match try pq_open_envelope(dk, aad, decoded.view_of()) {
+        .Ok(p) => p,
         .Err(_) => return .None,
     }
     match try std.text.from_utf8_slice(plain.view_of()) {
