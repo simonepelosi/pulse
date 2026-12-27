@@ -19,7 +19,7 @@ Incoming TCP / Loopback Request (pkg/http)
                             │ (original or rewritten [u8] path)
                             ▼
 ┌──────────────────────────────────────────────────────────┐
-│  2. Per-Method Flat Radix Router (router.blood)          │
+│  2. Per-Method Flat Radix Router (src/routing/router.blood) │
 │     • 0 heap allocs / 0 buffer copies (`lookup_into`)    │
 │     • Static > :param > * with bounded backtracking      │
 │     • Shadow `any_root` allow-mask for single-walk 405   │
@@ -27,7 +27,7 @@ Incoming TCP / Loopback Request (pkg/http)
                             │ route_id + inline ParamSpan[16]
                             ▼
 ┌──────────────────────────────────────────────────────────┐
-│  3. Pre-Composed Middleware Pipeline (pipeline.blood)    │
+│  3. Pre-Composed Middleware Pipeline (src/middleware/pipeline.blood) │
 │     • Flat per-route `compiled_chains[route_id]: [u32]`  │
 │     • Global Use -> Group Use -> Route Use               │
 │     • Stack-allocated `ExecutedStep[16]` LIFO unwind     │
@@ -55,7 +55,7 @@ Incoming TCP / Loopback Request (pkg/http)
 
 ---
 
-## 2. Compact Flat-Array Radix Tree Router (`router.blood`)
+## 2. Compact Flat-Array Radix Tree Router (`src/routing/router.blood`)
 
 Instead of pointer-chasing heap-allocated trees or allocating intermediate path-segment vectors/maps on every lookup, `pulse.Router` stores all radix nodes in three flat arenas:
 
@@ -74,10 +74,10 @@ Instead of pointer-chasing heap-allocated trees or allocating intermediate path-
 
 ---
 
-## 3. Zero-Alloc `Context` & `pkg/http` Buffer Contract (`context.blood`, `lib.blood`)
+## 3. Zero-Alloc `Context` & `pkg/http` Buffer Contract (`src/core/context.blood`, `src/app.blood`)
 
 ### Inline Parameter Names
-In `App.handle_owned_request_with_log`, routes with `0`, `1`, or `2` path parameters store their parameter names directly in `Context.inline_p0` / `Context.inline_p1` (leveraging Blood's 23-byte inline SSO strings) and leave `Context.param_names` as an empty `Vec<str>` — eliminating heap allocation for the vast majority of REST endpoints (e.g., `/api/v1/users/:id`, `/orgs/:org/repos/:repo`). Routes with 3+ parameters fall back seamlessly to `param_names: Vec<str>`.
+In `app_handle_owned_request_with_log`, routes with `0`, `1`, or `2` path parameters store their parameter names directly in `Context.inline_p0` / `Context.inline_p1` (leveraging Blood's 23-byte inline SSO strings) and leave `Context.param_names` as an empty `Vec<str>` — eliminating heap allocation for the vast majority of REST endpoints (e.g., `/api/v1/users/:id`, `/orgs/:org/repos/:repo`). Routes with 3+ parameters fall back seamlessly to `param_names: Vec<str>`.
 
 ### Preserving `pkg/http` HTTP/1.1 Keep-Alive
 Inside `pkg/http`'s `Reactor`, `received_dispatch_mode` passes `mut req: http.Request` (owning the connection's `c.rx` receive buffer) to `http.App.handle(mut req)`, and afterwards verifies:
@@ -91,7 +91,7 @@ If `rx_mutated` is `true`, `pkg/http` closes the TCP connection for safety. `pul
 
 ---
 
-## 4. Pre-Composed Middleware Pipeline (`middleware/pipeline.blood`)
+## 4. Pre-Composed Middleware Pipeline (`src/middleware/pipeline.blood`)
 
 ### Registration-Time Flattening
 Every middleware added via `app.use_*`, `group.use_mw`, or `app.use_route_mw` receives a compact `u32` ID in `App.middlewares`. Whenever routes or global middleware change, `App.compile_chains()` flattens the exact execution order into:
@@ -114,7 +114,7 @@ Each `RateLimitTable` uses power-of-2 capacity open-addressed hash slots keyed w
 
 ---
 
-## 5. Pure-Blood Post-Quantum Cryptography (`crypto_mlkem.blood`, `crypto_mldsa.blood`)
+## 5. Pure-Blood Post-Quantum Cryptography (`src/crypto/mlkem.blood`, `src/crypto/mldsa.blood`)
 
 `pulse` defaults to **Post-Quantum Cryptography (`CryptoPolicy.PostQuantum`)** implemented 100% in safe Blood over `std.crypto` (Keccak `SHA3-256`/`SHA3-512`/`SHAKE128`/`SHAKE256`, `X25519`, `AES-256-GCM`, `HMAC-SHA-512`) with zero FFI and zero `std.Unsafe`:
 - **NIST FIPS 203 `ML-KEM-768` + Hybrid `X25519-MLKEM768`:** NTT/InvNTT modulo `q = 3329`, constant-time implicit rejection on decapsulation, strict 12-bit modulus checking, IETF hybrid wire layout (`1216`-byte `ek`, `1120`-byte `ct`), and `pq_seal_envelope` / `pq_open_envelope` (`AES-256-GCM`).

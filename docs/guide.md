@@ -132,9 +132,9 @@ priv fn show_user(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpErr
 ### Additional Context & Response Capabilities
 - **Typed parameters:** `c.param_as<T>()` & `c.query_as<T>()` via `FromParam` (`str`, `u8`..`u64`, `i32`/`i64`, `f64`, `bool`), plus `c.query_or`, `c.query_all`, `c.headers_all`.
 - **Request inspection:** `c.host()`, `c.scheme()`, `c.is_tls()`, `c.is_ajax()`, RFC 9110 `c.accepts(offers)`.
-- **Post-Quantum Signed, Encrypted & Sealed Cookies (`cookies.blood`):** `Response.with_signed_cookie` / `Context.signed_cookie` (HMAC-SHA-512), `Response.with_encrypted_cookie_random` / `Context.encrypted_cookie` (AES-256-GCM 32-byte key required, AAD bound to cookie name), and asymmetric `Response.with_pq_sealed_cookie` / `Context.pq_sealed_cookie` (`X25519-MLKEM768 + AES-256-GCM`).
-- **Native Blood `html` Adapter (`html_renderer.blood`):** `c.html_doc(200u16, doc)`, `c.html_render(200u16, widget)`, and XSS-safe `html_page_document(title, body)`.
-- **Multipart uploads (`multipart.blood`):** `c.multipart_form(MultipartConfig.default())?` and `c.form_file("avatar")` (total RFC 7578 parser with field/file/size caps).
+- **Post-Quantum Signed, Encrypted & Sealed Cookies (`src/core/cookies.blood`):** `Response.with_signed_cookie` / `Context.signed_cookie` (HMAC-SHA-512), `Response.with_encrypted_cookie_random` / `Context.encrypted_cookie` (AES-256-GCM 32-byte key required, AAD bound to cookie name), and asymmetric `Response.with_pq_sealed_cookie` / `Context.pq_sealed_cookie` (`X25519-MLKEM768 + AES-256-GCM`).
+- **Native Blood `html` Adapter (`src/core/html.blood`):** `c.html_doc(200u16, doc)`, `c.html_render(200u16, widget)`, and XSS-safe `html_page_document(title, body)`.
+- **Multipart uploads (`src/core/multipart.blood`):** `c.multipart_form(MultipartConfig.default())?` and `c.form_file("avatar")` (total RFC 7578 parser with field/file/size caps).
 - **Response builders:** `json`, `json_raw`, `json_pretty`, `text`, `html`, `blob`, `no_content`, `redirect`, `stream`, `attachment`, `inline_file`, `file`, `c.render(200u16, "home.html", data)` (via `pub shareable service Renderer`), and `Response.from_raw` / `into_raw`.
 - **Trusted proxies:** `app.set_trusted_proxy(TrustedProxyConfig.with_hops(1u64))` or `TrustedProxyConfig.with_trusted_ips(["10.0.0.1"])` for spoofing-resistant right-to-left `X-Forwarded-For` extraction.
 
@@ -273,34 +273,34 @@ Execution order: **`Pre` → Radix Router → `Global Use` → `Group Use` → `
 
 Every built-in middleware supports `Config.default()` and `skipper: Option<fn(Context) -> bool>`:
 
-1. **Pre-Routing ([`middleware/rewrite.blood`](../middleware/rewrite.blood), [`middleware/extras.blood`](../middleware/extras.blood)):**
+1. **Pre-Routing ([`src/middleware/rewrite.blood`](../src/middleware/rewrite.blood), [`src/middleware/extras.blood`](../src/middleware/extras.blood)):**
    - `app.pre_remove_trailing_slash(...)`, `app.pre_add_trailing_slash(...)`, `app.pre_clean_path(...)`, `app.pre_rewrite(...)`, `app.pre_method_override(...)`
-2. **RequestID ([`middleware/request_id.blood`](../middleware/request_id.blood)):**
+2. **RequestID ([`src/middleware/request_id.blood`](../src/middleware/request_id.blood)):**
    - `app.use_request_id()` — zero-alloc SSO sequence generator (`[u8; 20]` seeded once at registration, 0 clock syscalls/req) or sanitized incoming propagation.
-3. **Structured Logger ([`middleware/logger.blood`](../middleware/logger.blood)):**
+3. **Structured Logger ([`src/middleware/logger.blood`](../src/middleware/logger.blood)):**
    - `app.use_logger()` — emits structured `std.Log` records (`method`, `path`, `status`, `latency_ns`, `request_id`, `remote_ip`, `error_code`) + optional `on_log` callback.
-4. **CORS ([`middleware/cors.blood`](../middleware/cors.blood)):**
+4. **CORS ([`src/middleware/cors.blood`](../src/middleware/cors.blood)):**
    - `app.use_cors(...)` — pre-compiled static headers, exact/wildcard/subdomain/predicate origins, group-scoped `OPTIONS` preflight, `Vary: Origin`, and credentials safety.
-5. **BodyLimit ([`middleware/body_limit.blood`](../middleware/body_limit.blood)):**
+5. **BodyLimit ([`src/middleware/body_limit.blood`](../src/middleware/body_limit.blood)):**
    - `app.use_body_limit(BodyLimitConfig.mib(2u64))` — `413 Payload Too Large` + `App.serve_options()` wire sync.
-6. **RateLimiter ([`middleware/rate_limit.blood`](../middleware/rate_limit.blood)):**
+6. **RateLimiter ([`src/middleware/rate_limit.blood`](../src/middleware/rate_limit.blood)):**
    - `app.use_rate_limit(RateLimitConfig.new(100u64, 200u64))` — lock-free power-of-2 SipHash-1-3 atomic CAS token bucket (`429` + `Retry-After`).
-7. **Timeout ([`middleware/timeout.blood`](../middleware/timeout.blood)):**
+7. **Timeout ([`src/middleware/timeout.blood`](../src/middleware/timeout.blood)):**
    - `app.use_timeout(TimeoutConfig { timeout_ms: 5000, ..TimeoutConfig.default() })` — preemptive `std.tasks.with_timeout` (`504 Gateway Timeout`).
-8. **Secure Headers ([`middleware/secure.blood`](../middleware/secure.blood)):**
+8. **Secure Headers ([`src/middleware/secure.blood`](../src/middleware/secure.blood)):**
    - `app.use_secure()` — pre-compiled CRLF header block (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `CSP`, `HSTS`).
-9. **BasicAuth & KeyAuth ([`middleware/auth.blood`](../middleware/auth.blood)):**
+9. **BasicAuth & KeyAuth ([`src/middleware/auth.blood`](../src/middleware/auth.blood)):**
    - `app.use_basic_auth(...)` & `app.use_key_auth(...)` (header/query/cookie, constant-time `std.crypto.ct_eq`, `401` + `WWW-Authenticate`).
-10. **JWT Authentication ([`middleware/jwt.blood`](../middleware/jwt.blood)):**
-    - `app.use_jwt(JwtConfig.hs256(secret))` or `JwtConfig.ed25519(public_key)` — supports `HS256`/`HS384`/`HS512` and `EdDSA` (`Ed25519`), enforces `exp`/`nbf`/`iss`/`aud`, rejects `alg: none` & algorithm confusion, plus `jwt_sign` / `jwt_verify`.
-11. **CSRF Protection ([`middleware/csrf.blood`](../middleware/csrf.blood)):**
-    - `app.use_csrf()` — modern `Sec-Fetch-Site: cross-site` + `trusted_origins` check + constant-time double-submit cookie/header verification.
-12. **Compress & Decompress ([`middleware/compress.blood`](../middleware/compress.blood)):**
+10. **JWT Authentication ([`src/middleware/jwt.blood`](../src/middleware/jwt.blood)):**
+    - `app.use_jwt(JwtConfig.mldsa65(public_key))` (Post-Quantum FIPS 204 default), `JwtConfig.hmac(secret)` (`HS512` default), or `JwtConfig.ed25519(public_key)` — supports `ML-DSA-65`, `HS512`/`HS384`/`HS256`, `EdDSA`, `ES256`, `kid` rotation & JWKS (`oct`/`OKP`/`EC`/`AKP`), enforces `exp`/`nbf`/`iss`/`aud`, rejects `alg: none` & algorithm confusion, plus `jwt_sign_pq` / `jwt_sign` / `jwt_verify`.
+11. **CSRF Protection ([`src/middleware/csrf.blood`](../src/middleware/csrf.blood)):**
+    - `app.use_csrf()` — modern `Sec-Fetch-Site: cross-site` + `trusted_origins` check + constant-time 256-bit SHA3-256 double-submit cookie/header verification.
+12. **Compress & Decompress ([`src/middleware/compress.blood`](../src/middleware/compress.blood)):**
     - `app.use_compress()` (`zstd`, `gzip`, `deflate` via `std.compress` with RFC 9110 q-value negotiation, `min_length`, MIME filter, `Vary: Accept-Encoding`, and zero-inflation guard).
     - `app.use_decompress()` (`zstd`/`gzip`/`deflate` request body decompression with zip-bomb `max_decompressed_bytes` -> `413`).
-13. **ETag, Redirects, BodyDump & ConcurrencyLimit ([`middleware/extras.blood`](../middleware/extras.blood)):**
+13. **ETag, Redirects, BodyDump & ConcurrencyLimit ([`src/middleware/extras.blood`](../src/middleware/extras.blood)):**
     - `app.use_etag()` (BLAKE2s-256 strong/weak + `If-None-Match` -> `304`), `app.use_https_redirect()`, `app.use_www_redirect()`, `app.use_non_www_redirect()`, `app.use_body_dump(callback)`, `app.use_concurrency_limit(ConcurrencyLimitConfig.new(256u64))` (`503 + Retry-After`).
-14. **Prometheus Metrics ([`middleware/metrics.blood`](../middleware/metrics.blood)):**
+14. **Prometheus Metrics ([`src/middleware/metrics.blood`](../src/middleware/metrics.blood)):**
     - `let reg = app.use_metrics()` + `app.mount_metrics("/metrics", reg)` — lock-free atomic counters, in-flight gauge, and 10-bucket latency histogram in Prometheus exposition text format.
 
 ### Custom Middleware
@@ -311,9 +311,9 @@ Every built-in middleware supports `Config.default()` and `skipper: Option<fn(Co
 
 ## 9. Static Files, Pre-Compressed Bundles, Reverse Proxy & Metrics
 
-- **Filesystem static serving ([`static.blood`](../static.blood)):** `pulse.serve_static_file(c, path)` / `c.file(path)` / `pulse.serve_static_dir(c, rel_path, StaticConfig { root: "./public", spa_fallback: .Some("index.html"), ..StaticConfig.default() })` over `http.serve_file`.
+- **Filesystem static serving ([`src/server/static.blood`](../src/server/static.blood)):** `pulse.serve_static_file(c, path)` / `c.file(path)` / `pulse.serve_static_dir(c, rel_path, StaticConfig { root: "./public", spa_fallback: .Some("index.html"), ..StaticConfig.default() })` over `http.serve_file`.
 - **Zero-syscall pre-compressed in-memory assets:** build a `StaticAssetBundle` at startup (pre-computing BLAKE2s ETags plus `zstd` and `gzip` encodings once) and mount with `app.mount_static_assets("/assets", move bundle)` — serves `304`, `HEAD`, `zstd`/`gzip`/identity, and SPA fallback with zero disk I/O per request.
-- **Reverse proxy ([`proxy.blood`](../proxy.blood)):** `ReverseProxy.new(ProxyConfig { targets: [ProxyTarget.new("http://127.0.0.1:9001")], ..ProxyConfig.default() })` with weighted round-robin atomic balancing, RFC 9110 hop-by-hop header stripping, `X-Forwarded-*` headers, `forward` over `http.Call`, and `build_pipe_outcome` returning `http.Outcome.Pipe` for zero-copy upstream splicing.
+- **Reverse proxy ([`src/server/proxy.blood`](../src/server/proxy.blood)):** `ReverseProxy.new(ProxyConfig { targets: [ProxyTarget.new("http://127.0.0.1:9001")], ..ProxyConfig.default() })` with weighted round-robin atomic balancing, RFC 9110 hop-by-hop header stripping, `X-Forwarded-*` headers, `forward` over `http.Call`, and `build_pipe_outcome` returning `http.Outcome.Pipe` for zero-copy upstream splicing.
 
 ---
 
@@ -353,7 +353,7 @@ For file upload routes, use `RouteDoc.multipart_body(Schema.object_builder().req
 
 `pulse` delegates directly to `pkg/http` without wrapping you out of low-level protocol control:
 
-- **Live Streaming (`server.blood`):** implement `pulse.LiveStream` to intercept specific routes with non-buffered `http.Outcome.Pull` chunked streams, live `http.Outcome.Sse` hubs, `http.Outcome.Upgrade` WebSocket handoffs, or `http.Outcome.Pipe` reverse proxy splices while every other route flows through `pulse.App`. Serve with `app.start_exchange(...)` (TCP) or `app.start_tls(...)` (TLS 1.3), and test in-memory via `PulseExchangeView(app)` + `http.call_exchange`.
+- **Live Streaming (`src/server/server.blood`):** implement `pulse.LiveStream` to intercept specific routes with non-buffered `http.Outcome.Pull` chunked streams, live `http.Outcome.Sse` hubs, `http.Outcome.Upgrade` WebSocket handoffs, or `http.Outcome.Pipe` reverse proxy splices while every other route flows through `pulse.App`. Serve with `app.start_exchange(...)` (TCP) or `app.start_tls(...)` (TLS 1.3), and test in-memory via `PulseExchangeView(app)` + `http.call_exchange`.
 - **Buffered SSE & WebSocket helpers:** `Response.sse([SseMessage { event: .Some("tick"), id: .Some("1"), data: "hello" }])`, `c.is_websocket_upgrade()`, `c.websocket_upgrade_head(subprotocol)`, `pulse.ws_encode_text(msg)`, `pulse.ws_decode(bytes)`.
 
 ---

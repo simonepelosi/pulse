@@ -12,14 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Major feature, performance, and **Post-Quantum Cryptography by Default** release — built and verified on **Blood `v0.0.25`**, surpassing Go Echo `v5.5.0` across router, middleware pipeline, JSON bind+validate, and real HTTP/1.1 Keep-Alive throughput while preserving **zero `std.Unsafe`, zero FFI, zero traps, and 100.0% symbol & line coverage (`1,142/1,142` symbols, `17,475/17,475` lines)**.
 
 ### Post-Quantum Cryptography by Default (Pure Blood, Zero FFI)
-- **NIST FIPS 203 `ML-KEM-768` & Hybrid `X25519-MLKEM768` ([`crypto_mlkem.blood`](crypto_mlkem.blood)):**
+- **NIST FIPS 203 `ML-KEM-768` & Hybrid `X25519-MLKEM768` ([`src/crypto/mlkem.blood`](src/crypto/mlkem.blood)):**
   - Pure-Blood `mlkem768_keygen*`, `mlkem768_encaps*`, `mlkem768_decaps` (with constant-time implicit rejection & strict modulus validation), IETF wire-order `X25519-MLKEM768`, and authenticated **PQ Sealed Envelopes** (`pq_seal_envelope` / `pq_open_envelope` using `X25519-MLKEM768 + AES-256-GCM`).
   - `CryptoPolicy.PostQuantum` default (`default_crypto_policy()`) and `pulse_pq_status() -> PqSecurityReport`.
-- **NIST FIPS 204 `ML-DSA-65` ([`crypto_mldsa.blood`](crypto_mldsa.blood)):**
+- **NIST FIPS 204 `ML-DSA-65` ([`src/crypto/mldsa.blood`](src/crypto/mldsa.blood)):**
   - Pure-Blood `mldsa65_keygen*`, `mldsa65_sign*`, and `mldsa65_verify` (55.3 µs verify / 56.3 µs full HTTP+JWT dispatch per core on Apple M4 Pro).
 - **Post-Quantum Defaults Across the Entire Framework:**
-  - **JWT ([`middleware/jwt.blood`](middleware/jwt.blood)):** `JwtConfig.default()` now defaults to **`JwtAlg.MLDSA65`**, `JwtConfig.hmac(...)` defaults to Grover-safe **`JwtAlg.HS512`**, plus `JwtConfig.mldsa65`, `jwt_sign_pq`, `JwtAlg.ES256`, `kid` multi-key rotation, and JWKS (`oct`/`OKP`/`EC`/`AKP`).
-  - **Cookies & Sessions ([`cookies.blood`](cookies.blood), [`middleware/session.blood`](middleware/session.blood), [`middleware/csrf.blood`](middleware/csrf.blood)):** Upgraded signed cookies to **HMAC-SHA-512**, enforced **32-byte AES-256-GCM** keys on encrypted cookies, added asymmetric `with_pq_sealed_cookie`/`pq_sealed_cookie`, upgraded `generate_session_id()` to **256-bit CSPRNG**, and upgraded CSRF tokens to **256-bit SHA3-256**.
+  - **JWT ([`src/middleware/jwt.blood`](src/middleware/jwt.blood)):** `JwtConfig.default()` now defaults to **`JwtAlg.MLDSA65`**, `JwtConfig.hmac(...)` defaults to Grover-safe **`JwtAlg.HS512`**, plus `JwtConfig.mldsa65`, `jwt_sign_pq`, `JwtAlg.ES256`, `kid` multi-key rotation, and JWKS (`oct`/`OKP`/`EC`/`AKP`).
+  - **Cookies & Sessions ([`src/core/cookies.blood`](src/core/cookies.blood), [`src/middleware/session.blood`](src/middleware/session.blood), [`src/middleware/csrf.blood`](src/middleware/csrf.blood)):** Upgraded signed cookies to **HMAC-SHA-512**, enforced **32-byte AES-256-GCM** keys on encrypted cookies, added asymmetric `with_pq_sealed_cookie`/`pq_sealed_cookie`, upgraded `generate_session_id()` to **256-bit CSPRNG**, and upgraded CSRF tokens to **256-bit SHA3-256**.
+
+### Repository Structure & Blood `v0.0.25`
+- **Structured `src/` & `tests/` Layout:** Organized all library code under domain-focused folders (`src/app.blood`, `src/core/`, `src/routing/`, `src/binding/`, `src/crypto/`, `src/middleware/`, `src/server/`, `src/openapi/`, `src/testing/`) and moved all 14 test suites into `tests/` while preserving a single `namespace pulse` with zero breaking API changes. Extracted `AppGroup` into [`src/routing/group.blood`](src/routing/group.blood) and `AddrError`/`App.start*`/`PulseHandler` into [`src/server/handler.blood`](src/server/handler.blood).
+- **Blood `v0.0.25` Upgrade:** Updated toolchain, CI, SHA-256 installer, locked dependencies (`http`, `tls`, `tls.io`, `html`, `schedule`), and strict `view_escapes` / `ClientHeaders` compatibility.
 
 ### Performance & Hot-Path Architecture
 - **Zero-Copy Pipeline & Header Fusion:**
@@ -38,13 +42,13 @@ Major feature, performance, and **Post-Quantum Cryptography by Default** release
   - Static `StaticAssetBundle` RFC 9110 `Accept-Ranges: bytes`, `206 Partial Content` + `Content-Range`, and `416 Range Not Satisfiable`.
 - **Observability, Kubernetes Health Probes & Real-Time Hubs:**
   - Bounded lock-free per-route Prometheus metrics (`{prefix}_http_requests_by_route_total{method,route,status_class}` & duration sum, `<unmatched>` 404 cap).
-  - W3C Trace Context middleware (`middleware/trace.blood`, `app.use_trace`, `traceparent`/`tracestate` propagation, zero-syscall SplitMix64 IDs, `LogEntry.trace_id` correlation).
-  - Kubernetes `/healthz` & `/readyz` probes (`health.blood`, `app.mount_health`, atomic `set_health_draining` -> immediate `503`, `HealthCheck` service).
+  - W3C Trace Context middleware (`src/middleware/trace.blood`, `app.use_trace`, `traceparent`/`tracestate` propagation, zero-syscall SplitMix64 IDs, `LogEntry.trace_id` correlation).
+  - Kubernetes `/healthz` & `/readyz` probes (`src/server/health.blood`, `app.mount_health`, atomic `set_health_draining` -> immediate `503`, `HealthCheck` service).
   - High-level `SseBroker` (room pub-sub, monotonic IDs, `Last-Event-ID` ring replay) and `WsHub` (room membership & single-encode RFC 6455 broadcast).
 - **OpenAPI 3.1 Constraints, Native Blood `html` Adapter & DX:**
   - Declarative `@pulse.ToSchema(min_len, max_len, min, max, format, example, one_of, deprecated)` compile-time JSON Schema 2020-12 constraints working seamlessly alongside `@pulse.Validate(...)`.
-  - Native Blood `html` adapter ([`html_renderer.blood`](html_renderer.blood)): `Response.html_doc`, `Response.html_render`, `Context.html_doc`, `Context.html_render`, `html_page_document`.
-  - Ergonomic inline scoped middleware helpers on `AppGroup` (`g.use_jwt`, `g.use_cors`, `g.use_rate_limit`, `g.use_response_cache`, `g.use_trace`, `g.use_metrics`, …), `App.format_routes` / `App.print_routes`, and automatic cookie-jar **`TestSession`** in `testing.blood`.
+  - Native Blood `html` adapter ([`src/core/html.blood`](src/core/html.blood)): `Response.html_doc`, `Response.html_render`, `Context.html_doc`, `Context.html_render`, `html_page_document`.
+  - Ergonomic inline scoped middleware helpers on `AppGroup` (`g.use_jwt`, `g.use_cors`, `g.use_rate_limit`, `g.use_response_cache`, `g.use_trace`, `g.use_metrics`, …), `App.format_routes` / `App.print_routes`, and automatic cookie-jar **`TestSession`** in [`src/testing/testing.blood`](src/testing/testing.blood).
 - **Routing & Context Ergonomics:**
   - Suffix path parameters (`/files/:name.json`, `/users/:id-profile`) in `Router`, auto-`HEAD` fallback (`app.set_auto_head`), custom `404`/`405` handlers, `CleanPath` pre-middleware, and virtual-host/subdomain `HostRouter`.
   - `FromParam` trait + `c.param_as<T>` / `c.query_as<T>` / `c.query_or` / `c.query_all` / `c.headers_all`, `c.host`, `c.scheme`, `c.is_tls`, `c.is_ajax`, RFC 9110 `c.accepts`, `json_raw`, `json_pretty`, sanitized `attachment`/`inline_file`, `pub shareable service Renderer` + `c.render`, and total RFC 7578 `multipart/form-data` parsing (`c.multipart_form`, `c.form_file`).
@@ -52,7 +56,7 @@ Major feature, performance, and **Post-Quantum Cryptography by Default** release
   - `Compress` (`zstd`/`gzip`/`deflate` with q-value negotiation and zero-inflation guard) & `Decompress` (zip-bomb `max_decompressed_bytes` -> `413`).
   - `JWT` (`HS256`/`HS384`/`HS512`, `EdDSA`/`Ed25519`, `jwt_sign`/`jwt_verify`, `alg: none` & confusion protection).
   - `CSRF` (`Sec-Fetch-Site` + `trusted_origins` + constant-time double-submit cookie/header).
-  - Signed (HMAC-SHA256) and encrypted (AES-GCM AEAD) cookies (`cookies.blood`).
+  - Signed (HMAC-SHA-512) and encrypted (AES-256-GCM AEAD) cookies (`src/core/cookies.blood`).
   - `ETag` (BLAKE2s-256 + `304`), `HTTPSRedirect`, `WWWRedirect`/`NonWWWRedirect`, `MethodOverride`, `BodyDump`, and lock-free `ConcurrencyLimit` (`503 + Retry-After`).
 - **Static Files, Reverse Proxy & Prometheus Metrics:**
   - Filesystem static file/directory serving (`StaticConfig`, `c.file`, `serve_static_dir`, SPA fallback) and zero-syscall startup-precompressed `StaticAssetBundle` (`app.mount_static_assets`).
@@ -72,43 +76,43 @@ First public alpha release of `pulse`, built and verified against **Blood `v0.0.
 ### Added
 
 #### Radix Router & Nestable Groups
-- Compact per-method flat-array radix tree router ([`router.blood`](router.blood)) supporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `ANY`, and `MATCH`.
+- Compact per-method flat-array radix tree router ([`src/routing/router.blood`](src/routing/router.blood)) supporting `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, `ANY`, and `MATCH`.
 - Deterministic route precedence (`Static > :param > *`) with inline first-edge dispatch, SIMD slice/byte scanning, bounded iterative backtracking, and a shadow allow-mask tree for single-walk `404 Not Found` vs `405 Method Not Allowed` with accurate `Allow` headers.
 - Zero-allocation / zero-buffer-copy `lookup_into` hot path, route naming (`.name_route`), reverse URL generation (`app.reverse`), route introspection (`app.routes`), and total panic-free path percent-decoding against hostile inputs.
-- Arbitrarily nestable route groups ([`group.blood`](group.blood), `AppGroup` in [`lib.blood`](lib.blood)) inheriting path prefixes, scoped middleware chains, and OpenAPI tags/security schemes.
+- Arbitrarily nestable route groups ([`src/routing/group.blood`](src/routing/group.blood)) inheriting path prefixes, scoped middleware chains, and OpenAPI tags/security schemes.
 
 #### Core Request/Response, Errors & Dependency Injection
-- Value-returning `Response` builder ([`context.blood`](context.blood)) with `.json`, `.text`, `.html`, `.blob`, `.no_content`, `.redirect`, `.stream`, `.sse`, and chainable `.with_header`, `.with_added_header`, `.with_content_type`, `.with_cookie`, `.with_status`, plus zero-lock-in `.from_raw`/`.into_raw` access to `pkg/http`.
+- Value-returning `Response` builder ([`src/core/context.blood`](src/core/context.blood)) with `.json`, `.text`, `.html`, `.blob`, `.no_content`, `.redirect`, `.stream`, `.sse`, and chainable `.with_header`, `.with_added_header`, `.with_content_type`, `.with_cookie`, `.with_status`, plus zero-lock-in `.from_raw`/`.into_raw` access to `pkg/http`.
 - `Context` request accessors (`method`, `path`, `param`, `query`, `queries`, `header`, `bearer`, `cookie`, `real_ip`, `body_bytes`, `set`/`get`), inline path parameter storage (0 heap allocations for 0..2 parameters), and thin SSE/WebSocket escape hatches over `pkg/http`.
-- Structured `HttpError` + `IntoHttpError` trait ([`error.blood`](error.blood)) with `pulse.adapt` / `pulse.map_err` helpers, customizable global `ErrorHandler`, default JSON error envelope (`{"error":{"code","message","request_id"}}`), and strict debug-mode gating of server-only `internal` details.
-- Dual-mode handler architecture ([`lib.blood`](lib.blood)): Mode A (`needs`-based DI via `pub shareable service pulse.Dispatch`) and Mode B (zero-boilerplate direct pure handlers) coexisting in the same `App`.
+- Structured `HttpError` + `IntoHttpError` trait ([`src/core/error.blood`](src/core/error.blood)) with `pulse.adapt` / `pulse.map_err` helpers, customizable global `ErrorHandler`, default JSON error envelope (`{"error":{"code","message","request_id"}}`), and strict debug-mode gating of server-only `internal` details.
+- Dual-mode handler architecture ([`src/app.blood`](src/app.blood)): Mode A (`needs`-based DI via `pub shareable service pulse.Dispatch`) and Mode B (zero-boilerplate direct pure handlers) coexisting in the same `App`.
 
 #### Unified Binder & Validation
-- Unified request binder ([`binder.blood`](binder.blood)): `bind_json`, `bind_query`, `bind_form`, `bind_params`, `bind_headers`, and Content-Type-aware `bind` (`400` / `415`).
+- Unified request binder ([`src/binding/binder.blood`](src/binding/binder.blood)): `bind_json`, `bind_query`, `bind_form`, `bind_params`, `bind_headers`, and Content-Type-aware `bind` (`400` / `415`).
 - Pluggable `Validate` trait (`ValidationError` -> `422 Unprocessable Entity` via `IntoHttpError`) plus `bind_*_and_validate` convenience methods.
 
 #### Pre-Composed Middleware Pipeline & 9-Module Suite
-- Pre-composed `Pre -> Router -> Global -> Group -> Route -> Handler -> ErrorHandler` pipeline ([`middleware/pipeline.blood`](middleware/pipeline.blood)) with stack-allocated unwind frames, `Config.default()`, and optional `skipper: Option<fn(Context) -> bool>`.
+- Pre-composed `Pre -> Router -> Global -> Group -> Route -> Handler -> ErrorHandler` pipeline ([`src/middleware/pipeline.blood`](src/middleware/pipeline.blood)) with stack-allocated unwind frames, `Config.default()`, and optional `skipper: Option<fn(Context) -> bool>`.
 - All 9 v0.1 API middleware modules:
-  1. `Pre`: `RemoveTrailingSlash`, `AddTrailingSlash`, rule-based `Rewrite` with optional redirect ([`middleware/rewrite.blood`](middleware/rewrite.blood))
-  2. `RequestID`: sanitized incoming propagation or atomic sequence generation + response echo ([`middleware/request_id.blood`](middleware/request_id.blood))
-  3. `Logger`: low-overhead structured `std.Log` emission + custom `on_log` callback ([`middleware/logger.blood`](middleware/logger.blood))
-  4. `CORS`: exact/wildcard/subdomain/predicate origins, credentials safety, automatic `OPTIONS` preflight ([`middleware/cors.blood`](middleware/cors.blood))
-  5. `BodyLimit`: `413 Payload Too Large` + `App.serve_options()` sync with `pkg/http`'s wire `max_body` ([`middleware/body_limit.blood`](middleware/body_limit.blood))
-  6. `RateLimiter`: lock-free SipHash-1-3 atomic CAS token bucket returning `429` + `Retry-After` ([`middleware/rate_limit.blood`](middleware/rate_limit.blood))
-  7. `Timeout`: preemptive deadline via `std.tasks.with_timeout` returning `504 Gateway Timeout` ([`middleware/timeout.blood`](middleware/timeout.blood))
-  8. `Secure`: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `CSP`, `HSTS` ([`middleware/secure.blood`](middleware/secure.blood))
-  9. `BasicAuth` & `KeyAuth`: header/query/cookie lookup, constant-time `std.crypto.ct_eq`, `401` + `WWW-Authenticate` ([`middleware/auth.blood`](middleware/auth.blood))
+  1. `Pre`: `RemoveTrailingSlash`, `AddTrailingSlash`, rule-based `Rewrite` with optional redirect ([`src/middleware/rewrite.blood`](src/middleware/rewrite.blood))
+  2. `RequestID`: sanitized incoming propagation or atomic sequence generation + response echo ([`src/middleware/request_id.blood`](src/middleware/request_id.blood))
+  3. `Logger`: low-overhead structured `std.Log` emission + custom `on_log` callback ([`src/middleware/logger.blood`](src/middleware/logger.blood))
+  4. `CORS`: exact/wildcard/subdomain/predicate origins, credentials safety, automatic `OPTIONS` preflight ([`src/middleware/cors.blood`](src/middleware/cors.blood))
+  5. `BodyLimit`: `413 Payload Too Large` + `App.serve_options()` sync with `pkg/http`'s wire `max_body` ([`src/middleware/body_limit.blood`](src/middleware/body_limit.blood))
+  6. `RateLimiter`: lock-free SipHash-1-3 atomic CAS token bucket returning `429` + `Retry-After` ([`src/middleware/rate_limit.blood`](src/middleware/rate_limit.blood))
+  7. `Timeout`: preemptive deadline via `std.tasks.with_timeout` returning `504 Gateway Timeout` ([`src/middleware/timeout.blood`](src/middleware/timeout.blood))
+  8. `Secure`: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `CSP`, `HSTS` ([`src/middleware/secure.blood`](src/middleware/secure.blood))
+  9. `BasicAuth` & `KeyAuth`: header/query/cookie lookup, constant-time `std.crypto.ct_eq`, `401` + `WWW-Authenticate` ([`src/middleware/auth.blood`](src/middleware/auth.blood))
 
 #### Zero-Overhead Opt-In OpenAPI 3.1 & Swagger UI / Scalar
-- Compile-time `@derive(pulse.ToSchema)` deriver ([`openapi.blood`](openapi.blood)) supporting nested structs, `Option<T>`, `Vec<T>`, `Map<str, T>`, unit and payload enums, default values, `priv` field omission, and `///` doc comments as JSON Schema `"description"`.
+- Compile-time `@derive(pulse.ToSchema)` deriver ([`src/openapi/openapi.blood`](src/openapi/openapi.blood)) supporting nested structs, `Option<T>`, `Vec<T>`, `Map<str, T>`, unit and payload enums, default values, `priv` field omission, and `///` doc comments as JSON Schema `"description"`.
 - Composable manual `Schema` builders (`Schema.string`, `Schema.integer`, `Schema.object_builder`, constraints, formats, unions).
 - Off-hot-path `RouteDoc` metadata side table, automatic `:param`/`*` path parameter extraction, inherited group tags/security, `Bearer`/`ApiKey`/`Basic` security schemes, one-time pre-serialized `/openapi.json`, and Swagger UI 5 / Scalar HTML at `/docs`.
 
 #### Server Lifecycle, Multi-Core Scaling & In-Memory Testing
 - `App.start`, `App.start_with`, `App.start_port_with`, `App.start_on_signals` with graceful `SIGINT`/`SIGTERM` shutdown.
 - `App.start_reuseport` for multi-process horizontal scaling via `SO_REUSEPORT`, and `PulseHandler` (`impl http.Handler`) for lock-free multi-core sharded serving via `http.listen_shards` + `http.serve_sharded_until`.
-- First-class in-memory testing harness ([`testing.blood`](testing.blood)): `pulse.test_app` over `http.Call.Loopback` supporting `send`, `send_with_dispatch`, `send_with_log`, `send_full`, and fluent one-shot builders.
+- First-class in-memory testing harness ([`src/testing/testing.blood`](src/testing/testing.blood)): `pulse.test_app` over `http.Call.Loopback` supporting `send`, `send_with_dispatch`, `send_with_log`, `send_full`, and fluent one-shot builders.
 - Complete example REST API ([`examples/rest_api.blood`](examples/rest_api.blood)).
 
 ### Performance

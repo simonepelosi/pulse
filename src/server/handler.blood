@@ -1,0 +1,361 @@
+namespace pulse
+
+/// Address parsing error for `App.start` / `App.start_with`.
+@derive(Eq, Show)
+pub enum AddrError {
+    InvalidAddr { addr: str, detail: str }
+}
+
+// --- Server Lifecycle & Address Parsing ---
+
+/// Parses an IPv4 or IPv6 listen address (`":8080"`, `"127.0.0.1:8080"`, `"0.0.0.0:3000"`,
+/// `"localhost:8080"`, `"[::1]:8080"`, `"[::]:8080"`) into a `std.sys.SocketAddr`.
+pub fn parse_socket_addr(addr: str) -> std.sys.SocketAddr fails { AddrError } {
+    let raw: [u8] = addr
+    let n = raw.len()
+    if n == 0u64 {
+        fail AddrError.InvalidAddr { addr: addr.clone(), detail: "empty listen address" }
+    }
+    // IPv6 bracket notation: "[::1]:8080"
+    if raw[0] == '[' {
+        return try {
+            std.sys.SocketAddr.parse(addr)?
+        } catch {
+            std.Malformed { .. } => fail AddrError.InvalidAddr {
+                addr: addr.clone(),
+                detail: "invalid IPv6 host:port address",
+            },
+        }
+    }
+    let (ip, port) = parse_listen_addr(addr)?
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)
+}
+
+/// Parses an IPv4 listen address (`":8080"`, `"127.0.0.1:8080"`, `"0.0.0.0:3000"`, `"localhost:8080"`)
+/// into `(ipv4_host_order, port)`.
+pub fn parse_listen_addr(addr: str) -> (u32, u16) fails { AddrError } {
+    let raw: [u8] = addr
+    let n = raw.len()
+    let colon = std.bytes.find_byte(raw, 0u64, n, ':')
+    if colon >= n {
+        fail AddrError.InvalidAddr { addr: addr.clone(), detail: "expected host:port or :port" }
+    }
+    let host = std.text.from_utf8_slice(raw[0..colon]) ?? ""
+    let port_str = std.text.from_utf8_slice(raw[(colon + 1u64)..n]) ?? ""
+    let port_u64 = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail AddrError.InvalidAddr {
+            addr: addr.clone(),
+            detail: "invalid port number",
+        },
+    }
+    if port_u64 > 65535u64 {
+        fail AddrError.InvalidAddr { addr: addr.clone(), detail: "port out of range 0..65535" }
+    }
+    let ip: u32 = if host.is_empty() || host == "0.0.0.0" {
+        http.ANY_ADDR
+    } else if host == "localhost" || host == "127.0.0.1" {
+        http.LOOPBACK
+    } else {
+        parse_ipv4_literal(host, addr)?
+    }
+    (ip, port_u64.to_u16())
+}
+
+priv fn parse_ipv4_literal(host: str, full_addr: str) -> u32 fails { AddrError } {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        fail AddrError.InvalidAddr { addr: full_addr.clone(), detail: "expected IPv4 dotted quad" }
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let octet = try {
+            std.num.parse_u64(parts[i])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail AddrError.InvalidAddr {
+                addr: full_addr.clone(),
+                detail: "invalid IPv4 octet",
+            },
+        }
+        if octet > 255u64 {
+            fail AddrError.InvalidAddr { addr: full_addr.clone(), detail: "IPv4 octet > 255" }
+        }
+        acc = (acc << 8u32) | octet.to_u32()
+    }
+    acc
+}
+
+/// Opens a TCP listener bound to `addr` (IPv4 or IPv6, e.g. `"127.0.0.1:0"`, `":8080"`, `"[::1]:8080"`).
+/// Set `reuse_port = true` for `SO_REUSEPORT` multi-process horizontal scaling.
+pub fn listen_addr(addr: str, reuse_port: bool = false) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { AddrError, std.sys.IoError }
+{
+    let saddr = parse_socket_addr(addr)?
+    std.sys.Net.listen(saddr, std.sys.ListenOptions { reuse_port })?
+}
+
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6, e.g. `"127.0.0.1:8080"`, `":8080"`, `"[::1]:8080"`)
+/// honoring registered `BodyLimit` (`app.serve_options()`) and clean graceful shutdown on `SIGINT`/`SIGTERM`.
+pub fn App.start(move app: App, addr: str)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let eff_opts = app.serve_options(http.ServeOptions {})
+    let listener = listen_addr(addr, false)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, eff_opts) { _ms => http.TickAction.Continue }?
+}
+
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6) using custom `http.ServeOptions`
+/// (tightened by any stricter global `BodyLimit`) and graceful OS-signal shutdown.
+pub fn App.start_with(move app: App, addr: str, options: http.ServeOptions)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, false)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, merged) { _ms => http.TickAction.Continue }?
+}
+
+/// Starts the HTTP server on `options.addr:port` with graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn App.start_port_with(move app: App, port: u16, options: http.ServeOptions = http.ServeOptions {})
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let eff_opts = app.serve_options(options)
+    let listener = http.listen_on(eff_opts.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, eff_opts) { _ms => http.TickAction.Continue }?
+}
+
+/// Starts the HTTP server on a caller-owned `listener` and `signals` watcher with custom tick hook.
+/// Ideal for deterministic graceful shutdown testing with `std.sys.Signals.Test` and `.Stop`.
+pub fn App.start_on_signals(
+    move app: App,
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    options: http.ServeOptions,
+    on_tick: (u64) -> http.TickAction,
+)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { PulseHttp(move app) } {
+        http.serve_on_signals(listener, signals, options, on_tick)?
+    }
+}
+
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6) with `SO_REUSEPORT` enabled for multi-process
+/// horizontal scaling and graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn App.start_reuseport(move app: App, addr: str, options: http.ServeOptions = http.ServeOptions {})
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, true)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    app.start_on_signals(listener, watcher, merged) { _ms => http.TickAction.Continue }?
+}
+
+/// Low-level `http.Handler` adapter wrapping a pure `pulse.App` for multi-core sharded serving via
+/// `http.listen_shards` + `http.serve_sharded_until<pulse.PulseHandler>`.
+///
+/// Each shard thread constructs and owns its own `PulseHandler` (shared-nothing architecture),
+/// giving lock-free multi-core scaling with zero cross-thread contention on routing or handlers
+/// and zero-allocation `http.PreparedReply` fast paths for pre-serialized static OpenAPI assets.
+pub struct PulseHandler {
+    pub app: App
+    pub max_body: u64 = 1_048_576u64
+    priv spec_reply: Option<http.PreparedReply> = .None
+    priv docs_reply: Option<http.PreparedReply> = .None
+}
+
+priv fn build_prepared_reply(content_type: str, body_str: str) -> http.PreparedReply {
+    let raw: [u8] = body_str
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    http.PreparedReply.new(200u16, content_type, move b)
+}
+
+/// Converts a `pulse.App` into a `PulseHandler` honoring its configured `BodyLimit` (`serve_options`)
+/// and pre-baking `http.PreparedReply` wire caches for any mounted OpenAPI assets.
+pub fn App.into_handler(move app: App) -> PulseHandler {
+    let opts = app.serve_options()
+    let (spec_r, docs_r): (Option<http.PreparedReply>, Option<http.PreparedReply>) = match app.openapi_cache {
+        .Some(c) => {
+            let sr = build_prepared_reply("application/json; charset=utf-8", c.spec_json)
+            let dr: Option<http.PreparedReply> = if !c.docs_html.is_empty() {
+                .Some(build_prepared_reply("text/html; charset=utf-8", c.docs_html))
+            } else {
+                .None
+            }
+            (Option.Some(move sr), move dr)
+        },
+        .None => (.None, .None),
+    }
+    PulseHandler {
+        app: move app,
+        max_body: opts.config.max_body,
+        spec_reply: move spec_r,
+        docs_reply: move docs_r,
+    }
+}
+
+priv fn wire_find_header_ci(head: http.RequestHead, rx: [u8], lower_name: [u8]) -> Option<str> {
+    let hspan = head.headers
+    let start = hspan.off.to_u64()
+    let len = hspan.len.to_u64()
+    if start > rx.len() || len > rx.len() - start || len == 0u64 {
+        return .None
+    }
+    let end = start + len
+    let pos = start
+    while pos < end {
+        let lf = std.bytes.find_byte(rx, pos, end, '\n')
+        let line_end = if lf > pos && lf <= end && rx[lf - 1u64] == '\r' {
+            lf - 1u64
+        } else {
+            lf
+        }
+        if line_end > pos {
+            let colon = std.bytes.find_byte(rx, pos, line_end, ':')
+            if colon > pos && colon < line_end && slice_eq_ascii_ci(rx[pos..colon], lower_name) {
+                let vstart = colon + 1u64
+                while vstart < line_end && (rx[vstart] == ' ' || rx[vstart] == '\t') {
+                    vstart += 1u64
+                }
+                let vend = line_end
+                while vend > vstart && (rx[vend - 1u64] == ' ' || rx[vend - 1u64] == '\t') {
+                    vend -= 1u64
+                }
+                return .Some(std.text.from_utf8_lossy(rx[vstart..vend]))
+            }
+        }
+        if lf >= end {
+            break
+        }
+        pos = lf + 1u64
+    }
+    .None
+}
+
+impl http.Handler for PulseHandler {
+    fn check_head(mut h: PulseHandler, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if !head.chunked && head.content_length > h.max_body {
+            let err_resp = Response.text(413u16, "{\"error\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"request body exceeds limit\",\"request_id\":\"\"}}")
+                .with_content_type("application/json")
+                .into_raw()
+            http.write_response(mut tx, move err_resp, date, true, http.BodyMode.Full)
+            return false
+        }
+        true
+    }
+
+    fn handle(mut h: PulseHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+
+        // Zero-alloc / zero-copy fast paths for pre-baked static OpenAPI assets & StaticAssetBundle
+        // when no pre-mw or route-mw applies.
+        if h.app.pre_middlewares.is_empty() && (req.head.method is http.Method.Get | http.Method.Head) {
+            let toff = req.head.target.off.to_u64()
+            let plen = req.head.path_len.to_u64()
+            if toff <= rx.len() && plen <= rx.len() - toff {
+                let pslice = rx[toff..(toff + plen)]
+                let spans: [ParamSpan; 16] = [ParamSpan { off: 0u32, len: 0u32 }; 16]
+                if h.app.router.lookup_into(req.head.method, pslice, mut spans) is .Found { route_id, param_count, .. } {
+                    let ridx = route_id.to_u64()
+                    if ridx < h.app.handlers.len() && app_chain_for(h.app, route_id).len() == 0u64 {
+                        match h.app.handlers[ridx] {
+                            .StaticAsset { kind } if (req.head.method is http.Method.Get) => {
+                                if kind == ASSET_OPENAPI_SPEC {
+                                    if std.mem.replace(mut h.spec_reply, .None) is .Some(sr) {
+                                        sr.write(mut tx, date, close, mode)
+                                        h.spec_reply = .Some(move sr)
+                                        return
+                                    }
+                                } else if std.mem.replace(mut h.docs_reply, .None) is .Some(dr) {
+                                    dr.write(mut tx, date, close, mode)
+                                    h.docs_reply = .Some(move dr)
+                                    return
+                                }
+                            },
+                            .StaticBundle { bundle_idx } => {
+                                let bidx = bundle_idx.to_u64()
+                                if bidx < h.app.static_bundles.len() {
+                                    let rel = if param_count > 0u8 {
+                                        percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(pslice, 0u64))
+                                    } else {
+                                        ""
+                                    }
+                                    let inm = wire_find_header_ci(req.head, rx, b"if-none-match")
+                                    let ae = wire_find_header_ci(req.head, rx, b"accept-encoding")
+                                    let rng = wire_find_header_ci(req.head, rx, b"range")
+                                    if static_bundle_serve_parts(h.app.static_bundles[bidx], req.head.method, rel, inm, ae, rng) is .Ok(resp) {
+                                        http.write_response(mut tx, resp.into_raw(), date, close, mode)
+                                        return
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+
+        let buf = std.bytes.Bytes.with_capacity(rx.len())
+        buf.push_bytes(rx)
+        let hreq = http.Request.from_wire(req, move buf)
+        let hresp = provide { Dispatch.None, std.Log.Null } {
+            app_handle_owned_request_with_log(h.app, move hreq)
+        }
+        http.write_response(mut tx, move hresp, date, close, mode)
+    }
+}
+
+/// Starts the HTTP server using `http.serve_with` and a caller-provided tick hook (no `Signals` service needed).
+pub fn App.start_with_tick(
+    move app: App,
+    port: u16,
+    options: http.ServeOptions,
+    on_tick: (u64) -> http.TickAction,
+)
+    needs { Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let eff_opts = app.serve_options(options)
+    provide { PulseHttp(move app) } {
+        http.serve_with(port, eff_opts, on_tick)?
+    }
+}
+
+/// Starts the HTTP server bound to `addr` (IPv4 or IPv6) forwarding structured `Logger` events
+/// to the caller's `std.Log` layer with graceful `SIGINT`/`SIGTERM` shutdown.
+pub fn App.start_with_log(
+    move app: App,
+    addr: str,
+    options: http.ServeOptions = http.ServeOptions {},
+)
+    needs { Dispatch, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { AddrError, std.sys.IoError, http.RouteConflict }
+{
+    let merged = app.serve_options(options)
+    let listener = listen_addr(addr, false)?
+    defer std.sys.Net.close_quiet(move listener)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.SignalWatcher.close(move watcher)?
+    provide { PulseHttpLog(move app) } {
+        http.serve_on_signals(listener, watcher, merged) { _ms => http.TickAction.Continue }?
+    }
+}
