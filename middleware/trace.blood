@@ -1,0 +1,270 @@
+namespace pulse
+
+// ============================================================================
+// W3C Trace Context Middleware (`middleware/trace.blood`)
+//
+// Implements W3C Trace Context Level 1 (`traceparent` & `tracestate`):
+//   `00-<32 lowercase hex trace-id>-<16 lowercase hex parent-id>-<2 hex flags>`
+// Lock-free SplitMix64 ID generation seeded once at registration time (zero
+// per-request clock or CSPRNG syscalls), context propagation, response echo,
+// and automatic `LogEntry.trace_id` correlation.
+// ============================================================================
+
+/// Configuration for W3C Trace Context (`traceparent` / `tracestate`) middleware.
+pub struct TraceConfig {
+    /// Generate a fresh root `traceparent` when the incoming header is absent or malformed.
+    pub generate_if_missing: bool = true
+    /// Echo the active outgoing `traceparent` (and incoming `tracestate`, if any) on responses.
+    pub echo_response_header: bool = true
+    /// `Context` metadata key storing the active 32-hex `trace_id`.
+    pub trace_id_key: str = "trace_id"
+    /// `Context` metadata key storing the active 16-hex child `span_id`.
+    pub span_id_key: str = "span_id"
+    /// `Context` metadata key storing the full outgoing `traceparent` header value.
+    pub traceparent_key: str = "traceparent"
+    pub skipper: Option<fn(Context) -> bool> = .None
+}
+
+/// Default `TraceConfig` (auto-generate root trace if absent, echo `traceparent` on response).
+pub fn TraceConfig.default() -> TraceConfig {
+    TraceConfig {}
+}
+
+/// Parsed W3C Trace Context values extracted from or generated for an HTTP request.
+@derive(Eq, Show)
+pub struct TraceContext {
+    pub version: u8 = 0u8
+    pub trace_id: str = ""
+    pub span_id: str = ""
+    pub parent_span_id: str = ""
+    pub flags: u8 = 1u8
+    pub tracestate: str = ""
+}
+
+priv struct CompiledTrace {
+    cfg: TraceConfig
+    counter_idx: u32
+    seed: u64
+}
+
+priv fn compile_trace(move cfg: TraceConfig, counter_idx: u32) -> CompiledTrace {
+    let s = std.perf.now_ns() ^ 0x9E37_79B9_7F4A_7C15u64
+    CompiledTrace {
+        cfg: move cfg,
+        counter_idx,
+        seed: if s == 0u64 { 0xA076_1D64_78BD_642Fu64 } else { s },
+    }
+}
+
+@overflow(wrap)
+priv fn trace_splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv const TRACE_HEX_DIGITS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv fn push_u64_hex16(mut out: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = (v >> shift) & 0xFu64
+        out.push_byte(TRACE_HEX_DIGITS[nib])
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+priv fn push_u8_hex2(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(TRACE_HEX_DIGITS[(v >> 4u8).to_u64()])
+    out.push_byte(TRACE_HEX_DIGITS[(v & 0xFu8).to_u64()])
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_slice_nonzero(bytes: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let any_nonzero = false
+    for b in bytes {
+        let .Some(nib) = parse_hex_nibble(b) else {
+            return .None
+        }
+        if nib != 0u8 {
+            any_nonzero = true
+        }
+        out.push_byte(TRACE_HEX_DIGITS[nib.to_u64()])
+    }
+    if !any_nonzero {
+        return .None
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Parses and validates a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+/// Rejects invalid version (`0xff`), malformed lengths, non-hex digits, and all-zero trace/span IDs.
+pub fn parse_traceparent(header: str) -> Option<TraceContext> {
+    let trimmed = header.trim()
+    let raw: [u8] = trimmed
+    if raw.len() < 55u64 {
+        return .None
+    }
+    if raw[2] != '-' || raw[35] != '-' || raw[52] != '-' {
+        return .None
+    }
+    let .Some(vh) = parse_hex_nibble(raw[0]) else { return .None }
+    let .Some(vl) = parse_hex_nibble(raw[1]) else { return .None }
+    let version = (vh << 4u8) | vl
+    if version == 0xFFu8 {
+        return .None
+    }
+    if version == 0u8 && raw.len() != 55u64 {
+        return .None
+    }
+    let .Some(trace_id) = parse_hex_slice_nonzero(raw[3..35]) else {
+        return .None
+    }
+    let .Some(span_id) = parse_hex_slice_nonzero(raw[36..52]) else {
+        return .None
+    }
+    let .Some(fh) = parse_hex_nibble(raw[53]) else { return .None }
+    let .Some(fl) = parse_hex_nibble(raw[54]) else { return .None }
+    let flags = (fh << 4u8) | fl
+
+    .Some(TraceContext {
+        version,
+        trace_id: move trace_id,
+        span_id: move span_id,
+        parent_span_id: "",
+        flags,
+        tracestate: "",
+    })
+}
+
+/// Formats a `TraceContext` into a canonical W3C `traceparent` header value.
+pub fn format_traceparent(tc: TraceContext) -> str {
+    let out = std.bytes.Bytes.with_capacity(55u64)
+    push_u8_hex2(mut out, tc.version)
+    out.push_byte('-')
+    out.push_str(tc.trace_id)
+    out.push_byte('-')
+    out.push_str(tc.span_id)
+    out.push_byte('-')
+    push_u8_hex2(mut out, tc.flags)
+    out.into_str_lossy()
+}
+
+priv fn next_span_id(comp: CompiledTrace, counters: [std.sync.Atomic<u64>]) -> str {
+    let idx = comp.counter_idx.to_u64()
+    let seq = if idx < counters.len() {
+        counters[idx].fetch_add(1u64, std.sync.Ordering.Relaxed)
+    } else {
+        1u64
+    }
+    let mixed = trace_splitmix64(comp.seed ^ seq)
+    let eff = if mixed == 0u64 { 1u64 } else { mixed }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    push_u64_hex16(mut out, eff)
+    out.into_str_lossy()
+}
+
+priv fn next_trace_id(comp: CompiledTrace, counters: [std.sync.Atomic<u64>]) -> str {
+    let idx = comp.counter_idx.to_u64()
+    let seq = if idx < counters.len() {
+        counters[idx].fetch_add(2u64, std.sync.Ordering.Relaxed)
+    } else {
+        1u64
+    }
+    let hi = trace_splitmix64(comp.seed ^ seq)
+    let lo = trace_splitmix64((comp.seed ^ (seq + 1u64)) ^ 0xD1B5_4A32_D192_ED03u64)
+    let eff_lo = if hi == 0u64 && lo == 0u64 { 1u64 } else { lo }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_u64_hex16(mut out, hi)
+    push_u64_hex16(mut out, eff_lo)
+    out.into_str_lossy()
+}
+
+priv fn trace_before_compiled(
+    comp: CompiledTrace,
+    counters: [std.sync.Atomic<u64>],
+    mut c: Context,
+) -> Option<TraceContext> {
+    let incoming_ts = c.header("tracestate") ?? ""
+    let incoming_tp: Option<TraceContext> = match c.header("traceparent") {
+        .Some(raw_tp) => parse_traceparent(raw_tp),
+        .None => .None,
+    }
+    let tc_opt: Option<TraceContext> = match move incoming_tp {
+        .Some(parent) => {
+            let child_span = next_span_id(comp, counters)
+            .Some(TraceContext {
+                version: 0u8,
+                trace_id: move parent.trace_id,
+                span_id: move child_span,
+                parent_span_id: move parent.span_id,
+                flags: parent.flags,
+                tracestate: move incoming_ts,
+            })
+        },
+        .None => if comp.cfg.generate_if_missing {
+            let tid = next_trace_id(comp, counters)
+            let sid = next_span_id(comp, counters)
+            .Some(TraceContext {
+                version: 0u8,
+                trace_id: move tid,
+                span_id: move sid,
+                parent_span_id: "",
+                flags: 1u8,
+                tracestate: move incoming_ts,
+            })
+        } else {
+            .None
+        },
+    }
+    if tc_opt is .Some(tc) {
+        let tp_val = format_traceparent(tc)
+        if !comp.cfg.trace_id_key.is_empty() {
+            c.set(comp.cfg.trace_id_key, tc.trace_id)
+        }
+        if !comp.cfg.span_id_key.is_empty() {
+            c.set(comp.cfg.span_id_key, tc.span_id)
+        }
+        if !comp.cfg.traceparent_key.is_empty() {
+            c.set(comp.cfg.traceparent_key, tp_val)
+        }
+        return .Some(move tc)
+    }
+    .None
+}
+
+priv fn trace_after_compiled(
+    comp: CompiledTrace,
+    tc_opt: Option<TraceContext>,
+    move res: Response,
+) -> Response {
+    if !comp.cfg.echo_response_header {
+        return res
+    }
+    let .Some(tc) = tc_opt else { return res }
+    let tp = format_traceparent(tc)
+    let out = res.with_header("traceparent", tp)
+    if !tc.tracestate.is_empty() {
+        out.with_header("tracestate", tc.tracestate)
+    } else {
+        out
+    }
+}

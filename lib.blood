@@ -23,6 +23,7 @@ priv enum HandlerSlot {
     StaticAsset { kind: u8 }
     StaticBundle { bundle_idx: u32 }
     MetricsAsset { reg_idx: u32 }
+    HealthAsset { state_idx: u32, is_ready: bool }
 }
 
 /// Address parsing error for `App.start` / `App.start_with`.
@@ -202,6 +203,7 @@ pub struct App {
     priv metrics_registries: Vec<MetricsRegistry>
     priv cache_tables: Vec<ResponseCacheTable>
     priv static_bundles: Vec<StaticAssetBundle>
+    priv health_states: Vec<HealthState>
     priv global_mw_ids: Vec<u32>
     priv global_mw_flags: u8
     priv compiled_chains: Vec<Vec<u32>>
@@ -235,6 +237,7 @@ pub fn App.new() -> App {
         metrics_registries: [],
         cache_tables: [],
         static_bundles: [],
+        health_states: [],
         global_mw_ids: [],
         global_mw_flags: 0u8,
         compiled_chains: [],
@@ -457,7 +460,7 @@ pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
         },
         .Metrics(mcfg) => {
             let ridx = app.metrics_registries.len().to_u32()
-            app.metrics_registries.push(MetricsRegistry.new(mcfg.namespace_prefix))
+            app.metrics_registries.push(MetricsRegistry.new(mcfg.namespace_prefix, mcfg.max_routes))
             let idx = app.mw_store.metrics.len().to_u32()
             app.mw_store.metrics.push(CompiledMetrics { cfg: move mcfg, reg_idx: ridx })
             MwSlot.Metrics(idx)
@@ -468,6 +471,13 @@ pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
             let idx = app.mw_store.caches.len().to_u32()
             app.mw_store.caches.push(CompiledCache { cfg: ccfg, table_idx: tidx })
             MwSlot.ResponseCache(idx)
+        },
+        .Trace(tcfg) => {
+            let cidx = app.req_id_counters.len().to_u32()
+            app.req_id_counters.push(std.sync.Atomic.new<u64>(1u64))
+            let idx = app.mw_store.traces.len().to_u32()
+            app.mw_store.traces.push(compile_trace(move tcfg, cidx))
+            MwSlot.Trace(idx)
         },
         .Custom(cm) => MwSlot.Custom(cm),
         .Hook(hk) => MwSlot.Hook(hk),
@@ -575,6 +585,52 @@ pub fn App.use_metrics(mut app: App, move cfg: MetricsConfig = MetricsConfig.def
 /// Registers global in-memory HTTP response caching middleware (`GET`/`HEAD` 200 OK + `X-Cache`).
 pub fn App.use_response_cache(mut app: App, cfg: CacheConfig = CacheConfig.default()) -> u32 {
     app.use_mw(Middleware.ResponseCache(cfg))
+}
+
+/// Registers global W3C Trace Context (`traceparent` / `tracestate`) propagation middleware.
+pub fn App.use_trace(mut app: App, move cfg: TraceConfig = TraceConfig.default()) -> u32 {
+    app.use_mw(Middleware.Trace(move cfg))
+}
+
+/// Mounts Kubernetes-compatible liveness (`liveness_path`) and readiness (`readiness_path`) probe
+/// endpoints backed by `state` and returns its `state_idx` for drain toggling (`set_health_draining`).
+pub fn App.mount_health(
+    mut app: App,
+    liveness_path: str = "/healthz",
+    readiness_path: str = "/readyz",
+    move state: HealthState = HealthState.new(),
+) -> u32 fails { RouteError } {
+    let sidx = app.health_states.len().to_u32()
+    app.health_states.push(move state)
+
+    let live_rid = app.router.add(http.Method.Get, liveness_path)?
+    app.handlers.push(HandlerSlot.HealthAsset { state_idx: sidx, is_ready: false })
+    app.route_docs.push(.None)
+    app.push_compiled_chain_for(live_rid)
+
+    let ready_rid = app.router.add(http.Method.Get, readiness_path)?
+    app.handlers.push(HandlerSlot.HealthAsset { state_idx: sidx, is_ready: true })
+    app.route_docs.push(.None)
+    app.push_compiled_chain_for(ready_rid)
+    sidx
+}
+
+/// Toggles graceful-shutdown drain mode on a mounted health state (immediately returns `503` on `/readyz`).
+pub fn App.set_health_draining(app: App, state_idx: u32, draining: bool) {
+    let idx = state_idx.to_u64()
+    if idx < app.health_states.len() {
+        app.health_states[idx].set_draining(draining)
+    }
+}
+
+/// Returns whether the mounted health state `state_idx` is currently draining.
+pub fn App.is_health_draining(app: App, state_idx: u32) -> bool {
+    let idx = state_idx.to_u64()
+    if idx < app.health_states.len() {
+        app.health_states[idx].is_draining()
+    } else {
+        false
+    }
 }
 
 /// Mounts a Prometheus metrics exposition endpoint at `path` (default `"/metrics"`).
@@ -860,7 +916,7 @@ pub fn App.mount_group(mut app: App, move g: AppGroup) -> Vec<u32> fails { Route
     let ids = Vec.with_capacity<u32>(g.entries.len())
     for entry in move g.entries {
         let hid = match entry.slot {
-            .Pure { .. } | .StaticAsset { .. } | .StaticBundle { .. } | .MetricsAsset { .. } => NO_ROUTE,
+            .Pure { .. } | .StaticAsset { .. } | .StaticBundle { .. } | .MetricsAsset { .. } | .HealthAsset { .. } => NO_ROUTE,
             .Service { id } => id,
         }
         let route_id = app.router.add_with_meta(
@@ -1046,6 +1102,17 @@ pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Resp
                                 return if is_head { strip_head_body(move raw) } else { raw }
                             }
                         },
+                        .HealthAsset { state_idx, is_ready } => {
+                            let si = state_idx.to_u64()
+                            if si < app.health_states.len() {
+                                let raw = if is_ready {
+                                    app.health_states[si].readiness_response().into_raw()
+                                } else {
+                                    app.health_states[si].liveness_response().into_raw()
+                                }
+                                return if is_head { strip_head_body(move raw) } else { raw }
+                            }
+                        },
                         .StaticBundle { bundle_idx } => {
                             let bidx = bundle_idx.to_u64()
                             if bidx < app.static_bundles.len() {
@@ -1125,6 +1192,7 @@ pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Resp
                         app.metrics_registries.view_of(),
                         app.cache_tables.view_of(),
                         app.static_bundles.view_of(),
+                        app.health_states.view_of(),
                         chain_slice,
                         rflags,
                         move ctx,
@@ -1461,6 +1529,19 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
                     err_fn(HttpError.not_found("metrics not mounted"), move ctx, app.debug).into_raw()
                 }
             },
+            .Some(.HealthAsset { state_idx, is_ready }) => {
+                let sidx = state_idx.to_u64()
+                if sidx < app.health_states.len() {
+                    if is_ready {
+                        app.health_states[sidx].readiness_response().into_raw()
+                    } else {
+                        app.health_states[sidx].liveness_response().into_raw()
+                    }
+                } else {
+                    let err_fn = app.error_handler
+                    err_fn(HttpError.not_found("health not mounted"), move ctx, app.debug).into_raw()
+                }
+            },
             .None => {
                 if is_405 {
                     let allow = format_allow_header(allow_mask)
@@ -1492,6 +1573,7 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             app.metrics_registries.view_of(),
             app.cache_tables.view_of(),
             app.static_bundles.view_of(),
+            app.health_states.view_of(),
             chain_slice,
             rflags,
             move ctx,
@@ -1532,6 +1614,7 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         app.metrics_registries.view_of(),
         app.cache_tables.view_of(),
         app.static_bundles.view_of(),
+        app.health_states.view_of(),
         chain_slice,
         rflags,
         move ctx,
