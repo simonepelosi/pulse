@@ -1,0 +1,490 @@
+namespace pulse
+
+// ============================================================================
+// Comprehensive Public API Surface Tests (100% Symbol Reachability)
+// ============================================================================
+
+@derive(http.Query, pulse.Validate)
+priv struct CovQueryDto {
+    @pulse.Validate(non_empty)
+    pub q: str
+}
+
+@derive(http.Query, pulse.Validate)
+priv struct CovParamDto {
+    @pulse.Validate(non_empty)
+    pub id: str
+}
+
+@derive(http.Query, pulse.Validate)
+priv struct CovHeaderDto {
+    @pulse.Validate(non_empty)
+    pub tenant: str
+}
+
+priv fn cov_make_options_req() -> http.Request {
+    let raw: [u8] = b"OPTIONS /test HTTP/1.1\r\nHost: localhost\r\nOrigin: https://a.example\r\nAccess-Control-Request-Method: GET\r\n\r\n"
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_bytes(raw)
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65_536u64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => empty_http_request(),
+    }
+}
+
+priv fn cov_ok(move c: Context) -> Result<Response, HttpError> {
+    .Ok(c.text(200u16, "ok"))
+}
+
+priv fn cov_bind_q(move c: Context) -> Result<Response, HttpError> {
+    let dto = match try c.bind_query_and_validate<CovQueryDto>() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    .Ok(c.text(200u16, dto.q))
+}
+
+priv fn cov_bind_f(move c: Context) -> Result<Response, HttpError> {
+    let dto = match try c.bind_form_and_validate<CovQueryDto>() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    .Ok(c.text(200u16, dto.q))
+}
+
+priv fn cov_bind_p(move c: Context) -> Result<Response, HttpError> {
+    let dto = match try c.bind_params_and_validate<CovParamDto>() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    .Ok(c.text(200u16, dto.id))
+}
+
+priv fn cov_bind_h(move c: Context) -> Result<Response, HttpError> {
+    let dto = match try c.bind_headers_and_validate<CovHeaderDto>() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    .Ok(c.text(200u16, dto.tenant))
+}
+
+priv fn cov_ctx_inspect(move c: Context) -> Result<Response, HttpError> {
+    let mut_c = move c
+    mut_c.set("custom_key", "custom_val")
+    let got: str = ""
+    if mut_c.get("custom_key") is .Some(v) {
+        got = v.to_owned()
+    }
+    let p0 = mut_c.param_at(0u64) ?? ""
+    let qb = std.text.from_utf8_lossy(mut_c.query_bytes())
+    let btok = mut_c.bearer() ?? ""
+    let ws_key = mut_c.websocket_key() ?? ""
+    let resp = mut_c.html(200u16, "<p>$got|$p0|$qb|$btok|$ws_key</p>")
+        .with_status(201u16)
+        .with_added_header("X-Multi", "a")
+        .with_added_header("X-Multi", "b")
+    assert resp.raw_view().status == 201u16
+    .Ok(move resp)
+}
+
+priv fn cov_use_fn_mw(move c: Context, move next: Next) -> Result<Response, HttpError> {
+    let res = match try next.run(move c) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(move e),
+    }
+    .Ok(res.with_header("X-UseFn", "yes"))
+}
+
+priv fn cov_basic_validator(user: str, pass: str) -> bool {
+    user == "u" && pass == "p"
+}
+
+priv fn cov_key_validator(k: str) -> bool {
+    k == "valid-k"
+}
+
+priv fn cov_key_extractor(c: Context) -> str {
+    c.header("X-Client-Key") ?? "anon"
+}
+
+priv layer CovDispatch: Dispatch {
+    fn handle(handler_id: u32, mut c: Context) -> Response fails { HttpError } {
+        c.text(200u16, "di:${std.text.show(handler_id)}")
+    }
+}
+
+test "coverage: binder ValidationError helpers and bind_*_and_validate variants" {
+    let ve = ValidationError.new("empty")
+    assert ve.is_empty()
+    let vs = ValidationError.single("email", "invalid", "bad email")
+    assert !vs.is_empty() && vs.fields.len() == 1u64
+
+    let app = pulse.new()
+    let _ = app.get("/q", cov_bind_q)?
+    let _ = app.post("/f", cov_bind_f)?
+    let _ = app.get("/p/:id", cov_bind_p)?
+    let _ = app.get("/h", cov_bind_h)?
+    let client = test_app(move app)
+
+    assert client.send(TestRequest.get("/q?q=hello"))?.text()? == "hello"
+    assert client.send(TestRequest.get("/q?q="))?.status() == 422u16
+
+    assert client.send(TestRequest.post("/f").header("Content-Type", "application/x-www-form-urlencoded").text("q=world"))?.text()? == "world"
+    assert client.send(TestRequest.post("/f").header("Content-Type", "application/x-www-form-urlencoded").text("q="))?.status() == 422u16
+
+    assert client.send(TestRequest.get("/p/abc"))?.text()? == "abc"
+    assert client.send(TestRequest.get("/p/%20"))?.status() == 422u16
+
+    assert client.send(TestRequest.get("/h").header("Tenant", "acme"))?.text()? == "acme"
+    assert client.send(TestRequest.get("/h").header("Tenant", " "))?.status() == 422u16
+}
+
+test "coverage: context, response, SSE, and WebSocket helpers" {
+    let app = pulse.new()
+    let _ = app.get("/ctx/:id", cov_ctx_inspect)?
+    let client = test_app(move app)
+
+    let res = client.send(
+        TestRequest.get("/ctx/42?a=1")
+            .bearer("tok-99")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    )?
+    assert res.status() == 201u16
+    assert res.is_ok()
+    assert res.headers_all("X-Multi").len() == 2u64
+    let body = res.text()?
+    assert body.contains("custom_val|42|a=1|tok-99|dGhlIHNhbXBsZSBub25jZQ==")
+
+    let sse_msg = SseMessage.named("ping", "pong")
+    assert sse_msg.event == .Some("ping") && sse_msg.data == "pong"
+    let sse_out = sse_outcome()
+    assert sse_out is http.Outcome.Sse { .. }
+
+    let bin_frame = ws_encode_binary(b"hi")
+    assert bin_frame.len() >= 4u64
+    let ws_out = ws_upgrade_outcome(http.ResponseHead.new(101u16))
+    assert ws_out is http.Outcome.Upgrade { .. }
+}
+
+test "coverage: error helpers and router introspection" {
+    let c_err = HttpError.conflict("already exists")
+    assert c_err.status == 409u16
+    let u_err = HttpError.unprocessable_entity("bad payload")
+    assert u_err.status == 422u16
+
+    let from_status = HttpError.from_http_status(http.QueryError.MissingField { name: "page" })
+    assert from_status.status == 400u16
+    let mapped = to_http_error(ValidationError.single("name", "req", "required"))
+    assert mapped.status == 422u16
+
+    let r = Router.new()
+    assert r.is_empty()
+    let rid = r.add(http.Method.Get, "/items/:slug", NO_ROUTE)?
+    assert !r.is_empty()
+    assert (r.registered_methods_mask() & method_bit(http.Method.Get)) != 0u16
+    assert r.param_name(rid, 0u64) == .Some("slug")
+
+    let path: [u8] = b"/items/hello%20world"
+    if r.lookup_bytes(http.Method.Get, path) is .Found { params, .. } {
+        assert params.decoded_str(path, 0u64) == "hello world"
+    } else {
+        assert false
+    }
+}
+
+test "coverage: RouteGroup, AppGroup, and App methods, DI routes, and doc helpers" {
+    // RouteGroup method helpers
+    let rg = RouteGroup.new("/rg")
+    let _ = rg.put("/u", 1u32)
+    let _ = rg.patch("/p", 2u32)
+    let _ = rg.delete("/d", 3u32)
+    let _ = rg.head("/h", 4u32)
+    let _ = rg.options("/o", 5u32)
+    let _ = rg.any("/a", 6u32)
+    let m_idxs = rg.match_methods([http.Method.Get, http.Method.Post], "/m", 7u32)
+    rg.security_entry(m_idxs[0], "BearerAuth")
+    assert rg.entries.len() >= 14u64
+
+    // App + AppGroup full method matrix + use_fn + DI *_id + name_route + routes + doc_route + openapi_spec_json
+    let app = pulse.new()
+    assert !app.is_debug()
+    let _ = app.use_fn(cov_use_fn_mw)
+
+    let r_patch = app.patch("/m", cov_ok)?
+    let _ = app.head("/m", cov_ok)?
+    let _ = app.options("/m", cov_ok)?
+    let _ = app.any("/any", cov_ok)?
+    let _ = app.match_methods([http.Method.Get, http.Method.Put], "/mm", cov_ok)?
+
+    let _ = app.group("/g") { mut g =>
+        let e0 = g.put("/x", cov_ok)
+        g.name_entry(e0, "g.put_x")
+        let _ = g.patch("/x", cov_ok)
+        let _ = g.head("/x", cov_ok)
+        let _ = g.options("/x", cov_ok)
+    }?
+
+    app.name_route(r_patch, "root.patch")?
+    assert app.routes().len() >= 10u64
+    app.doc_route(r_patch) { move d =>
+        d.operation_id("patchRoot")
+            .header_param("X-Trace", "Trace ID", false, Schema.string())
+    }
+    assert app.openapi_spec_json() is .None
+    app.mount_openapi(OpenApiConfig { title: "CovAPI", version: "1.0.0" })?
+    assert app.openapi_spec_json() is .Some(_)
+
+    let client = test_app(move app)
+    let rp = client.send(TestRequest.patch("/m"))?
+    assert rp.status() == 200u16
+    assert rp.header("X-UseFn") == .Some("yes")
+
+    // Separate App for Mode A (`Dispatch`) *_id route helpers
+    let app_di = pulse.new()
+    let _ = app_di.post_id("/di", 10u32)?
+    let _ = app_di.put_id("/di", 11u32)?
+    let _ = app_di.patch_id("/di", 12u32)?
+    let _ = app_di.delete_id("/di", 13u32)?
+    let _ = app_di.head_id("/di", 14u32)?
+    let _ = app_di.options_id("/di", 15u32)?
+    let _ = app_di.any_id("/di-any", 16u32)?
+    let _ = app_di.group("/gd") { mut gd =>
+        let _ = gd.put_id("/di", 20u32)
+        let _ = gd.patch_id("/di", 21u32)
+    }?
+    let client_di = test_app(move app_di)
+    provide { CovDispatch } {
+        let rdi = client_di.send_with_dispatch(TestRequest.post("/di"))?
+        assert rdi.text()? == "di:10"
+    }
+}
+
+test "coverage: middleware configs, standalone helpers, and run_with_timeout" {
+    let ba_def = BasicAuthConfig.default()
+    let ba_cred = BasicAuthConfig.with_credentials("admin", "pw")
+    let ba_val = BasicAuthConfig.with_validator(cov_basic_validator)
+    assert ba_def.realm == "Restricted" && ba_cred.expected_user == "admin" && ba_val.validator is .Some(_)
+
+    let ka_val = KeyAuthConfig.with_validator(cov_key_validator)
+    assert ka_val.validator is .Some(_)
+
+    let jwt_def = JwtConfig.default()
+    assert jwt_def.alg is JwtAlg.HS256
+
+    provide { std.sys.Random.Live } {
+        let rl_cfg = RateLimitConfig.default()
+            .with_random_key()?
+            .with_key_extractor(cov_key_extractor)
+        assert rl_cfg.key_extractor is .Some(_)
+    }
+
+    // Standalone context + middleware helpers
+    let req = cov_make_options_req()
+    let ctx = context_new_inline(move req, 0u32, "/test", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+    assert !default_skipper(ctx)
+    let preflight = cors_preflight_check(CorsConfig { allow_origins: ["https://a.example"], ..CorsConfig.default() }, ctx)
+    assert preflight is .Some(_)
+
+    let c_resp = cors_apply_response(CorsConfig { allow_origins: ["https://a.example"], ..CorsConfig.default() }, .Some("https://a.example"), Response.text(200u16, "ok"))
+    assert c_resp.into_raw().status == 200u16
+
+    let counters: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new<u64>(1u64)]
+    let rid = request_id_before(RequestIdConfig.default(), counters.view_of(), mut ctx)
+    let r_id_resp = request_id_after(RequestIdConfig.default(), rid, Response.text(200u16, "ok"))
+    let r_sec = secure_apply(SecureConfig.default(), move r_id_resp)
+    assert r_sec.into_raw().status == 200u16
+
+    let (ctx2, b_res) = default_before_hook(move ctx)
+    assert b_res is .Ok(.None)
+    let a_res = default_after_hook(move ctx2, Response.text(200u16, "ok"))
+    assert a_res is .Ok(_)
+
+    // TimeoutConfig.millis + run_with_timeout (preemptive `with_timeout` over shareable `Dispatch`)
+    let t_req = cov_make_options_req()
+    let t_ctx = context_new_inline(move t_req, 0u32, "/timeout", "", "", [], MatchedParams.empty(), "", TrustedProxyConfig.default())
+    provide { CovDispatch, std.tasks.PoolTasks } {
+        let t_ok = run_with_timeout(TimeoutConfig.millis(500), 7u32, t_ctx)
+        assert t_ok is .Ok(_)
+        let t_zero = run_with_timeout(TimeoutConfig.millis(0, "expired"), 7u32, t_ctx)
+        assert t_zero is .Err(_)
+    }
+}
+
+test "coverage: OpenAPI manual Schema builders" {
+    let raw = Schema.raw("{\"type\":\"string\"}")
+    let num = Schema.number().example_json("3.14")
+    let nul = Schema.null()
+    let arr = Schema.array(num)
+    let u1 = Schema.one_of([raw, nul])
+    let u2 = Schema.any_of([arr, Schema.string()])
+    let map_obj = Schema.object().additional_properties(u2)
+
+    let _ = std.json.Doc.parse(u1.to_json())?
+    let _ = std.json.Doc.parse(map_obj.to_json())?
+}
+
+test "coverage: TestApp and TestCall fluent helpers" {
+    let app_a = pulse.new()
+    let _ = app_a.put("/u", cov_ok)?
+    let _ = app_a.patch("/p", cov_ok)?
+    let _ = app_a.delete("/d", cov_ok)?
+    let _ = app_a.head("/h", cov_ok)?
+    let _ = app_a.options("/o", cov_ok)?
+    let _ = app_a.post("/t", cov_ok)?
+    let _ = app_a.post("/b", cov_ok)?
+    let _ = app_a.get_id("/di", 99u32)?
+
+    assert test_app(pulse.new()).put("/u").send()?.status() == 404u16
+    assert test_app(pulse.new()).patch("/p").send()?.status() == 404u16
+    assert test_app(pulse.new()).delete("/d").send()?.status() == 404u16
+    assert test_app(pulse.new()).head("/h").send()?.status() == 404u16
+    assert test_app(pulse.new()).options("/o").send()?.status() == 404u16
+
+    let r_text = test_app(pulse.new())
+        .post("/t")
+        .bearer("tok")
+        .cookie("sid", "1")
+        .text("plain")
+        .send()?
+    assert r_text.status() == 404u16
+
+    let r_body = test_app(pulse.new())
+        .post("/b")
+        .body([1u8, 2u8, 3u8])
+        .send()?
+    assert r_body.status() == 404u16
+
+    provide { CovDispatch, std.Log.Null, std.tasks.PoolTasks } {
+        let r_di = test_app(move app_a).get("/di").send_with_dispatch()?
+        assert r_di.text()? == "di:99"
+
+        let app_b = pulse.new()
+        let _ = app_b.get("/full", cov_ok)?
+        let r_full = test_app(move app_b).get("/full").send_full()?
+        assert r_full.status() == 200u16
+    }
+}
+
+priv layer AutoTermSignals: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl } {
+    fn open(signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        let w = std.sys.Signals.open(signals)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        w
+    }
+
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(w)?
+    }
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+test "coverage: App.start* lifecycle entrypoints and TLS 1.3 ephemeral server" {
+    let opts = http.ServeOptions { tick_ms: .Some(10u64), drain_ms: 20u64 }
+
+    // 1. start, start_with, start_port_with, start_reuseport, start_with_tick, start_with_log, start_with_lifecycle
+    provide {
+        Dispatch.None,
+        std.Log.Null,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+    } {
+        provide { AutoTermSignals } {
+            pulse.new().start("127.0.0.1:0")?
+            pulse.new().start_with("127.0.0.1:0", opts)?
+            pulse.new().start_port_with(0u16, opts)?
+            pulse.new().start_reuseport("127.0.0.1:0", opts)?
+            pulse.new().start_with_tick(0u16, opts) { _ms => http.TickAction.Stop }?
+            pulse.new().start_with_log("127.0.0.1:0", opts)?
+            pulse.new().start_with_lifecycle("127.0.0.1:0", opts)?
+        }
+    }
+
+    // 2. start_exchange
+    provide {
+        Dispatch.None,
+        std.Log.Null,
+        LiveStream.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Signals.Test,
+    } {
+        provide { AutoTermSignals } {
+            pulse.new().start_exchange("127.0.0.1:0", opts)?
+        }
+    }
+
+    // 3. start_unix
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "pc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sock_path = "${dir.path()}/u.sock"
+        provide { Dispatch.None, std.Log.Null, std.sys.Signals.Test } {
+            provide { AutoTermSignals } {
+                pulse.new().start_unix(sock_path, opts)?
+            }
+        }
+    }
+
+    // 4. Ephemeral synthetic P-256 TLS 1.3 cert -> tls_server_from_pem, start_tls_on_signals, start_tls
+    let validity = tls.CertValidity {
+        not_before: std.time.parse_rfc3339("2025-01-01T00:00:00Z")?,
+        not_after: std.time.parse_rfc3339("2030-01-01T00:00:00Z")?,
+    }
+    let ca_key: [u8; 32] = [11u8; 32]
+    let leaf_key: [u8; 32] = [22u8; 32]
+    let ca_serial: [u8; 16] = [1u8; 16]
+    let leaf_serial: [u8; 16] = [2u8; 16]
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Pulse Test CA",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256("localhost", validity, ca_der.view_of(), ca_key, leaf_key, leaf_serial)?
+    let cert_pem = tls.cert_pem(leaf_der.view_of())
+    let key_pem = tls.p256_pkcs8_pem(leaf_key)?
+
+    provide {
+        Dispatch.None,
+        std.Log.Null,
+        LiveStream.None,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Signals.Test,
+    } {
+        provide { AutoTermSignals } {
+            let tls_srv1 = tls_server_from_pem(cert_pem.view_of(), key_pem.view_of())?
+            pulse.new().start_tls("127.0.0.1:0", move tls_srv1, false, 20u64)?
+        }
+
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer std.sys.SignalWatcher.close(move watcher)?
+        let tls_srv2 = tls_server_from_pem(cert_pem.view_of(), key_pem.view_of())?
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        pulse.new().start_tls_on_signals("127.0.0.1:0", move tls_srv2, watcher, false, 20u64)?
+    }
+}

@@ -304,9 +304,9 @@ priv fn context_new_inline(
     move p1: str,
     move param_names: Vec<str>,
     move params: MatchedParams,
-    path_override: str,
+    move path_override: str,
     move proxy_cfg: TrustedProxyConfig,
-    remote_ip: str = "127.0.0.1",
+    move remote_ip: str = "127.0.0.1",
 ) -> Context {
     Context {
         req: move req,
@@ -316,10 +316,10 @@ priv fn context_new_inline(
         inline_p1: move p1,
         param_names: move param_names,
         params: move params,
-        path_override: path_override.clone(),
+        path_override: move path_override,
         request_id: "",
         request_id_header: "X-Request-ID",
-        remote_ip: remote_ip.clone(),
+        remote_ip: move remote_ip,
         proxy_cfg: move proxy_cfg,
         meta: [],
     }

@@ -57,10 +57,10 @@ jobs:
       - name: Soundness, performance & style lint (blood lint)
         run: blood lint
 
-      - name: Dead-private & symbol reachability coverage gate (>= 80%)
+      - name: Dead-private & symbol reachability coverage gate (100%)
         run: |
           python3 scripts/coverage-gate.py \
-            --min-symbol-coverage 80.0 \
+            --min-symbol-coverage 100.0 \
             --max-dead-private 0 \
             --report coverage-report.json
 
