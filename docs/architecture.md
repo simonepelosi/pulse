@@ -105,11 +105,21 @@ At request time:
 - **Built-in middleware** execute directly by compact enum tag without allocating per-request closures.
 - **LIFO Unwind on Stack:** Executed post-handler steps (`RequestID`, `CORS`, `RateLimit` headers, `Secure`, `Hook.after`, `Logger`) are recorded in a stack-allocated `[ExecutedStep; 16]` array and unwound in reverse order via a view slice `executed[0..executed_len]` — ensuring response headers and structured logs apply consistently on both `2xx` responses and `4xx`/`5xx` errors.
 - **Lazy Request Inspection:** `req_path` and `req_remote_ip` are extracted only when `Logger` runs; `req_origin` is extracted only when `CORS` runs.
-- **Pre-Compiled Static Middleware Headers (`CompiledMiddleware`):** `Secure`, `CORS`, `RequestID`, and `RateLimit` pre-compile static CRLF header blocks and joined header lists once at registration (`register_mw`), injecting them via `response_with_prevalidated_headers` without per-request string joins or CRLF re-scans. `RequestID` seeds a single `[u8; 20]` stack SSO sequence generator once at registration (0 clock syscalls/req) and short-circuits `Context.set("request_id", ...)` to avoid allocating `Context.meta`.
-- **Side-Table Atomic State:** Because Blood's `match` copies enum payloads and `Atomic<u64>` is `@interior_mut` (non-copyable), mutable concurrent state (`req_id_counters`, `rate_tables`, `concurrency_slots`, `metrics_registries`) lives in side tables on `App`, referenced by `u32` index from pure config structs.
+- **Zero-Copy `MwSlot` / `MwStore` Pools:** Middleware configurations live in typed flat side-tables (`MwStore`) referenced by 8-byte `@derive(Copy)` `MwSlot` indices, eliminating per-request `Vec`/`str` copies in `before`/`after` loops.
+- **Single-Pass Header Prescan & LIFO Header Fusion:** Routes with >= 2 header-reading middlewares scan request headers once (`prescan_mw_headers`, `RF_PRESCAN_HDRS`). On response unwind, collision-free routes (`RF_DUP_HDR_MW == 0`) fuse pre-baked CRLF header blocks (`CORS`, `Secure`, `RequestID`, `RateLimit`) directly into `raw.headers` with zero O(H) rescans.
+- **Side-Table Affine State:** Mutable concurrent state (`req_id_counters`, `rate_tables`, `concurrency_counters`, `metrics_registries`, atomic circular-slab `cache_tables`, `health_states`) lives in side tables on `App` using `std.sync.Atomic` primitives, keeping `App` 100% affine and thread-safe.
 
-### Lock-Free `RateLimiter` & `Metrics` Design (`middleware/rate_limit.blood`, `middleware/metrics.blood`)
-Each `RateLimitTable` uses power-of-2 capacity open-addressed hash slots keyed with **SipHash-1-3** (`std.crypto.SipKey`, HashDoS-resistant) and bitmask indexing (`tag & mask`). Each bucket packs its token count (milli-tokens) and monotonic refill timestamp into a single `Atomic<u64>`, updated via lock-free compare-and-swap (`compare_exchange`) with bounded linear probing (`PROBE_LIMIT = 4`). `MetricsRegistry` similarly tracks request status classes, errors, in-flight concurrency, and a 10-bucket latency histogram purely with relaxed `Atomic<u64>` counters.
+### Lock-Free `RateLimiter`, Atomic Circular-Slab `ResponseCache` & Per-Route `Metrics`
+Each `RateLimitTable` uses power-of-2 capacity open-addressed hash slots keyed with **SipHash-1-3** (`std.crypto.SipKey`) and lock-free 64-bit CAS updates (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`), alongside a pluggable `RateLimitStore` service. `ResponseCacheTable` packs cached responses into a fixed-size 8-byte-aligned atomic circular slab (`slab_bytes`) with O(1) FIFO ring wrap eviction and zero unbounded heap growth. `MetricsRegistry` tracks global histograms and bounded lock-free per-route `(method, route_pattern)` series (`max_routes = 128`, `<unmatched>` 404 cap).
+
+---
+
+## 5. Pure-Blood Post-Quantum Cryptography (`crypto_mlkem.blood`, `crypto_mldsa.blood`)
+
+`pulse` defaults to **Post-Quantum Cryptography (`CryptoPolicy.PostQuantum`)** implemented 100% in safe Blood over `std.crypto` (Keccak `SHA3-256`/`SHA3-512`/`SHAKE128`/`SHAKE256`, `X25519`, `AES-256-GCM`, `HMAC-SHA-512`) with zero FFI and zero `std.Unsafe`:
+- **NIST FIPS 203 `ML-KEM-768` + Hybrid `X25519-MLKEM768`:** NTT/InvNTT modulo `q = 3329`, constant-time implicit rejection on decapsulation, strict 12-bit modulus checking, IETF hybrid wire layout (`1216`-byte `ek`, `1120`-byte `ct`), and `pq_seal_envelope` / `pq_open_envelope` (`AES-256-GCM`).
+- **NIST FIPS 204 `ML-DSA-65`:** NTT/InvNTT modulo `q = 8380417`, FIPS 204 context framing, canonical hint/norm verification, and default JWT algorithm (`JwtAlg.MLDSA65`, JWKS `kty: "AKP"`).
+- **256-bit Grover-Safe Symmetric Defaults:** `HS512` default HMAC JWT, 32-byte `AES-256-GCM` enforced for encrypted cookies/sessions, `HMAC-SHA-512` cookie MACs, and 256-bit CSPRNG session IDs / SHA3-256 CSRF tokens.
 
 ---
 

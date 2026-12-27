@@ -30,7 +30,7 @@ Add `pulse` (and `http`) to your Blood package using `blood pkg`:
 blood new my_api
 cd my_api
 blood pkg add http
-blood pkg add --url https://github.com/simonepelosi/pulse --tag v0.1.0-alpha.1 pulse
+blood pkg add --url https://github.com/simonepelosi/pulse --tag v0.2.0 pulse
 blood pkg lock
 ```
 
@@ -132,7 +132,8 @@ priv fn show_user(move c: pulse.Context) -> Result<pulse.Response, pulse.HttpErr
 ### Additional Context & Response Capabilities
 - **Typed parameters:** `c.param_as<T>()` & `c.query_as<T>()` via `FromParam` (`str`, `u8`..`u64`, `i32`/`i64`, `f64`, `bool`), plus `c.query_or`, `c.query_all`, `c.headers_all`.
 - **Request inspection:** `c.host()`, `c.scheme()`, `c.is_tls()`, `c.is_ajax()`, RFC 9110 `c.accepts(offers)`.
-- **Signed & encrypted cookies (`cookies.blood`):** `Response.with_signed_cookie` / `Context.signed_cookie` (HMAC-SHA256) and `Response.with_encrypted_cookie_random` / `Context.encrypted_cookie` (AES-GCM AEAD bound to cookie name).
+- **Post-Quantum Signed, Encrypted & Sealed Cookies (`cookies.blood`):** `Response.with_signed_cookie` / `Context.signed_cookie` (HMAC-SHA-512), `Response.with_encrypted_cookie_random` / `Context.encrypted_cookie` (AES-256-GCM 32-byte key required, AAD bound to cookie name), and asymmetric `Response.with_pq_sealed_cookie` / `Context.pq_sealed_cookie` (`X25519-MLKEM768 + AES-256-GCM`).
+- **Native Blood `html` Adapter (`html_renderer.blood`):** `c.html_doc(200u16, doc)`, `c.html_render(200u16, widget)`, and XSS-safe `html_page_document(title, body)`.
 - **Multipart uploads (`multipart.blood`):** `c.multipart_form(MultipartConfig.default())?` and `c.form_file("avatar")` (total RFC 7578 parser with field/file/size caps).
 - **Response builders:** `json`, `json_raw`, `json_pretty`, `text`, `html`, `blob`, `no_content`, `redirect`, `stream`, `attachment`, `inline_file`, `file`, `c.render(200u16, "home.html", data)` (via `pub shareable service Renderer`), and `Response.from_raw` / `into_raw`.
 - **Trusted proxies:** `app.set_trusted_proxy(TrustedProxyConfig.with_hops(1u64))` or `TrustedProxyConfig.with_trusted_ips(["10.0.0.1"])` for spoofing-resistant right-to-left `X-Forwarded-For` extraction.
