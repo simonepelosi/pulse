@@ -160,10 +160,10 @@ test "stateless AES-GCM cookie sessions and SessionData flash lifecycle" {
     let cfg = SessionConfig.with_key(key, 1800u64)
     let nonce: [u8; 12] = [0x11u8; 12]
 
-    // Generate CSPRNG session ID
+    // Generate CSPRNG 256-bit Post-Quantum session ID
     provide { std.sys.Random.Live } {
         let sid = generate_session_id()?
-        assert sid.len() == 32u64
+        assert sid.len() == 64u64
     }
 
     // Create, mutate, flash, regenerate ID

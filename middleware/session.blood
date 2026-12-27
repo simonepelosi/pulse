@@ -18,7 +18,7 @@ pub struct SessionConfig {
     pub http_only: bool = true
     pub secure: bool = true
     pub same_site: http.SameSite = http.SameSite.Lax
-    /// 16-byte (AES-128-GCM) or 32-byte (AES-256-GCM) key for stateless encrypted cookie sessions.
+    /// 32-byte (256-bit Grover-safe AES-256-GCM) key for stateless encrypted cookie sessions.
     pub secret_key: Vec<u8> = []
 }
 
@@ -134,10 +134,10 @@ pub fn SessionData.is_expired(s: SessionData, now_unix: i64) -> bool {
     s.expires_unix > 0 && now_unix > s.expires_unix
 }
 
-/// Generates a 128-bit CSPRNG hex session identifier (`needs { std.sys.Random }`).
+/// Generates a 256-bit (Grover-safe Post-Quantum) CSPRNG hex session identifier (`needs { std.sys.Random }`).
 pub fn generate_session_id() -> str needs { std.sys.Random } fails { HttpError } {
     let bytes = try {
-        std.sys.Random.bytes(16u64)?
+        std.sys.Random.bytes(32u64)?
     } catch {
         e => fail HttpError.internal_error("session ID generation failed: ${std.text.show(e)}"),
     }

@@ -270,7 +270,7 @@ test "coverage: middleware configs, standalone helpers, and run_with_timeout" {
     assert ka_val.validator is .Some(_)
 
     let jwt_def = JwtConfig.default()
-    assert jwt_def.alg is JwtAlg.HS256
+    assert jwt_def.alg is JwtAlg.MLDSA65
 
     provide { std.sys.Random.Live } {
         let rl_cfg = RateLimitConfig.default()

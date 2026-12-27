@@ -1,20 +1,23 @@
 namespace pulse
 
-/// Supported RFC 7519 JSON Web Token signature algorithms (pure Blood `std.crypto` + `tls`, zero FFI).
+/// Supported RFC 7519 / Post-Quantum JSON Web Token signature algorithms (pure Blood, zero FFI).
+/// `MLDSA65` (NIST FIPS 204) is the Post-Quantum default; `HS512` is the default symmetric HMAC.
 @derive(Copy, Eq, Show)
 pub enum JwtAlg {
-    HS256
-    HS384
+    MLDSA65
     HS512
+    HS384
+    HS256
     EdDSA
     ES256
 }
 
 priv fn JwtAlg.as_str(alg: JwtAlg) -> str {
     match alg {
-        .HS256 => "HS256",
-        .HS384 => "HS384",
+        .MLDSA65 => "ML-DSA-65",
         .HS512 => "HS512",
+        .HS384 => "HS384",
+        .HS256 => "HS256",
         .EdDSA => "EdDSA",
         .ES256 => "ES256",
     }
@@ -25,7 +28,8 @@ priv fn JwtAlg.as_str(alg: JwtAlg) -> str {
 pub struct JwtKeyEntry {
     pub kid: str
     pub alg: JwtAlg
-    /// HMAC secret (`HS*`), 32-byte Ed25519 public key (`EdDSA`), or 65-byte uncompressed P-256 point (`ES256`).
+    /// Verification key: 1952-byte `ML-DSA-65` public key (PQ default), HMAC secret (`HS*`),
+    /// 32-byte Ed25519 public key (`EdDSA`), or 65-byte uncompressed P-256 point (`ES256`).
     pub key: Vec<u8>
 }
 
@@ -43,10 +47,11 @@ pub struct JwtClaims {
 }
 
 /// Configuration for `JWT` authentication middleware (`401 Unauthorized` + `WWW-Authenticate: Bearer`).
+/// Defaults to Post-Quantum `JwtAlg.MLDSA65` (NIST FIPS 204).
 pub struct JwtConfig {
-    pub alg: JwtAlg = JwtAlg.HS256
-    /// HMAC shared secret bytes (for `HS256`/`HS384`/`HS512`), 32-byte Ed25519 public key (`EdDSA`),
-    /// or 65-byte uncompressed P-256 public key `0x04 || x || y` (`ES256`).
+    pub alg: JwtAlg = JwtAlg.MLDSA65
+    /// Verification key: 1952-byte `ML-DSA-65` public key (default PQ), HMAC shared secret bytes,
+    /// 32-byte Ed25519 public key (`EdDSA`), or 65-byte uncompressed P-256 point `0x04 || x || y` (`ES256`).
     pub secret: Vec<u8> = []
     /// Optional multi-key rotation set (e.g. parsed via `jwt_keys_from_jwks`) matched by JWT `kid` header.
     pub key_set: Vec<JwtKeyEntry> = []
@@ -62,13 +67,22 @@ pub struct JwtConfig {
     pub skipper: Option<fn(Context) -> bool> = .None
 }
 
-/// Default `JwtConfig` (`HS256`, `Authorization: Bearer`, fails closed until `secret` or `key_set` is provided).
+/// Default `JwtConfig` (Post-Quantum `ML-DSA-65`, `Authorization: Bearer`, fails closed until key is set).
 pub fn JwtConfig.default() -> JwtConfig {
     JwtConfig {}
 }
 
-/// Builds a `JwtConfig` verifying HMAC (`HS256`/`HS384`/`HS512`) tokens with `secret`.
-pub fn JwtConfig.hmac(secret: [u8], alg: JwtAlg = JwtAlg.HS256) -> JwtConfig {
+/// Builds a Post-Quantum `JwtConfig` verifying NIST FIPS 204 `ML-DSA-65` tokens with a 1952-byte `public_key`.
+pub fn JwtConfig.mldsa65(public_key: [u8]) -> JwtConfig {
+    let key = Vec.with_capacity<u8>(public_key.len())
+    for b in public_key {
+        key.push(b)
+    }
+    JwtConfig { alg: JwtAlg.MLDSA65, secret: move key }
+}
+
+/// Builds a `JwtConfig` verifying HMAC (`HS512` PQ-safe default, or `HS384`/`HS256`) tokens with `secret`.
+pub fn JwtConfig.hmac(secret: [u8], alg: JwtAlg = JwtAlg.HS512) -> JwtConfig {
     let key = Vec.with_capacity<u8>(secret.len())
     for b in secret {
         key.push(b)
@@ -277,15 +291,36 @@ pub fn jwt_keys_from_jwks(jwks_json: str) -> Vec<JwtKeyEntry> fails { HttpError 
                     }
                 }
             }
+        } else if kty == "AKP" {
+            let alg_s = match k.get("alg") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if alg_s == "ML-DSA-65" {
+                if k.get("pub") is .Some(pn) {
+                    if pn.as_str() is .Some(pb64) {
+                        if (try std.enc.base64_decode_vec(pb64, std.enc.Base64.UrlNoPad)) is .Ok(raw_pk) {
+                            if raw_pk.len() == MLDSA65_PK_LEN {
+                                out.push(JwtKeyEntry { kid: move kid, alg: JwtAlg.MLDSA65, key: move raw_pk })
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     out
 }
 
 /// Signs a JSON claims payload into a compact RFC 7519 JWT string (`header.payload.signature`).
-/// For `EdDSA` and `ES256`, `key` must be a 32-byte private seed/scalar.
+/// For `MLDSA65` (PQ default), `key` is a 4032-byte FIPS 204 secret key; for `EdDSA`/`ES256`, 32-byte seed/scalar.
 pub fn jwt_sign(alg: JwtAlg, key: [u8], claims_json: str) -> str fails { HttpError } {
     jwt_sign_with_kid(alg, key, "", claims_json)?
+}
+
+/// Signs a JSON claims payload into a compact Post-Quantum `ML-DSA-65` JWT (`alg: "ML-DSA-65"`).
+pub fn jwt_sign_pq(sk: [u8], claims_json: str, kid: str = "") -> str fails { HttpError } {
+    jwt_sign_with_kid(JwtAlg.MLDSA65, sk, kid, claims_json)?
 }
 
 /// Signs a JSON claims payload into a compact RFC 7519 JWT with an optional `kid` header for key rotation.
@@ -315,6 +350,10 @@ pub fn jwt_sign_with_kid(
     let si_bytes: [u8] = signing_input
 
     let sig_b64 = match alg {
+        .MLDSA65 => {
+            let sig = mldsa65_sign_deterministic(key, si_bytes, b"")?
+            std.enc.base64_str(sig.view_of(), std.enc.Base64.UrlNoPad)
+        },
         .HS256 => {
             let mac = std.crypto.HmacSha256.new(key)
             mac.update(si_bytes)
@@ -372,6 +411,7 @@ priv fn verify_jwt_signature(alg: JwtAlg, key: [u8], signing_input: [u8], sig: [
         return false
     }
     match alg {
+        .MLDSA65 => mldsa65_verify(key, signing_input, sig, b""),
         .HS256 => {
             let mac = std.crypto.HmacSha256.new(key)
             mac.update(signing_input)
