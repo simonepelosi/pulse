@@ -132,6 +132,7 @@ pub enum Middleware {
     ConcurrencyLimit(ConcurrencyLimitConfig)
     Metrics(MetricsConfig)
     ResponseCache(CacheConfig)
+    Trace(TraceConfig)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
 }
@@ -158,6 +159,7 @@ priv enum MwSlot {
     ConcurrencyLimit(CompiledConcurrencyLimit)
     Metrics(u32)
     ResponseCache(u32)
+    Trace(u32)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
 }
@@ -182,6 +184,7 @@ priv struct MwStore {
     body_dumps: Vec<BodyDumpConfig>
     metrics: Vec<CompiledMetrics>
     caches: Vec<CompiledCache>
+    traces: Vec<CompiledTrace>
 }
 
 priv fn mw_store_new() -> MwStore {
@@ -204,6 +207,7 @@ priv fn mw_store_new() -> MwStore {
         body_dumps: [],
         metrics: [],
         caches: [],
+        traces: [],
     }
 }
 
@@ -467,6 +471,7 @@ priv struct PipelineBeforeState {
     custom_steps: [PureStep; 16]
     custom_len: u64
     has_hook_after: bool
+    needs_route_pattern: bool
     active_timeout: Option<TimeoutConfig>
     timeout_start_ns: u64
     req_method: http.Method
@@ -476,6 +481,7 @@ priv struct PipelineBeforeState {
     req_if_none_match: Option<str>
     csrf_minted: Option<str>
     cache_key: Option<str>
+    trace_ctx: Option<TraceContext>
     dump_req_body: Vec<u8>
     early_result: Option<Result<Response, HttpError>>
 }
@@ -503,6 +509,7 @@ priv fn run_before_phase(
     }
     let csrf_minted: Option<str> = .None
     let cache_key: Option<str> = .None
+    let trace_ctx: Option<TraceContext> = .None
     let dump_req_body: Vec<u8> = []
 
     let executed: [ExecutedStep; 16] = [empty_executed_step(); 16]
@@ -510,6 +517,7 @@ priv fn run_before_phase(
     let custom_steps: [PureStep; 16] = [PureStep.Empty; 16]
     let custom_len: u64 = 0u64
     let has_hook_after = false
+    let needs_route_pattern = false
     let active_timeout: Option<TimeoutConfig> = .None
     let timeout_start_ns: u64 = 0u64
     let early_result: Option<Result<Response, HttpError>> = .None
@@ -773,6 +781,7 @@ priv fn run_before_phase(
             .Metrics(idx) => {
                 let mi = idx.to_u64()
                 if !should_skip(store.metrics[mi].cfg.skipper, c) {
+                    needs_route_pattern = true
                     let started = metrics_begin(metrics_registries, store.metrics[mi].reg_idx)
                     if executed_len < MAX_EXECUTED_STEPS {
                         executed[executed_len] = ExecutedStep {
@@ -795,6 +804,23 @@ priv fn run_before_phase(
                     }
                     if ck is .Some(k) {
                         cache_key = .Some(move k)
+                        if executed_len < MAX_EXECUTED_STEPS {
+                            executed[executed_len] = ExecutedStep {
+                                mw_id: mid_u32,
+                                start_ns: 0u64,
+                                rate_decision: .None,
+                                compress_enc: ContentEncoding.Identity,
+                            }
+                            executed_len += 1u64
+                        }
+                    }
+                }
+            },
+            .Trace(idx) => {
+                let ti = idx.to_u64()
+                if !should_skip(store.traces[ti].cfg.skipper, c) {
+                    if trace_before_compiled(store.traces[ti], req_id_counters, mut c) is .Some(tc) {
+                        trace_ctx = .Some(move tc)
                         if executed_len < MAX_EXECUTED_STEPS {
                             executed[executed_len] = ExecutedStep {
                                 mw_id: mid_u32,
@@ -847,6 +873,7 @@ priv fn run_before_phase(
         custom_steps,
         custom_len,
         has_hook_after,
+        needs_route_pattern,
         active_timeout: move active_timeout,
         timeout_start_ns,
         req_method,
@@ -856,6 +883,7 @@ priv fn run_before_phase(
         req_if_none_match: move req_if_none_match,
         csrf_minted: move csrf_minted,
         cache_key: move cache_key,
+        trace_ctx: move trace_ctx,
         dump_req_body: move dump_req_body,
         early_result: move early_result,
     }
@@ -873,20 +901,23 @@ priv fn run_terminal_pure_or_dispatch(
     custom_steps: [PureStep; 16],
     custom_len: u64,
     has_hook_after: bool,
+    needs_route_pattern: bool,
     move c: Context,
     slot: Option<HandlerSlot>,
     openapi_cache: Option<OpenApiCache>,
     static_bundles: [StaticAssetBundle],
     metrics_registries: [MetricsRegistry],
+    health_states: [HealthState],
     not_found_allow: u16,
     is_405: bool,
     not_found_handler: Option<fn(move Context) -> Response>,
     method_not_allowed_handler: Option<fn(move Context, move str) -> Response>,
 ) -> (TerminalMeta, Result<Response, HttpError>) needs { Dispatch } {
+    let want_pat = has_hook_after || needs_route_pattern
     if slot is .Some(.StaticAsset { kind }) {
         let meta = TerminalMeta {
             route_id: c.route_id(),
-            route_pattern: if has_hook_after { c.route_pattern().to_owned() } else { "" },
+            route_pattern: if want_pat { c.route_pattern().to_owned() } else { "" },
             request_id: c.request_id_cloned(),
             request_id_header: c.request_id_header_cloned(),
             req_path: if has_hook_after { c.path() } else { "" },
@@ -896,7 +927,7 @@ priv fn run_terminal_pure_or_dispatch(
     if slot is .Some(.StaticBundle { bundle_idx }) {
         let meta = TerminalMeta {
             route_id: c.route_id(),
-            route_pattern: if has_hook_after { c.route_pattern().to_owned() } else { "" },
+            route_pattern: if want_pat { c.route_pattern().to_owned() } else { "" },
             request_id: c.request_id_cloned(),
             request_id_header: c.request_id_header_cloned(),
             req_path: c.path(),
@@ -913,7 +944,7 @@ priv fn run_terminal_pure_or_dispatch(
     if slot is .Some(.MetricsAsset { reg_idx }) {
         let meta = TerminalMeta {
             route_id: c.route_id(),
-            route_pattern: if has_hook_after { c.route_pattern().to_owned() } else { "" },
+            route_pattern: if want_pat { c.route_pattern().to_owned() } else { "" },
             request_id: c.request_id_cloned(),
             request_id_header: c.request_id_header_cloned(),
             req_path: c.path(),
@@ -929,11 +960,31 @@ priv fn run_terminal_pure_or_dispatch(
         }
         return (move meta, move res)
     }
+    if slot is .Some(.HealthAsset { state_idx, is_ready }) {
+        let meta = TerminalMeta {
+            route_id: c.route_id(),
+            route_pattern: if want_pat { c.route_pattern().to_owned() } else { "" },
+            request_id: c.request_id_cloned(),
+            request_id_header: c.request_id_header_cloned(),
+            req_path: c.path(),
+        }
+        let sidx = state_idx.to_u64()
+        let res: Result<Response, HttpError> = if sidx < health_states.len() {
+            if is_ready {
+                .Ok(health_states[sidx].readiness_response())
+            } else {
+                .Ok(health_states[sidx].liveness_response())
+            }
+        } else {
+            .Err(HttpError.not_found("health state not mounted"))
+        }
+        return (move meta, move res)
+    }
 
     if custom_len > 0u64 {
         let term = match slot {
             .Some(.Pure { run }) => PureTerminal.Handler(run),
-            .Some(.Service { .. }) | .Some(.StaticAsset { .. }) | .Some(.StaticBundle { .. }) | .Some(.MetricsAsset { .. }) => {
+            .Some(.Service { .. }) | .Some(.StaticAsset { .. }) | .Some(.StaticBundle { .. }) | .Some(.MetricsAsset { .. }) | .Some(.HealthAsset { .. }) => {
                 let meta = TerminalMeta {
                     route_id: c.route_id(),
                     route_pattern: c.route_pattern().to_owned(),
@@ -955,7 +1006,7 @@ priv fn run_terminal_pure_or_dispatch(
         let next = Next.from_steps(custom_steps, custom_len, term)
         let rid = c.request_id_cloned()
         let rid_hdr = c.request_id_header_cloned()
-        let rpat = if has_hook_after { c.route_pattern().to_owned() } else { "" }
+        let rpat = if want_pat { c.route_pattern().to_owned() } else { "" }
         let rpath = c.path()
         let route_id = c.route_id()
         let res = next.call(move c)
@@ -967,7 +1018,7 @@ priv fn run_terminal_pure_or_dispatch(
         .Some(.Pure { run }) => {
             let rid = c.request_id_cloned()
             let rid_hdr = c.request_id_header_cloned()
-            let rpat = if has_hook_after { c.route_pattern().to_owned() } else { "" }
+            let rpat = if want_pat { c.route_pattern().to_owned() } else { "" }
             let rpath = if has_hook_after { c.path() } else { "" }
             let route_id = c.route_id()
             let res = run(move c)
@@ -979,7 +1030,7 @@ priv fn run_terminal_pure_or_dispatch(
             let is_err = res is .Err(_)
             let meta = TerminalMeta {
                 route_id: c.route_id(),
-                route_pattern: if has_hook_after || is_err { c.route_pattern().to_owned() } else { "" },
+                route_pattern: if want_pat || is_err { c.route_pattern().to_owned() } else { "" },
                 request_id: c.request_id_cloned(),
                 request_id_header: c.request_id_header_cloned(),
                 req_path: if has_hook_after || is_err { c.path() } else { "" },
@@ -996,7 +1047,7 @@ priv fn run_terminal_pure_or_dispatch(
             }
             (move meta, serve_openapi_asset(openapi_cache, kind))
         },
-        .Some(.StaticBundle { .. }) | .Some(.MetricsAsset { .. }) => {
+        .Some(.StaticBundle { .. }) | .Some(.MetricsAsset { .. }) | .Some(.HealthAsset { .. }) => {
             let meta = TerminalMeta {
                 route_id: c.route_id(),
                 route_pattern: "",
@@ -1045,6 +1096,7 @@ priv fn finalize_response_and_unwind(
     req_if_none_match: Option<str>,
     csrf_minted: Option<str>,
     cache_key: Option<str>,
+    trace_ctx: Option<TraceContext>,
     dump_req_body: Vec<u8>,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
@@ -1118,13 +1170,21 @@ priv fn finalize_response_and_unwind(
                 concurrency_release(comp, concurrency_counters)
             },
             .Metrics(idx) => {
-                metrics_record(metrics_registries, store.metrics[idx.to_u64()].reg_idx, step.start_ns, resp.status(), !error_code.is_empty())
+                metrics_record(metrics_registries, store.metrics[idx.to_u64()].reg_idx, req_method, rpat, step.start_ns, resp.status(), !error_code.is_empty())
             },
             .ResponseCache(idx) => {
                 fast_hdrs = false
                 resp = cache_after_compiled(store.caches[idx.to_u64()], cache_tables, cache_key, move resp)
             },
+            .Trace(idx) => {
+                fast_hdrs = false
+                resp = trace_after_compiled(store.traces[idx.to_u64()], trace_ctx, move resp)
+            },
             .Logger(idx) => {
+                let tid = match trace_ctx {
+                    .Some(tc) => tc.trace_id.clone(),
+                    .None => "",
+                }
                 logger_finish(
                     store.loggers[idx.to_u64()],
                     req_method,
@@ -1134,6 +1194,7 @@ priv fn finalize_response_and_unwind(
                     step.start_ns,
                     resp.status(),
                     error_code,
+                    tid,
                 )
             },
             .Hook(hk) => {
@@ -1168,6 +1229,7 @@ priv fn execute_pipeline(
     metrics_registries: [MetricsRegistry],
     cache_tables: [ResponseCacheTable],
     static_bundles: [StaticAssetBundle],
+    health_states: [HealthState],
     chain: [u32],
     route_flags: u8,
     move c: Context,
@@ -1185,7 +1247,7 @@ priv fn execute_pipeline(
         .Some(early) => {
             let m = TerminalMeta {
                 route_id: st.ctx.route_id(),
-                route_pattern: if st.has_hook_after { st.ctx.route_pattern().to_owned() } else { "" },
+                route_pattern: if st.has_hook_after || st.needs_route_pattern { st.ctx.route_pattern().to_owned() } else { "" },
                 request_id: st.ctx.request_id_cloned(),
                 request_id_header: st.ctx.request_id_header_cloned(),
                 req_path: st.ctx.path(),
@@ -1197,11 +1259,13 @@ priv fn execute_pipeline(
                 st.custom_steps,
                 st.custom_len,
                 st.has_hook_after,
+                st.needs_route_pattern,
                 move st.ctx,
                 slot,
                 openapi_cache,
                 static_bundles,
                 metrics_registries,
+                health_states,
                 not_found_allow,
                 is_405,
                 not_found_handler,
@@ -1234,6 +1298,7 @@ priv fn execute_pipeline(
         st.req_if_none_match,
         st.csrf_minted,
         st.cache_key,
+        st.trace_ctx,
         st.dump_req_body,
         error_handler,
         debug,
@@ -1270,6 +1335,7 @@ priv fn execute_pipeline_tasks(
     metrics_registries: [MetricsRegistry],
     cache_tables: [ResponseCacheTable],
     static_bundles: [StaticAssetBundle],
+    health_states: [HealthState],
     chain: [u32],
     route_flags: u8,
     move c: Context,
@@ -1289,6 +1355,7 @@ priv fn execute_pipeline_tasks(
         custom_steps,
         custom_len,
         has_hook_after,
+        needs_route_pattern,
         active_timeout,
         timeout_start_ns,
         req_method,
@@ -1298,6 +1365,7 @@ priv fn execute_pipeline_tasks(
         req_if_none_match,
         csrf_minted,
         cache_key,
+        trace_ctx,
         dump_req_body,
         early_result,
     } = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, cache_tables, chain, route_flags, move c)
@@ -1306,7 +1374,7 @@ priv fn execute_pipeline_tasks(
         .Some(early) => {
             let m = TerminalMeta {
                 route_id: base_ctx.route_id(),
-                route_pattern: if has_hook_after { base_ctx.route_pattern().to_owned() } else { "" },
+                route_pattern: if has_hook_after || needs_route_pattern { base_ctx.route_pattern().to_owned() } else { "" },
                 request_id: base_ctx.request_id_cloned(),
                 request_id_header: base_ctx.request_id_header_cloned(),
                 req_path: base_ctx.path(),
@@ -1351,11 +1419,13 @@ priv fn execute_pipeline_tasks(
                                 custom_steps,
                                 custom_len,
                                 has_hook_after,
+                                needs_route_pattern,
                                 move base_ctx,
                                 slot,
                                 openapi_cache,
                                 static_bundles,
                                 metrics_registries,
+                                health_states,
                                 not_found_allow,
                                 is_405,
                                 not_found_handler,
@@ -1375,11 +1445,13 @@ priv fn execute_pipeline_tasks(
                 custom_steps,
                 custom_len,
                 has_hook_after,
+                needs_route_pattern,
                 move base_ctx,
                 slot,
                 openapi_cache,
                 static_bundles,
                 metrics_registries,
+                health_states,
                 not_found_allow,
                 is_405,
                 not_found_handler,
@@ -1403,6 +1475,7 @@ priv fn execute_pipeline_tasks(
         req_if_none_match,
         csrf_minted,
         cache_key,
+        trace_ctx,
         dump_req_body,
         error_handler,
         debug,

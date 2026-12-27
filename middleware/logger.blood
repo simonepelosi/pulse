@@ -10,6 +10,7 @@ pub struct LogEntry {
     pub request_id: str
     pub remote_ip: str
     pub error_code: str
+    pub trace_id: str = ""
 }
 
 /// Configuration for low-overhead structured `Logger` middleware.
@@ -30,7 +31,7 @@ pub fn LoggerConfig.default() -> LoggerConfig {
 
 /// Emits a `LogEntry` to Blood's native `std.Log` service with zero-allocation borrowed fields.
 pub fn emit_log_entry(entry: LogEntry, target: str = "pulse.http") needs { std.Log } {
-    let fields: [std.log.Field; 7] = [
+    let fields: [std.log.Field; 8] = [
         std.log.Field.Str("method", entry.method),
         std.log.Field.Str("path", entry.path),
         std.log.Field.Uint("status", entry.status.to_u64()),
@@ -38,6 +39,7 @@ pub fn emit_log_entry(entry: LogEntry, target: str = "pulse.http") needs { std.L
         std.log.Field.Str("request_id", entry.request_id),
         std.log.Field.Str("remote_ip", entry.remote_ip),
         std.log.Field.Str("error_code", entry.error_code),
+        std.log.Field.Str("trace_id", entry.trace_id),
     ]
     let level = if entry.status >= 500u16 {
         std.log.Level.Error
@@ -59,6 +61,7 @@ pub fn logger_finish(
     start_ns: u64,
     status: u16,
     error_code: str,
+    trace_id: str = "",
 ) needs { std.Log } {
     let now = std.perf.now_ns()
     let latency = if now >= start_ns { now - start_ns } else { 0u64 }
@@ -70,6 +73,7 @@ pub fn logger_finish(
         request_id: request_id.clone(),
         remote_ip: remote_ip.clone(),
         error_code: error_code.clone(),
+        trace_id: trace_id.clone(),
     }
     if cfg.emit_std_log {
         emit_log_entry(entry, cfg.target)

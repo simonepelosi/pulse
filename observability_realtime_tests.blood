@@ -1,0 +1,292 @@
+namespace pulse
+
+priv fn obs_user_handler(move c: Context) -> Result<Response, HttpError> {
+    let id = c.param("id") ?? ""
+    .Ok(Response.text(200u16, "user:$id"))
+}
+
+priv fn obs_trace_echo_handler(move c: Context) -> Result<Response, HttpError> {
+    let tid = c.get("trace_id") ?? ""
+    let sid = c.get("span_id") ?? ""
+    let tp = c.get("traceparent") ?? ""
+    .Ok(Response.text(200u16, "$tid|$sid|$tp"))
+}
+
+priv fn obs_redirect_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Ok(Response.redirect(302u16, "/other"))
+}
+
+priv fn obs_err_handler(move _c: Context) -> Result<Response, HttpError> {
+    .Err(HttpError.internal_error("boom"))
+}
+
+priv fn probe_db_up() -> HealthCheckItem {
+    HealthCheckItem.up("db", "connected")
+}
+
+priv fn probe_cache_degraded() -> HealthCheckItem {
+    HealthCheckItem.degraded("cache", "high latency")
+}
+
+priv fn probe_queue_down() -> HealthCheckItem {
+    HealthCheckItem.down("queue", "disconnected")
+}
+
+priv fn trace_log_sink(_entry: LogEntry) {}
+
+test "metrics per-route labeled Prometheus counters latency sums and cardinality cap" {
+    let reg = MetricsRegistry.new("api", 2u64)
+    reg.record_route(http.Method.Get, "/users/:id", 200u16, 1_500_000u64)
+    reg.record_route(http.Method.Get, "/users/:id", 302u16, 500_000u64)
+    reg.record_route(http.Method.Get, "/users/:id", 404u16, 250_000u64)
+    reg.record_route(http.Method.Get, "/users/:id", 500u16, 750_000u64)
+    reg.record_route(http.Method.Post, "/weird\"\\path\n", 201u16, 100_000u64)
+    // Third distinct route exceeds max_routes=2 cap safely without panic or OOM
+    reg.record_route(http.Method.Delete, "/overflow", 200u16, 50_000u64)
+
+    let prom = reg.render_prometheus()
+    assert prom.contains("api_http_requests_by_route_total{method=\"GET\",route=\"/users/:id\",status_class=\"2xx\"} 1")
+    assert prom.contains("api_http_requests_by_route_total{method=\"GET\",route=\"/users/:id\",status_class=\"3xx\"} 1")
+    assert prom.contains("api_http_requests_by_route_total{method=\"GET\",route=\"/users/:id\",status_class=\"4xx\"} 1")
+    assert prom.contains("api_http_requests_by_route_total{method=\"GET\",route=\"/users/:id\",status_class=\"5xx\"} 1")
+    assert prom.contains("api_http_route_duration_seconds_sum{method=\"GET\",route=\"/users/:id\"} 0.003000")
+    assert prom.contains("route=\"/weird\\\"\\\\path\\n\"")
+    assert !prom.contains("/overflow")
+
+    // End-to-end App.use_metrics + mount_metrics uses route pattern (never raw param value)
+    let app = App.new()
+    let _ = app.use_metrics(MetricsConfig.default())
+    let _ = app.get("/users/:id", obs_user_handler)?
+    let _ = app.get("/redir", obs_redirect_handler)?
+    let _ = app.get("/boom", obs_err_handler)?
+    app.mount_metrics("/metrics")?
+    let ta = test_app(move app)
+
+    assert ta.send(TestRequest.get("/users/42"))?.status() == 200u16
+    assert ta.send(TestRequest.get("/users/99"))?.status() == 200u16
+    assert ta.send(TestRequest.get("/redir"))?.status() == 302u16
+    assert ta.send(TestRequest.get("/boom"))?.status() == 500u16
+    assert ta.send(TestRequest.get("/missing-random-url"))?.status() == 404u16
+
+    let m = ta.send(TestRequest.get("/metrics"))?
+    assert m.status() == 200u16
+    let body = m.text()?
+    assert body.contains("pulse_http_requests_by_route_total{method=\"GET\",route=\"/users/:id\",status_class=\"2xx\"} 2")
+    assert body.contains("pulse_http_requests_by_route_total{method=\"GET\",route=\"<unmatched>\",status_class=\"4xx\"} 1")
+    assert !body.contains("/users/42")
+    assert !body.contains("/missing-random-url")
+}
+
+test "W3C traceparent parsing propagation root generation and Logger correlation" {
+    let valid_in = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let parsed = parse_traceparent(valid_in)
+    assert parsed is .Some(_)
+    if parsed is .Some(tc) {
+        assert tc.version == 0u8
+        assert tc.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert tc.span_id == "00f067aa0ba902b7"
+        assert tc.flags == 1u8
+        assert format_traceparent(tc) == valid_in
+    }
+
+    // Uppercase hex normalizes cleanly
+    let upper = parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-00")
+    assert upper is .Some(_)
+
+    // Invalid headers rejected per W3C Trace Context spec
+    assert parse_traceparent("short") is .None
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .None
+
+    // App.use_trace + Logger integration
+    let app = App.new()
+    let _ = app.use_trace(TraceConfig.default())
+    let _ = app.use_logger(LoggerConfig { on_log: .Some(trace_log_sink), emit_std_log: true, ..LoggerConfig.default() })
+    let _ = app.get("/trace", obs_trace_echo_handler)?
+    let ta = test_app(move app)
+
+    // Propagates incoming trace_id with fresh child span_id and echoes tracestate
+    let r1 = ta.send(
+        TestRequest.get("/trace")
+            .header("traceparent", valid_in)
+            .header("tracestate", "vendor=abc"),
+    )?
+    assert r1.status() == 200u16
+    let tp1 = r1.header("traceparent") ?? ""
+    assert tp1.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+    assert tp1 != valid_in
+    assert tp1.ends_with("-01")
+    assert r1.header("tracestate") == .Some("vendor=abc")
+    let body1 = r1.text()?
+    assert body1.starts_with("4bf92f3577b34da6a3ce929d0e0e4736|")
+    assert body1.ends_with("|$tp1")
+
+    // Generates root traceparent when absent
+    let r2 = ta.send(TestRequest.get("/trace"))?
+    assert r2.status() == 200u16
+    let tp2 = r2.header("traceparent") ?? ""
+    assert parse_traceparent(tp2) is .Some(_)
+
+    // Disabled auto-generation and response echo options
+    let app2 = App.new()
+    let _ = app2.use_trace(TraceConfig { generate_if_missing: false, echo_response_header: false, ..TraceConfig.default() })
+    let _ = app2.get("/trace", obs_trace_echo_handler)?
+    let ta2 = test_app(move app2)
+    let r3 = ta2.send(TestRequest.get("/trace"))?
+    assert r3.header("traceparent") == .None
+    assert r3.text()? == "||"
+    let r4 = ta2.send(TestRequest.get("/trace").header("traceparent", valid_in))?
+    assert r4.header("traceparent") == .None
+    assert r4.text()?.starts_with("4bf92f3577b34da6a3ce929d0e0e4736|")
+}
+
+test "health liveness readiness probes drain mode and HealthCheck service" {
+    assert HealthStatus.Up.as_str() == "up"
+    assert HealthStatus.Degraded.as_str() == "degraded"
+    assert HealthStatus.Down.as_str() == "down"
+
+    provide { HealthCheck.Ok } {
+        let item = HealthCheck.check()
+        assert item.status == "up"
+        assert item.name == "default"
+    }
+
+    // Healthy -> degraded -> down probe aggregation
+    let hs_deg = HealthState.new()
+    hs_deg.add_probe(probe_db_up)
+    hs_deg.add_probe(probe_cache_degraded)
+    let deg_rep = hs_deg.readiness_report()
+    assert deg_rep.status == "degraded"
+    assert deg_rep.checks.len() == 2u64
+    assert hs_deg.readiness_response().status() == 200u16
+
+    let hs_down = HealthState.new()
+    hs_down.add_probe(probe_db_up)
+    hs_down.add_probe(probe_queue_down)
+    assert hs_down.readiness_report().status == "down"
+    assert hs_down.readiness_response().status() == 503u16
+
+    // Mounted on App (zero-mw fast path) + atomic drain toggle
+    let hs = HealthState.new()
+    hs.add_probe(probe_db_up)
+    let app = App.new()
+    let hidx = app.mount_health("/healthz", "/readyz", move hs)?
+    assert !app.is_health_draining(hidx)
+    assert !app.is_health_draining(99u32)
+
+    let ta = test_app(move app)
+    let live1 = ta.send(TestRequest.get("/healthz"))?
+    assert live1.status() == 200u16
+    assert live1.header("Cache-Control") == .Some("no-store")
+    let live_rep = live1.json<HealthReport>()?
+    assert live_rep.status == "up"
+    assert !live_rep.draining
+
+    let ready1 = ta.send(TestRequest.get("/readyz"))?
+    assert ready1.status() == 200u16
+    let ready_rep1 = ready1.json<HealthReport>()?
+    assert ready_rep1.status == "up"
+    assert ready_rep1.checks.len() == 1u64
+
+    // Trigger graceful drain: /healthz stays 200 while /readyz flips to 503 immediately
+    ta.app.set_health_draining(hidx, true)
+    assert ta.app.is_health_draining(hidx)
+    let live2 = ta.send(TestRequest.get("/healthz"))?
+    assert live2.status() == 200u16
+    assert live2.json<HealthReport>()?.draining
+    let ready2 = ta.send(TestRequest.get("/readyz"))?
+    assert ready2.status() == 503u16
+    let ready_rep2 = ready2.json<HealthReport>()?
+    assert ready_rep2.status == "down"
+    assert ready_rep2.draining
+
+    // Mounted with middleware active (pipeline HealthAsset path)
+    let app_mw = App.new()
+    let _ = app_mw.use_request_id()
+    let _ = app_mw.mount_health("/live", "/ready")?
+    let ta_mw = test_app(move app_mw)
+    let mw_live = ta_mw.send(TestRequest.get("/live"))?
+    assert mw_live.status() == 200u16
+    assert mw_live.header("X-Request-ID") is .Some(_)
+    let mw_ready = ta_mw.send(TestRequest.get("/ready"))?
+    assert mw_ready.status() == 200u16
+}
+
+test "realtime SseBroker pub-sub Last-Event-ID replay and WsHub RFC 6455 broadcast" {
+    // SseBroker pub-sub, bounded history ring, replay_since, drain, chunk & response formatting
+    let broker = SseBroker.new(2u64)
+    broker.subscribe("news", "c1")
+    broker.subscribe("news", "c1") // idempotent
+    broker.subscribe("news", "c2")
+    assert broker.subscriber_count("news") == 2u64
+    assert broker.subscriber_count("missing") == 0u64
+
+    let id1 = broker.publish("news", "update", "m1")
+    let id2 = broker.publish("news", "update", "m2")
+    let id3 = broker.publish("news", "alert", "m3")
+    assert id1 == 1u64 && id2 == 2u64 && id3 == 3u64
+
+    // Ring cap 2 retains id2 and id3; replay_since(1) returns both
+    let replay = broker.replay_since("news", 1u64)
+    assert replay.len() == 2u64
+    assert replay[0].id == 2u64 && replay[1].id == 3u64
+    assert broker.replay_since("missing", 0u64).is_empty()
+
+    let c1_msgs = broker.drain_client("c1")
+    assert c1_msgs.len() == 3u64
+    assert broker.drain_client("c1").is_empty()
+    assert broker.drain_client("unknown").is_empty()
+
+    let chunk = sse_format_chunk(replay.view_of())
+    let chunk_s = chunk.to_str()?
+    assert chunk_s.contains("id: 2\nevent: update\ndata: m2\n\n")
+    assert chunk_s.contains("id: 3\nevent: alert\ndata: m3\n\n")
+    assert sse_heartbeat_bytes().to_str()? == ": keepalive\n\n"
+
+    let sse_resp = SseBroker.to_response(replay.view_of())
+    assert sse_resp.status() == 200u16
+
+    broker.unsubscribe("news", "c1")
+    assert broker.subscriber_count("news") == 1u64
+    broker.unsubscribe_all("c2")
+    assert broker.subscriber_count("news") == 0u64
+
+    // WsHub room membership & single-encode RFC 6455 broadcast
+    let hub = WsHub.new()
+    hub.join("chat", "u1")
+    hub.join("chat", "u1") // idempotent
+    hub.join("chat", "u2")
+    hub.join("alerts", "u2")
+    assert hub.room_count("chat") == 2u64
+    assert hub.room_count("empty") == 0u64
+    assert hub.members("chat").len() == 2u64
+    assert hub.members("empty").is_empty()
+    assert hub.rooms().len() == 2u64
+
+    let text_deliveries = hub.broadcast_text("chat", "hello ws", "u1")
+    assert text_deliveries.len() == 1u64
+    assert text_deliveries[0].client_id == "u2"
+    let dec_t = http.ws_decode_frame(text_deliveries[0].frame.view_of(), 4096u64)
+    assert dec_t is http.WsDecoded.Frame { .. }
+
+    let bin_deliveries = hub.broadcast_binary("chat", [0xDEu8, 0xADu8])
+    assert bin_deliveries.len() == 2u64
+    assert hub.broadcast_binary("missing", [1u8]).is_empty()
+
+    let ping_f = WsHub.encode_ping_frame(b"hb")
+    let pong_f = WsHub.encode_pong_frame(b"hb")
+    let close_f = WsHub.encode_close_frame(1000u16, "bye")
+    assert http.ws_decode_frame(ping_f.view_of(), 1024u64) is http.WsDecoded.Frame { .. }
+    assert http.ws_decode_frame(pong_f.view_of(), 1024u64) is http.WsDecoded.Frame { .. }
+    assert http.ws_decode_frame(close_f.view_of(), 1024u64) is http.WsDecoded.Frame { .. }
+
+    hub.leave("chat", "u1")
+    assert hub.room_count("chat") == 1u64
+    hub.leave("missing", "u1")
+    hub.leave_all("u2")
+    assert hub.rooms().is_empty()
+}

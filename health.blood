@@ -1,0 +1,166 @@
+namespace pulse
+
+// ============================================================================
+// Health / Readiness / Liveness Probes (`health.blood`)
+//
+// Kubernetes-native `/healthz` (liveness) and `/readyz` (readiness) endpoints
+// with atomic drain awareness (`set_draining(true)` -> immediate 503 on `/readyz`
+// while `/healthz` stays 200 OK during graceful shutdown).
+// ============================================================================
+
+/// Health status reported by individual readiness checks or overall system health.
+@derive(Copy, Eq, Show)
+pub enum HealthStatus {
+    Up
+    Degraded
+    Down
+}
+
+/// Converts a `HealthStatus` to its lowercase canonical JSON string (`"up"`, `"degraded"`, `"down"`).
+pub fn HealthStatus.as_str(s: HealthStatus) -> str {
+    match s {
+        .Up => "up",
+        .Degraded => "degraded",
+        .Down => "down",
+    }
+}
+
+/// One individual dependency/subsystem health check entry inside a `HealthReport`.
+@derive(std.Json, Eq, Show)
+pub struct HealthCheckItem {
+    pub name: str
+    pub status: str
+    pub detail: str = ""
+}
+
+/// Builds a healthy (`"up"`) `HealthCheckItem`.
+pub fn HealthCheckItem.up(name: str, detail: str = "") -> HealthCheckItem {
+    HealthCheckItem { name: name.clone(), status: "up", detail: detail.clone() }
+}
+
+/// Builds a degraded (`"degraded"`) `HealthCheckItem`.
+pub fn HealthCheckItem.degraded(name: str, detail: str = "") -> HealthCheckItem {
+    HealthCheckItem { name: name.clone(), status: "degraded", detail: detail.clone() }
+}
+
+/// Builds an unhealthy (`"down"`) `HealthCheckItem`.
+pub fn HealthCheckItem.down(name: str, detail: str = "") -> HealthCheckItem {
+    HealthCheckItem { name: name.clone(), status: "down", detail: detail.clone() }
+}
+
+/// JSON payload returned by `/healthz` and `/readyz` endpoints.
+@derive(std.Json, Eq, Show)
+pub struct HealthReport {
+    pub status: str
+    pub draining: bool
+    pub uptime_ms: u64
+    pub checks: Vec<HealthCheckItem> = []
+}
+
+/// Pluggable effect-polymorphic readiness check service (e.g. database or Redis ping).
+pub shareable service HealthCheck default HealthCheck.Ok {
+    fn check() -> HealthCheckItem from {}
+}
+
+/// Default always-healthy `HealthCheck` layer.
+pub layer HealthCheck.Ok: HealthCheck {
+    fn check() -> HealthCheckItem {
+        HealthCheckItem.up("default")
+    }
+}
+
+/// Named pure readiness probe registered on `HealthState`.
+@derive(Copy)
+pub struct HealthProbe {
+    pub check: fn() -> HealthCheckItem
+}
+
+/// Affine, thread-safe health & drain state shared across `/healthz` and `/readyz`.
+pub struct HealthState {
+    priv started_ns: u64
+    priv draining: std.sync.Atomic<bool>
+    priv probes: Vec<HealthProbe>
+}
+
+/// Creates a fresh `HealthState` anchored at `std.perf.now_ns()` with `draining = false`.
+pub fn HealthState.new() -> HealthState {
+    HealthState {
+        started_ns: std.perf.now_ns(),
+        draining: std.sync.Atomic.new<bool>(false),
+        probes: [],
+    }
+}
+
+/// Registers a readiness probe evaluated on `/readyz` requests.
+pub fn HealthState.add_probe(mut h: HealthState, check: fn() -> HealthCheckItem) {
+    h.probes.push(HealthProbe { check })
+}
+
+/// Toggles graceful-shutdown drain state; when `true`, `/readyz` immediately returns `503`.
+pub fn HealthState.set_draining(h: HealthState, draining: bool) {
+    h.draining.store(draining, std.sync.Ordering.Release)
+}
+
+/// Returns whether `h` is currently draining.
+pub fn HealthState.is_draining(h: HealthState) -> bool {
+    h.draining.load(std.sync.Ordering.Acquire)
+}
+
+priv fn health_uptime_ms(started_ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= started_ns { (now - started_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+/// Builds the liveness `HealthReport` (always `"up"` while the process responds).
+pub fn HealthState.liveness_report(h: HealthState) -> HealthReport {
+    HealthReport {
+        status: HealthStatus.Up.as_str(),
+        draining: h.is_draining(),
+        uptime_ms: health_uptime_ms(h.started_ns),
+        checks: [],
+    }
+}
+
+/// Evaluates drain state and all registered readiness probes into a `HealthReport`.
+pub fn HealthState.readiness_report(h: HealthState) -> HealthReport {
+    let draining = h.is_draining()
+    let uptime_ms = health_uptime_ms(h.started_ns)
+    if draining {
+        return HealthReport {
+            status: HealthStatus.Down.as_str(),
+            draining: true,
+            uptime_ms,
+            checks: [HealthCheckItem.down("shutdown", "server is draining")],
+        }
+    }
+    let checks = Vec.with_capacity<HealthCheckItem>(h.probes.len())
+    let overall = HealthStatus.Up
+    for p in h.probes {
+        let f = p.check
+        let item = f()
+        if item.status == "down" {
+            overall = HealthStatus.Down
+        } else if item.status == "degraded" && (overall is .Up) {
+            overall = HealthStatus.Degraded
+        }
+        checks.push(move item)
+    }
+    HealthReport {
+        status: overall.as_str(),
+        draining: false,
+        uptime_ms,
+        checks: move checks,
+    }
+}
+
+/// Builds the `200 OK` liveness HTTP response (`Cache-Control: no-store`).
+pub fn HealthState.liveness_response(h: HealthState) -> Response {
+    Response.json(200u16, h.liveness_report()).with_header("Cache-Control", "no-store")
+}
+
+/// Builds the readiness HTTP response (`200 OK` when up/degraded, `503 Service Unavailable` when down/draining).
+pub fn HealthState.readiness_response(h: HealthState) -> Response {
+    let rep = h.readiness_report()
+    let code: u16 = if rep.status == "down" { 503u16 } else { 200u16 }
+    Response.json(code, rep).with_header("Cache-Control", "no-store")
+}

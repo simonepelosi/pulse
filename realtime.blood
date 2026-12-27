@@ -1,0 +1,352 @@
+namespace pulse
+
+// ============================================================================
+// High-Level Real-Time Hubs (`realtime.blood`)
+//
+// - `SseBroker`: Room/topic SSE pub-sub broker with monotonic event IDs,
+//   bounded ring history for `Last-Event-ID` replay, per-client queues,
+//   keepalive heartbeat formatting, and `Response.sse` conversion.
+// - `WsHub`: Room/topic WebSocket membership & broadcast hub layered directly
+//   over `pkg/http`'s RFC 6455 framing (`http.ws_encode_frame`).
+// ============================================================================
+
+/// One published Server-Sent Event stored in `SseBroker`'s room replay buffer and client queues.
+@derive(Eq, Show)
+pub struct SseBrokerEvent {
+    pub id: u64
+    pub room: str
+    pub event: str
+    pub data: str
+}
+
+priv struct SseRoomState {
+    subscribers: Vec<str>
+    history: Vec<SseBrokerEvent>
+}
+
+/// High-level SSE topic/room pub-sub broker with monotonic IDs and `Last-Event-ID` replay.
+pub struct SseBroker {
+    priv next_id: u64
+    priv history_limit: u64
+    priv rooms: std.Map<str, SseRoomState>
+    priv inboxes: std.Map<str, Vec<SseBrokerEvent>>
+}
+
+/// Creates a new `SseBroker` retaining up to `history_limit` recent events per room for replay.
+pub fn SseBroker.new(history_limit: u64 = 64u64) -> SseBroker {
+    SseBroker {
+        next_id: 1u64,
+        history_limit: if history_limit == 0u64 { 1u64 } else { history_limit },
+        rooms: std.Map.new(),
+        inboxes: std.Map.new(),
+    }
+}
+
+/// Subscribes `client_id` to `room` (idempotent).
+pub fn SseBroker.subscribe(mut b: SseBroker, room: str, client_id: str) {
+    let state = match b.rooms.remove(room) {
+        .Some(st) => move st,
+        .None => SseRoomState { subscribers: [], history: [] },
+    }
+    if !state.subscribers.contains(client_id) {
+        state.subscribers.push(client_id.clone())
+    }
+    b.rooms.insert(room.clone(), move state)
+    if !b.inboxes.contains(client_id) {
+        b.inboxes.insert(client_id.clone(), [])
+    }
+}
+
+/// Unsubscribes `client_id` from `room`.
+pub fn SseBroker.unsubscribe(mut b: SseBroker, room: str, client_id: str) {
+    let .Some(state) = b.rooms.remove(room) else { return () }
+    let kept = Vec.with_capacity<str>(state.subscribers.len())
+    for sub in move state.subscribers {
+        if sub != client_id {
+            kept.push(move sub)
+        }
+    }
+    b.rooms.insert(room.clone(), SseRoomState { subscribers: move kept, history: move state.history })
+}
+
+/// Removes `client_id` from every subscribed room and drops its pending inbox.
+pub fn SseBroker.unsubscribe_all(mut b: SseBroker, client_id: str) {
+    let keys = Vec.with_capacity<str>(b.rooms.len())
+    for k in b.rooms.keys_view() {
+        keys.push(k.clone())
+    }
+    for room in move keys {
+        b.unsubscribe(room, client_id)
+    }
+    let _ = b.inboxes.remove(client_id)
+}
+
+/// Returns the number of subscribers currently attached to `room`.
+pub fn SseBroker.subscriber_count(b: SseBroker, room: str) -> u64 {
+    match b.rooms.get_view(room) {
+        .Some(st) => st.subscribers.len(),
+        .None => 0u64,
+    }
+}
+
+/// Publishes `(event, data)` to `room`, assigns a monotonic event ID, retains it in the room's
+/// bounded replay buffer, and enqueues it for every subscriber in `room`. Returns the event ID.
+pub fn SseBroker.publish(mut b: SseBroker, room: str, event: str, data: str) -> u64 {
+    let id = b.next_id
+    b.next_id += 1u64
+    let ev = SseBrokerEvent {
+        id,
+        room: room.clone(),
+        event: event.clone(),
+        data: data.clone(),
+    }
+
+    let state = match b.rooms.remove(room) {
+        .Some(st) => move st,
+        .None => SseRoomState { subscribers: [], history: [] },
+    }
+    // Fan out to subscribers
+    for sub in state.subscribers {
+        let q = match b.inboxes.remove(sub) {
+            .Some(existing) => move existing,
+            .None => [],
+        }
+        q.push(ev.clone())
+        b.inboxes.insert(sub.clone(), move q)
+    }
+    // Append to bounded history ring
+    if state.history.len() >= b.history_limit {
+        let trimmed = Vec.with_capacity<SseBrokerEvent>(b.history_limit)
+        for i in 1u64..state.history.len() {
+            trimmed.push(state.history[i].clone())
+        }
+        state.history = move trimmed
+    }
+    state.history.push(move ev)
+    b.rooms.insert(room.clone(), move state)
+    id
+}
+
+/// Returns all retained events in `room` with `ev.id > last_event_id` (RFC `Last-Event-ID` replay).
+pub fn SseBroker.replay_since(b: SseBroker, room: str, last_event_id: u64) -> Vec<SseBrokerEvent> {
+    let .Some(st) = b.rooms.get_view(room) else { return [] }
+    let out: Vec<SseBrokerEvent> = []
+    for ev in st.history {
+        if ev.id > last_event_id {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+/// Drains and returns all queued events waiting in `client_id`'s inbox.
+pub fn SseBroker.drain_client(mut b: SseBroker, client_id: str) -> Vec<SseBrokerEvent> {
+    match b.inboxes.remove(client_id) {
+        .Some(q) => {
+            b.inboxes.insert(client_id.clone(), [])
+            q
+        },
+        .None => [],
+    }
+}
+
+/// Formats a slice of `SseBrokerEvent` items into a `text/event-stream` HTTP `Response`.
+pub fn SseBroker.to_response(events: [SseBrokerEvent]) -> Response {
+    let msgs = Vec.with_capacity<SseMessage>(events.len())
+    for ev in events {
+        let id_s: str = ""
+        std.text.push_u64(mut id_s, ev.id)
+        let ev_opt: Option<str> = if ev.event.is_empty() { .None } else { .Some(ev.event.clone()) }
+        msgs.push(SseMessage {
+            event: move ev_opt,
+            data: ev.data.clone(),
+            id: .Some(move id_s),
+            retry_ms: .None,
+        })
+    }
+    Response.sse(msgs)
+}
+
+/// Encodes `events` as wire-ready SSE frames (`id: ...\nevent: ...\ndata: ...\n\n`).
+pub fn sse_format_chunk(events: [SseBrokerEvent]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(events.len() * 64u64)
+    for ev in events {
+        out.push_str("id: ")
+        out.push_u64(ev.id)
+        out.push_byte('\n')
+        if !ev.event.is_empty() {
+            out.push_str("event: ")
+            out.push_str(ev.event)
+            out.push_byte('\n')
+        }
+        out.push_str("data: ")
+        out.push_str(ev.data)
+        out.push_str("\n\n")
+    }
+    out
+}
+
+/// Returns an SSE comment heartbeat chunk (`": keepalive\n\n"`) for proxy idle-timeout prevention.
+pub fn sse_heartbeat_bytes() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    out.push_str(": keepalive\n\n")
+    out
+}
+
+// --- WebSocket Room / Topic Hub (RFC 6455 via `pkg/http`) ---
+
+/// RFC 6455 WebSocket opcode: UTF-8 text frame (`0x1`).
+pub const WS_OP_TEXT: u8 = 0x1u8
+/// RFC 6455 WebSocket opcode: binary frame (`0x2`).
+pub const WS_OP_BINARY: u8 = 0x2u8
+/// RFC 6455 WebSocket opcode: connection close (`0x8`).
+pub const WS_OP_CLOSE: u8 = 0x8u8
+/// RFC 6455 WebSocket opcode: ping (`0x9`).
+pub const WS_OP_PING: u8 = 0x9u8
+/// RFC 6455 WebSocket opcode: pong (`0xA`).
+pub const WS_OP_PONG: u8 = 0xAu8
+
+/// One pre-encoded RFC 6455 frame targeted at a specific WebSocket `client_id`.
+@derive(Eq, Show)
+pub struct WsDelivery {
+    pub client_id: str
+    pub frame: Vec<u8>
+}
+
+/// High-level WebSocket room/topic membership and single-encode broadcast hub.
+pub struct WsHub {
+    priv rooms: std.Map<str, Vec<str>>
+}
+
+/// Creates an empty `WsHub`.
+pub fn WsHub.new() -> WsHub {
+    WsHub { rooms: std.Map.new() }
+}
+
+/// Adds `client_id` to `room` (idempotent).
+pub fn WsHub.join(mut h: WsHub, room: str, client_id: str) {
+    let members = match h.rooms.remove(room) {
+        .Some(m) => move m,
+        .None => [],
+    }
+    if !members.contains(client_id) {
+        members.push(client_id.clone())
+    }
+    h.rooms.insert(room.clone(), move members)
+}
+
+/// Removes `client_id` from `room` (deletes `room` when its last member leaves).
+pub fn WsHub.leave(mut h: WsHub, room: str, client_id: str) {
+    let .Some(members) = h.rooms.remove(room) else { return () }
+    let kept = Vec.with_capacity<str>(members.len())
+    for m in move members {
+        if m != client_id {
+            kept.push(move m)
+        }
+    }
+    if !kept.is_empty() {
+        h.rooms.insert(room.clone(), move kept)
+    }
+}
+
+/// Removes `client_id` from all joined rooms.
+pub fn WsHub.leave_all(mut h: WsHub, client_id: str) {
+    let names = h.rooms()
+    for room in move names {
+        h.leave(room, client_id)
+    }
+}
+
+/// Returns all client IDs currently in `room`.
+pub fn WsHub.members(h: WsHub, room: str) -> Vec<str> {
+    let out: Vec<str> = match h.rooms.get_view(room) {
+        .Some(m) => {
+            let copy = Vec.with_capacity<str>(m.len())
+            for item in m.view_of() {
+                copy.push(item.clone())
+            }
+            copy
+        },
+        .None => [],
+    }
+    out
+}
+
+/// Returns all active room names.
+pub fn WsHub.rooms(h: WsHub) -> Vec<str> {
+    let out = Vec.with_capacity<str>(h.rooms.len())
+    for k in h.rooms.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Returns the number of members in `room`.
+pub fn WsHub.room_count(h: WsHub, room: str) -> u64 {
+    match h.rooms.get_view(room) {
+        .Some(m) => m.len(),
+        .None => 0u64,
+    }
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 text frame.
+pub fn WsHub.encode_text_frame(text: str) -> Vec<u8> {
+    let raw: [u8] = text
+    http.ws_encode_frame(true, WS_OP_TEXT, raw, .None).into_vec()
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 binary frame.
+pub fn WsHub.encode_binary_frame(data: [u8]) -> Vec<u8> {
+    http.ws_encode_frame(true, WS_OP_BINARY, data, .None).into_vec()
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 ping heartbeat frame.
+pub fn WsHub.encode_ping_frame(payload: [u8] = []) -> Vec<u8> {
+    http.ws_encode_frame(true, WS_OP_PING, payload, .None).into_vec()
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 pong response frame.
+pub fn WsHub.encode_pong_frame(payload: [u8] = []) -> Vec<u8> {
+    http.ws_encode_frame(true, WS_OP_PONG, payload, .None).into_vec()
+}
+
+/// Encodes an unmasked server-to-client RFC 6455 close frame (`code` + optional UTF-8 `reason`).
+pub fn WsHub.encode_close_frame(code: u16 = 1000u16, reason: str = "") -> Vec<u8> {
+    let rb: [u8] = reason
+    let payload = Vec.with_capacity<u8>(2u64 + rb.len())
+    payload.push(((code >> 8u16) & 0xFFu16).to_u8())
+    payload.push((code & 0xFFu16).to_u8())
+    for b in rb {
+        payload.push(b)
+    }
+    http.ws_encode_frame(true, WS_OP_CLOSE, payload.view_of(), .None).into_vec()
+}
+
+priv fn fanout_ws_frame(h: WsHub, room: str, frame: [u8], exclude_client: str) -> Vec<WsDelivery> {
+    let .Some(members) = h.rooms.get_view(room) else { return [] }
+    let out = Vec.with_capacity<WsDelivery>(members.len())
+    for m in members.view_of() {
+        if exclude_client.is_empty() || m != exclude_client {
+            let fcopy = Vec.with_capacity<u8>(frame.len())
+            for b in frame {
+                fcopy.push(b)
+            }
+            out.push(WsDelivery { client_id: m.clone(), frame: move fcopy })
+        }
+    }
+    out
+}
+
+/// Encodes `text` once into an RFC 6455 text frame and produces deliveries for every member in `room`
+/// (optionally omitting `exclude_client`, e.g. the sender).
+pub fn WsHub.broadcast_text(h: WsHub, room: str, text: str, exclude_client: str = "") -> Vec<WsDelivery> {
+    let frame = WsHub.encode_text_frame(text)
+    fanout_ws_frame(h, room, frame.view_of(), exclude_client)
+}
+
+/// Encodes `data` once into an RFC 6455 binary frame and produces deliveries for every member in `room`
+/// (optionally omitting `exclude_client`).
+pub fn WsHub.broadcast_binary(h: WsHub, room: str, data: [u8], exclude_client: str = "") -> Vec<WsDelivery> {
+    let frame = WsHub.encode_binary_frame(data)
+    fanout_ws_frame(h, room, frame.view_of(), exclude_client)
+}
