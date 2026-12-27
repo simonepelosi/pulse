@@ -1,0 +1,72 @@
+{
+  "version": "0.2.0",
+  "blood_version": "0.0.25",
+  "hardware": "Apple M4 Pro (14-core ARM64, macOS)",
+  "binary_size_mib": "2.0 MiB (vs Echo v5 9.9 MiB)",
+  "entries": [
+    {
+      "suite": "router",
+      "name": "Wildcard",
+      "detail": "/static/...",
+      "pulse_value": "8.11 ns",
+      "baseline_value": "14.40 ns",
+      "badge": "1.78x faster"
+    },
+    {
+      "suite": "router",
+      "name": "Param1",
+      "detail": "/api/v1/users/42",
+      "pulse_value": "14.56 ns",
+      "baseline_value": "25.69 ns",
+      "badge": "1.76x faster"
+    },
+    {
+      "suite": "router",
+      "name": "Param3",
+      "detail": "/api/v1/repos/:o/:r/issues/:n/comments",
+      "pulse_value": "25.64 ns",
+      "baseline_value": "53.88 ns",
+      "badge": "2.10x faster"
+    },
+    {
+      "suite": "router",
+      "name": "405 Method Not Allowed",
+      "detail": "Single-walk shadow allow-mask",
+      "pulse_value": "30.62 ns",
+      "baseline_value": "69.04 ns",
+      "badge": "2.25x faster"
+    },
+    {
+      "suite": "pipeline",
+      "name": "POST JSON Bind + Validate",
+      "detail": "/api/v1/echo",
+      "pulse_value": "155.3 ns",
+      "baseline_value": "1,251 ns",
+      "badge": "8.06x faster"
+    },
+    {
+      "suite": "pipeline",
+      "name": "MW Stack (ReqID + Secure + CORS)",
+      "detail": "MwSlot + prescan + LIFO fusion",
+      "pulse_value": "505.5 ns",
+      "baseline_value": "737.7 ns",
+      "badge": "1.46x faster"
+    },
+    {
+      "suite": "pq",
+      "name": "Full HTTP + use_jwt (ML-DSA-65)",
+      "detail": "Pure Blood NIST FIPS 204, 0 FFI",
+      "pulse_value": "56.3 us",
+      "baseline_value": "28.9 us (ES256)",
+      "badge": "NIST Cat. 3 PQ"
+    },
+    {
+      "suite": "http",
+      "name": "8-Shard HTTP/1.1 Keep-Alive (c=1024)",
+      "detail": "0 errors, 5.55 MiB RSS vs 47.42 MiB",
+      "pulse_value": "179.5k req/s",
+      "baseline_value": "149.1k req/s",
+      "badge": "+20% / 8.5x less RAM"
+    }
+  ]
+}
