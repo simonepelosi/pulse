@@ -131,6 +131,7 @@ pub enum Middleware {
     BodyDump(BodyDumpConfig)
     ConcurrencyLimit(ConcurrencyLimitConfig)
     Metrics(MetricsConfig)
+    ResponseCache(CacheConfig)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
 }
@@ -156,6 +157,7 @@ priv enum MwSlot {
     BodyDump(u32)
     ConcurrencyLimit(CompiledConcurrencyLimit)
     Metrics(u32)
+    ResponseCache(u32)
     Custom(CustomMiddleware)
     Hook(HookMiddleware)
 }
@@ -179,6 +181,7 @@ priv struct MwStore {
     etags: Vec<EtagConfig>
     body_dumps: Vec<BodyDumpConfig>
     metrics: Vec<CompiledMetrics>
+    caches: Vec<CompiledCache>
 }
 
 priv fn mw_store_new() -> MwStore {
@@ -200,6 +203,7 @@ priv fn mw_store_new() -> MwStore {
         etags: [],
         body_dumps: [],
         metrics: [],
+        caches: [],
     }
 }
 
@@ -471,6 +475,7 @@ priv struct PipelineBeforeState {
     req_origin: Option<str>
     req_if_none_match: Option<str>
     csrf_minted: Option<str>
+    cache_key: Option<str>
     dump_req_body: Vec<u8>
     early_result: Option<Result<Response, HttpError>>
 }
@@ -481,6 +486,7 @@ priv fn run_before_phase(
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
+    cache_tables: [ResponseCacheTable],
     chain: [u32],
     route_flags: u8,
     move c: Context,
@@ -496,6 +502,7 @@ priv fn run_before_phase(
         (.None, .None, .None, .None)
     }
     let csrf_minted: Option<str> = .None
+    let cache_key: Option<str> = .None
     let dump_req_body: Vec<u8> = []
 
     let executed: [ExecutedStep; 16] = [empty_executed_step(); 16]
@@ -778,6 +785,28 @@ priv fn run_before_phase(
                     }
                 }
             },
+            .ResponseCache(idx) => {
+                let ci = idx.to_u64()
+                if !should_skip(store.caches[ci].cfg.skipper, c) {
+                    let (ck, hit) = cache_before_compiled(store.caches[ci], cache_tables, c)
+                    if hit is .Some(cached_resp) {
+                        early_result = .Some(.Ok(move cached_resp))
+                        break
+                    }
+                    if ck is .Some(k) {
+                        cache_key = .Some(move k)
+                        if executed_len < MAX_EXECUTED_STEPS {
+                            executed[executed_len] = ExecutedStep {
+                                mw_id: mid_u32,
+                                start_ns: 0u64,
+                                rate_decision: .None,
+                                compress_enc: ContentEncoding.Identity,
+                            }
+                            executed_len += 1u64
+                        }
+                    }
+                }
+            },
             .Hook(hk) => {
                 if !should_skip(hk.skipper, c) {
                     let before = hk.before
@@ -826,6 +855,7 @@ priv fn run_before_phase(
         req_origin: move req_origin,
         req_if_none_match: move req_if_none_match,
         csrf_minted: move csrf_minted,
+        cache_key: move cache_key,
         dump_req_body: move dump_req_body,
         early_result: move early_result,
     }
@@ -1003,6 +1033,7 @@ priv fn finalize_response_and_unwind(
     store: MwStore,
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
+    cache_tables: [ResponseCacheTable],
     executed: [ExecutedStep],
     route_flags: u8,
     move meta: TerminalMeta,
@@ -1013,6 +1044,7 @@ priv fn finalize_response_and_unwind(
     req_origin: Option<str>,
     req_if_none_match: Option<str>,
     csrf_minted: Option<str>,
+    cache_key: Option<str>,
     dump_req_body: Vec<u8>,
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
@@ -1088,6 +1120,10 @@ priv fn finalize_response_and_unwind(
             .Metrics(idx) => {
                 metrics_record(metrics_registries, store.metrics[idx.to_u64()].reg_idx, step.start_ns, resp.status(), !error_code.is_empty())
             },
+            .ResponseCache(idx) => {
+                fast_hdrs = false
+                resp = cache_after_compiled(store.caches[idx.to_u64()], cache_tables, cache_key, move resp)
+            },
             .Logger(idx) => {
                 logger_finish(
                     store.loggers[idx.to_u64()],
@@ -1130,6 +1166,7 @@ priv fn execute_pipeline(
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
+    cache_tables: [ResponseCacheTable],
     static_bundles: [StaticAssetBundle],
     chain: [u32],
     route_flags: u8,
@@ -1143,7 +1180,7 @@ priv fn execute_pipeline(
     error_handler: fn(move HttpError, move Context, bool) -> Response,
     debug: bool,
 ) -> Response needs { Dispatch, std.Log } {
-    let st = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, route_flags, move c)
+    let st = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, cache_tables, chain, route_flags, move c)
     let (meta, res) = match move st.early_result {
         .Some(early) => {
             let m = TerminalMeta {
@@ -1185,6 +1222,7 @@ priv fn execute_pipeline(
         store,
         concurrency_counters,
         metrics_registries,
+        cache_tables,
         st.executed[0..st.executed_len],
         route_flags,
         move meta,
@@ -1195,6 +1233,7 @@ priv fn execute_pipeline(
         st.req_origin,
         st.req_if_none_match,
         st.csrf_minted,
+        st.cache_key,
         st.dump_req_body,
         error_handler,
         debug,
@@ -1229,6 +1268,7 @@ priv fn execute_pipeline_tasks(
     rate_tables: [RateLimitTable],
     concurrency_counters: [std.sync.Atomic<u64>],
     metrics_registries: [MetricsRegistry],
+    cache_tables: [ResponseCacheTable],
     static_bundles: [StaticAssetBundle],
     chain: [u32],
     route_flags: u8,
@@ -1257,9 +1297,10 @@ priv fn execute_pipeline_tasks(
         req_origin,
         req_if_none_match,
         csrf_minted,
+        cache_key,
         dump_req_body,
         early_result,
-    } = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, chain, route_flags, move c)
+    } = run_before_phase(store, req_id_counters, rate_tables, concurrency_counters, metrics_registries, cache_tables, chain, route_flags, move c)
 
     let (meta, res) = match move early_result {
         .Some(early) => {
@@ -1350,6 +1391,7 @@ priv fn execute_pipeline_tasks(
         store,
         concurrency_counters,
         metrics_registries,
+        cache_tables,
         executed[0..executed_len],
         route_flags,
         move meta,
@@ -1360,6 +1402,7 @@ priv fn execute_pipeline_tasks(
         req_origin,
         req_if_none_match,
         csrf_minted,
+        cache_key,
         dump_req_body,
         error_handler,
         debug,

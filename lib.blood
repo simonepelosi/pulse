@@ -200,6 +200,7 @@ pub struct App {
     priv rate_tables: Vec<RateLimitTable>
     priv concurrency_counters: Vec<std.sync.Atomic<u64>>
     priv metrics_registries: Vec<MetricsRegistry>
+    priv cache_tables: Vec<ResponseCacheTable>
     priv static_bundles: Vec<StaticAssetBundle>
     priv global_mw_ids: Vec<u32>
     priv global_mw_flags: u8
@@ -232,6 +233,7 @@ pub fn App.new() -> App {
         rate_tables: [],
         concurrency_counters: [],
         metrics_registries: [],
+        cache_tables: [],
         static_bundles: [],
         global_mw_ids: [],
         global_mw_flags: 0u8,
@@ -460,6 +462,13 @@ pub fn App.register_mw(mut app: App, move mw: Middleware) -> u32 {
             app.mw_store.metrics.push(CompiledMetrics { cfg: move mcfg, reg_idx: ridx })
             MwSlot.Metrics(idx)
         },
+        .ResponseCache(ccfg) => {
+            let tidx = app.cache_tables.len().to_u32()
+            app.cache_tables.push(ResponseCacheTable.new(ccfg))
+            let idx = app.mw_store.caches.len().to_u32()
+            app.mw_store.caches.push(CompiledCache { cfg: ccfg, table_idx: tidx })
+            MwSlot.ResponseCache(idx)
+        },
         .Custom(cm) => MwSlot.Custom(cm),
         .Hook(hk) => MwSlot.Hook(hk),
     }
@@ -561,6 +570,11 @@ pub fn App.use_concurrency_limit(mut app: App, cfg: ConcurrencyLimitConfig = Con
 /// Pair with `app.mount_metrics("/metrics")?` to expose the Prometheus text endpoint.
 pub fn App.use_metrics(mut app: App, move cfg: MetricsConfig = MetricsConfig.default()) -> u32 {
     app.use_mw(Middleware.Metrics(move cfg))
+}
+
+/// Registers global in-memory HTTP response caching middleware (`GET`/`HEAD` 200 OK + `X-Cache`).
+pub fn App.use_response_cache(mut app: App, cfg: CacheConfig = CacheConfig.default()) -> u32 {
+    app.use_mw(Middleware.ResponseCache(cfg))
 }
 
 /// Mounts a Prometheus metrics exposition endpoint at `path` (default `"/metrics"`).
@@ -1046,6 +1060,7 @@ pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Resp
                                     rel,
                                     req.header("If-None-Match"),
                                     req.header("Accept-Encoding"),
+                                    req.header("Range"),
                                 )
                                 if res is .Ok(resp) {
                                     let raw = resp.into_raw()
@@ -1108,6 +1123,7 @@ pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Resp
                         app.rate_tables.view_of(),
                         app.concurrency_counters.view_of(),
                         app.metrics_registries.view_of(),
+                        app.cache_tables.view_of(),
                         app.static_bundles.view_of(),
                         chain_slice,
                         rflags,
@@ -1474,6 +1490,7 @@ priv fn App.handle_owned_request_with_log(app: App, move owned_req: http.Request
             app.rate_tables.view_of(),
             app.concurrency_counters.view_of(),
             app.metrics_registries.view_of(),
+            app.cache_tables.view_of(),
             app.static_bundles.view_of(),
             chain_slice,
             rflags,
@@ -1513,6 +1530,7 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         app.rate_tables.view_of(),
         app.concurrency_counters.view_of(),
         app.metrics_registries.view_of(),
+        app.cache_tables.view_of(),
         app.static_bundles.view_of(),
         chain_slice,
         rflags,
@@ -1862,7 +1880,8 @@ impl http.Handler for PulseHandler {
                                     }
                                     let inm = wire_find_header_ci(req.head, rx, b"if-none-match")
                                     let ae = wire_find_header_ci(req.head, rx, b"accept-encoding")
-                                    if static_bundle_serve_parts(h.app.static_bundles[bidx], req.head.method, rel, inm, ae) is .Ok(resp) {
+                                    let rng = wire_find_header_ci(req.head, rx, b"range")
+                                    if static_bundle_serve_parts(h.app.static_bundles[bidx], req.head.method, rel, inm, ae, rng) is .Ok(resp) {
                                         http.write_response(mut tx, resp.into_raw(), date, close, mode)
                                         return
                                     }

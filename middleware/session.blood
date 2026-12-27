@@ -1,0 +1,336 @@
+namespace pulse
+
+// ============================================================================
+// Session Management (`middleware/session.blood`)
+//
+// Supports BOTH:
+// - Stateless encrypted cookie sessions (AES-GCM AEAD via `cookies.blood`,
+//   bound to cookie name, zero server-side state).
+// - Stateful server-side sessions via `pub shareable service SessionStore`
+//   (with a thread-safe `MemorySessionStore` layer included out of the box).
+// ============================================================================
+
+/// Configuration for `Session` cookies and expiration policy.
+pub struct SessionConfig {
+    pub cookie_name: str = "pulse_session"
+    pub path: str = "/"
+    pub max_age_secs: u64 = 3600u64
+    pub http_only: bool = true
+    pub secure: bool = true
+    pub same_site: http.SameSite = http.SameSite.Lax
+    /// 16-byte (AES-128-GCM) or 32-byte (AES-256-GCM) key for stateless encrypted cookie sessions.
+    pub secret_key: Vec<u8> = []
+}
+
+/// Default `SessionConfig` (`pulse_session`, 1h TTL, `HttpOnly`, `Secure`, `SameSite=Lax`).
+pub fn SessionConfig.default() -> SessionConfig {
+    SessionConfig {}
+}
+
+/// Builds a `SessionConfig` carrying an AES-128/256-GCM encryption key for stateless cookie sessions.
+pub fn SessionConfig.with_key(secret_key: [u8], max_age_secs: u64 = 3600u64) -> SessionConfig {
+    let k = Vec.with_capacity<u8>(secret_key.len())
+    for b in secret_key {
+        k.push(b)
+    }
+    SessionConfig {
+        max_age_secs,
+        secret_key: move k,
+    }
+}
+
+priv fn session_cookie_opts(cfg: SessionConfig, max_age: Option<u64>) -> http.CookieOptions {
+    http.CookieOptions {
+        path: cfg.path.clone(),
+        max_age,
+        http_only: cfg.http_only,
+        secure: cfg.secure,
+        same_site: cfg.same_site,
+    }
+}
+
+/// One flash message stored in a session and consumed once via `SessionData.take_flashes`.
+@derive(std.Json, Eq, Show)
+pub struct SessionFlash {
+    pub kind: str
+    pub message: str
+}
+
+/// Serialized session state carrying key/value attributes, one-shot flash messages, and TTL bounds.
+@derive(std.Json, Eq, Show)
+pub struct SessionData {
+    pub id: str
+    pub values: std.Map<str, str> = std.Map.new()
+    pub flashes: Vec<SessionFlash> = []
+    pub created_unix: i64 = 0
+    pub expires_unix: i64 = 0
+    pub modified: bool = false
+    pub destroyed: bool = false
+}
+
+/// Creates a fresh `SessionData` with `id` valid for `ttl_secs` starting at `now_unix`.
+pub fn SessionData.new(id: str, now_unix: i64, ttl_secs: i64) -> SessionData {
+    let eff_ttl = if ttl_secs < 0 { 0 } else { ttl_secs }
+    SessionData {
+        id: id.clone(),
+        created_unix: now_unix,
+        expires_unix: now_unix + eff_ttl,
+        modified: true,
+    }
+}
+
+/// Reads session value `key`, if present.
+pub fn SessionData.get(s: SessionData, key: str) -> Option<str> {
+    match s.values.lookup_str(key) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+/// Sets session value `key = value` and marks the session modified.
+pub fn SessionData.set(mut s: SessionData, key: str, value: str) {
+    s.values.insert(key.clone(), value.clone())
+    s.modified = true
+}
+
+/// Deletes session value `key` and marks the session modified.
+pub fn SessionData.delete(mut s: SessionData, key: str) {
+    let _ = s.values.remove(key)
+    s.modified = true
+}
+
+/// Appends a one-shot flash message (consumed once by `take_flashes`).
+pub fn SessionData.add_flash(mut s: SessionData, kind: str, message: str) {
+    s.flashes.push(SessionFlash { kind: kind.clone(), message: message.clone() })
+    s.modified = true
+}
+
+/// Returns and clears all queued flash messages, marking the session modified if any existed.
+pub fn SessionData.take_flashes(mut s: SessionData) -> Vec<SessionFlash> {
+    if s.flashes.is_empty() {
+        return []
+    }
+    let out = std.mem.take(mut s.flashes)
+    s.modified = true
+    out
+}
+
+/// Rotates the session identifier to defend against session fixation attacks after authentication.
+pub fn SessionData.regenerate_id(mut s: SessionData, new_id: str) {
+    s.id = new_id.clone()
+    s.modified = true
+}
+
+/// Marks the session destroyed so saving deletes server state and emits an expiring `Max-Age=0` cookie.
+pub fn SessionData.destroy(mut s: SessionData) {
+    s.values = std.Map.new()
+    s.flashes = []
+    s.destroyed = true
+    s.modified = true
+}
+
+/// Returns `true` when `s.expires_unix > 0 && now_unix > s.expires_unix`.
+pub fn SessionData.is_expired(s: SessionData, now_unix: i64) -> bool {
+    s.expires_unix > 0 && now_unix > s.expires_unix
+}
+
+/// Generates a 128-bit CSPRNG hex session identifier (`needs { std.sys.Random }`).
+pub fn generate_session_id() -> str needs { std.sys.Random } fails { HttpError } {
+    let bytes = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        e => fail HttpError.internal_error("session ID generation failed: ${std.text.show(e)}"),
+    }
+    std.enc.hex_str(bytes.view_of())
+}
+
+// --- Stateless AES-GCM Encrypted Cookie Sessions ---
+
+/// Loads and verifies a stateless AES-GCM encrypted cookie session from `c`.
+/// Returns a fresh empty session when the cookie is absent, tampered, malformed, or expired.
+pub fn session_load_cookie(
+    cfg: SessionConfig,
+    c: Context,
+    now_unix: i64,
+    fallback_id: str = "",
+) -> SessionData {
+    if !cfg.secret_key.is_empty() {
+        if c.encrypted_cookie(cfg.cookie_name, cfg.secret_key.view_of()) is .Some(raw_json) {
+            if (try std.json.decode<SessionData>(raw_json)) is .Ok(loaded) {
+                if !loaded.destroyed && !loaded.is_expired(now_unix) {
+                    return SessionData { modified: false, ..move loaded }
+                }
+            }
+        }
+    }
+    SessionData {
+        id: fallback_id.clone(),
+        created_unix: now_unix,
+        expires_unix: now_unix + cfg.max_age_secs.to_i64(),
+        modified: false,
+    }
+}
+
+/// Persists a stateless AES-GCM encrypted cookie session onto `res` using an explicit 12-byte `nonce`.
+/// Emits a `Max-Age=0` clearing cookie when `s.destroyed == true`; no-ops when `!s.modified`.
+pub fn session_save_cookie(
+    cfg: SessionConfig,
+    s: SessionData,
+    move res: Response,
+    nonce: [u8],
+) -> Response fails { HttpError } {
+    if s.destroyed {
+        return res.with_cookie(cfg.cookie_name, "", session_cookie_opts(cfg, .Some(0u64)))
+    }
+    if !s.modified {
+        return res
+    }
+    let payload = std.json.encode(s)
+    res.with_encrypted_cookie(
+        cfg.cookie_name,
+        payload,
+        cfg.secret_key.view_of(),
+        nonce,
+        session_cookie_opts(cfg, .Some(cfg.max_age_secs)),
+    )?
+}
+
+/// Persists a stateless AES-GCM encrypted cookie session using a fresh OS-CSPRNG 12-byte nonce.
+pub fn session_save_cookie_random(
+    cfg: SessionConfig,
+    s: SessionData,
+    move res: Response,
+) -> Response
+    needs { std.sys.Random }
+    fails { HttpError }
+{
+    if s.destroyed {
+        return res.with_cookie(cfg.cookie_name, "", session_cookie_opts(cfg, .Some(0u64)))
+    }
+    if !s.modified {
+        return res
+    }
+    let payload = std.json.encode(s)
+    res.with_encrypted_cookie_random(
+        cfg.cookie_name,
+        payload,
+        cfg.secret_key.view_of(),
+        session_cookie_opts(cfg, .Some(cfg.max_age_secs)),
+    )?
+}
+
+// --- Stateful Server-Side Sessions via Pluggable `SessionStore` Service ---
+
+/// Pluggable server-side session storage service (Redis, PostgreSQL, or `MemorySessionStore`).
+pub shareable service SessionStore default SessionStore.None {
+    fn load(id: str, now_unix: i64) -> Option<SessionData> from {}
+    fn save(move data: SessionData) from {}
+    fn remove(id: str) from {}
+}
+
+/// Default no-op `SessionStore` layer (returns `.None` on every load).
+pub layer SessionStore.None: SessionStore {
+    fn load(_id: str, _now_unix: i64) -> Option<SessionData> { .None }
+    fn save(move _data: SessionData) {}
+    fn remove(_id: str) {}
+}
+
+/// Thread-safe in-memory session storage state backing `MemorySessionStore`.
+pub struct MemorySessionState {
+    priv entries: std.Map<str, SessionData> = std.Map.new()
+}
+
+/// Creates an empty `MemorySessionState` ready to wrap in `std.sync.Shared.new_mutex(...)`.
+pub fn MemorySessionState.new() -> MemorySessionState {
+    MemorySessionState {}
+}
+
+priv fn memory_session_create() -> std.sync.Shared<std.sync.Mutex<MemorySessionState>> {
+    std.sync.Shared.new_mutex<MemorySessionState>(MemorySessionState.new())
+}
+
+priv fn memory_session_release(move s: std.sync.Shared<std.sync.Mutex<MemorySessionState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Thread-safe in-memory `SessionStore` layer for single-node deployments and integration tests.
+/// Allocates an isolated `Shared<Mutex<MemorySessionState>>` for the `provide` scope and releases
+/// it cleanly on scope exit.
+pub layer MemorySessionStore(): SessionStore {
+    let shared: std.sync.Shared<std.sync.Mutex<MemorySessionState>> = memory_session_create()
+    defer memory_session_release(move shared)
+
+    fn load(id: str, now_unix: i64) -> Option<SessionData> {
+        shared.with_mutex { mut st =>
+            match st.entries.lookup_str(id) {
+                .Some(s) => if !s.destroyed && !s.is_expired(now_unix) {
+                    .Some(SessionData { modified: false, ..s.clone() })
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+        }
+    }
+
+    fn save(move data: SessionData) {
+        let key = data.id.clone()
+        shared.with_mutex { mut st =>
+            st.entries.insert(move key, move data)
+        }
+    }
+
+    fn remove(id: str) {
+        shared.with_mutex { mut st =>
+            let _ = st.entries.remove(id)
+        }
+    }
+}
+
+/// Loads a server-side session from `SessionStore` using the session ID cookie on `c`.
+/// Returns a fresh empty session when the cookie is missing, unknown, or expired.
+pub fn session_load_store(
+    cfg: SessionConfig,
+    c: Context,
+    now_unix: i64,
+    fallback_id: str = "",
+) -> SessionData needs { SessionStore } {
+    if c.cookie(cfg.cookie_name) is .Some(sid) {
+        if !sid.is_empty() {
+            if SessionStore.load(sid, now_unix) is .Some(loaded) {
+                return loaded
+            }
+        }
+    }
+    SessionData {
+        id: fallback_id.clone(),
+        created_unix: now_unix,
+        expires_unix: now_unix + cfg.max_age_secs.to_i64(),
+        modified: false,
+    }
+}
+
+/// Persists (or deletes on destroy) a server-side session in `SessionStore` and sets/clears the session cookie.
+/// Pass `previous_id` when rotating a session ID via `regenerate_id` to invalidate the old server entry.
+pub fn session_save_store(
+    cfg: SessionConfig,
+    move s: SessionData,
+    move res: Response,
+    previous_id: str = "",
+) -> Response needs { SessionStore } {
+    if !previous_id.is_empty() && previous_id != s.id {
+        SessionStore.remove(previous_id)
+    }
+    if s.destroyed {
+        if !s.id.is_empty() {
+            SessionStore.remove(s.id)
+        }
+        return res.with_cookie(cfg.cookie_name, "", session_cookie_opts(cfg, .Some(0u64)))
+    }
+    if !s.modified || s.id.is_empty() {
+        return res
+    }
+    let sid = s.id.clone()
+    SessionStore.save(move s)
+    res.with_cookie(cfg.cookie_name, sid, session_cookie_opts(cfg, .Some(cfg.max_age_secs)))
+}
