@@ -552,4 +552,40 @@ test "core: PulseHandler PreparedReply fast path serves OpenAPI spec/docs and re
     let tx3 = std.bytes.Bytes.new()
     http.Handler.handle(mut h2, w3, rx3.view_of(), date, false, mut tx3)
     assert std.text.from_utf8_lossy(tx3.view_of()).contains("204 No Content")
+
+    // 3. Single-lookup wire fast paths: healthz, readyz, metrics, HEAD auto_head, MW pipeline, 404 & 405
+    let app3 = pulse.new()
+    app3.set_auto_head(true)
+    let _ = app3.mount_health("/healthz", "/readyz")?
+    app3.mount_metrics("/metrics")?
+    let _ = app3.get("/ping", h_no_content)?
+    let _ = app3.group("/mw") { mut g =>
+        g.use_secure()
+        let _ = g.get("/ok", h_no_content)
+    }?
+    app3.mount_openapi(OpenApiConfig { title: "Fast API", version: "1.0.0", ui: DocsUi.Swagger })?
+    let h3 = app3.into_handler()
+
+    let reqs = [
+        ("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK"),
+        ("GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK"),
+        ("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK"),
+        ("HEAD /openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n", "200 OK"),
+        ("GET /mw/ok HTTP/1.1\r\nHost: localhost\r\n\r\n", "X-Content-Type-Options: nosniff"),
+        ("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n", "404 Not Found"),
+        ("POST /ping HTTP/1.1\r\nHost: localhost\r\n\r\n", "405 Method Not Allowed"),
+    ]
+    for (raw_req, expected) in reqs {
+        let rx = std.bytes.Bytes.with_capacity(raw_req.len())
+        rx.push_str(raw_req)
+        let pos: u64 = 0u64
+        let w = match http.next_request(rx.view_of(), mut pos, 4096u64) {
+            .Whole { req: wr } => wr,
+            _ => { assert false; return () },
+        }
+        let tx = std.bytes.Bytes.new()
+        http.Handler.handle(mut h3, w, rx.view_of(), date, false, mut tx)
+        let out = std.text.from_utf8_lossy(tx.view_of())
+        assert out.contains(expected)
+    }
 }

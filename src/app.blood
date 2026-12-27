@@ -987,134 +987,170 @@ pub fn App.handle_request_with_log(app: App, mut req: http.Request) -> http.Resp
         } else {
             first
         }
-        if outcome is .Found { route_id, param_count, .. } {
-            let ridx = route_id.to_u64()
-            let chain_slice = app_chain_for(app, route_id)
-            if ridx < app.handlers.len() {
-                if chain_slice.len() == 0u64 {
-                    match app.handlers[ridx] {
-                        .StaticAsset { kind } => {
-                            if serve_openapi_asset(app.openapi_cache, kind) is .Ok(resp) {
-                                let raw = resp.into_raw()
-                                return if is_head { strip_head_body(move raw) } else { raw }
-                            }
-                        },
-                        .MetricsAsset { reg_idx } => {
-                            let ri = reg_idx.to_u64()
-                            if ri < app.metrics_registries.len() {
-                                let raw = Response.text(200u16, app.metrics_registries[ri].render_prometheus())
-                                    .with_content_type("text/plain; version=0.0.4; charset=utf-8")
-                                    .into_raw()
-                                return if is_head { strip_head_body(move raw) } else { raw }
-                            }
-                        },
-                        .HealthAsset { state_idx, is_ready } => {
-                            let si = state_idx.to_u64()
-                            if si < app.health_states.len() {
-                                let raw = if is_ready {
-                                    app.health_states[si].readiness_response().into_raw()
-                                } else {
-                                    app.health_states[si].liveness_response().into_raw()
-                                }
-                                return if is_head { strip_head_body(move raw) } else { raw }
-                            }
-                        },
-                        .StaticBundle { bundle_idx } => {
-                            let bidx = bundle_idx.to_u64()
-                            if bidx < app.static_bundles.len() {
-                                let rel = if param_count > 0u8 {
-                                    percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(req.path(), 0u64))
-                                } else {
-                                    ""
-                                }
-                                let res = static_bundle_serve_parts(
-                                    app.static_bundles[bidx],
-                                    req_method,
-                                    rel,
-                                    req.header("If-None-Match"),
-                                    req.header("Accept-Encoding"),
-                                    req.header("Range"),
-                                )
-                                if res is .Ok(resp) {
+        match outcome {
+            .Found { route_id, param_count, .. } => {
+                let ridx = route_id.to_u64()
+                let chain_slice = app_chain_for(app, route_id)
+                if ridx < app.handlers.len() {
+                    if chain_slice.len() == 0u64 {
+                        match app.handlers[ridx] {
+                            .StaticAsset { kind } => {
+                                if serve_openapi_asset(app.openapi_cache, kind) is .Ok(resp) {
                                     let raw = resp.into_raw()
                                     return if is_head { strip_head_body(move raw) } else { raw }
                                 }
-                            }
-                        },
-                        .Service { id } => {
-                            // Zero-copy swap of `req.rx` into `Context` and restore before returning
-                            let saved_rx = std.mem.replace(mut req.rx, std.bytes.Bytes.new())
-                            let moved_req = http.Request { head: req.head, body_span: req.body_span, rx: move saved_rx }
-                            let ctx = build_matched_context(app, move moved_req, route_id, spans, param_count, "")
-                            let res = try Dispatch.handle(id, mut ctx)
-                            let raw = match move res {
-                                .Ok(resp) => {
-                                    let restored = ctx.into_raw_request()
-                                    req.rx = move restored.rx
-                                    resp.into_raw()
-                                },
-                                .Err(err) => {
-                                    let rid_val = ctx.request_id_cloned()
-                                    let rid_hdr = ctx.request_id_header_cloned()
-                                    let rpat = ctx.route_pattern().to_owned()
-                                    let rpath = ctx.path()
-                                    let restored = ctx.into_raw_request()
-                                    req.rx = move restored.rx
-                                    let err_ctx = context_snapshot(route_id, move rpat, move rid_val, move rid_hdr, app.proxy_cfg.trust_proxy, rpath)
-                                    let err_fn = app.error_handler
-                                    err_fn(move err, move err_ctx, app.debug).into_raw()
-                                },
-                            }
-                            return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
-                        },
-                        .Pure { run } => {
-                            let owned_req = clone_http_request(req)
-                            let ctx = build_matched_context(app, move owned_req, route_id, spans, param_count, "")
-                            let raw = match run(move ctx) {
-                                .Ok(resp) => resp.into_raw(),
-                                .Err(err) => {
-                                    let rpat = match app.router.route_info(route_id) {
-                                        .Some(info) => info.pattern.clone(),
-                                        .None => "",
+                            },
+                            .MetricsAsset { reg_idx } => {
+                                let ri = reg_idx.to_u64()
+                                if ri < app.metrics_registries.len() {
+                                    let raw = Response.text(200u16, app.metrics_registries[ri].render_prometheus())
+                                        .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+                                        .into_raw()
+                                    return if is_head { strip_head_body(move raw) } else { raw }
+                                }
+                            },
+                            .HealthAsset { state_idx, is_ready } => {
+                                let si = state_idx.to_u64()
+                                if si < app.health_states.len() {
+                                    let raw = if is_ready {
+                                        app.health_states[si].readiness_response().into_raw()
+                                    } else {
+                                        app.health_states[si].liveness_response().into_raw()
                                     }
-                                    let err_ctx = context_snapshot(route_id, move rpat, "", "X-Request-ID", app.proxy_cfg.trust_proxy)
-                                    let err_fn = app.error_handler
-                                    err_fn(move err, move err_ctx, app.debug).into_raw()
-                                },
-                            }
-                            return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
-                        },
+                                    return if is_head { strip_head_body(move raw) } else { raw }
+                                }
+                            },
+                            .StaticBundle { bundle_idx } => {
+                                let bidx = bundle_idx.to_u64()
+                                if bidx < app.static_bundles.len() {
+                                    let rel = if param_count > 0u8 {
+                                        percent_decode_path_bytes(MatchedParams { spans, count: param_count }.raw_bytes(req.path(), 0u64))
+                                    } else {
+                                        ""
+                                    }
+                                    let res = static_bundle_serve_parts(
+                                        app.static_bundles[bidx],
+                                        req_method,
+                                        rel,
+                                        req.header("If-None-Match"),
+                                        req.header("Accept-Encoding"),
+                                        req.header("Range"),
+                                    )
+                                    if res is .Ok(resp) {
+                                        let raw = resp.into_raw()
+                                        return if is_head { strip_head_body(move raw) } else { raw }
+                                    }
+                                }
+                            },
+                            .Service { id } => {
+                                // Zero-copy swap of `req.rx` into `Context` and restore before returning
+                                let saved_rx = std.mem.replace(mut req.rx, std.bytes.Bytes.new())
+                                let moved_req = http.Request { head: req.head, body_span: req.body_span, rx: move saved_rx }
+                                let ctx = build_matched_context(app, move moved_req, route_id, spans, param_count, "")
+                                let res = try Dispatch.handle(id, mut ctx)
+                                let raw = match move res {
+                                    .Ok(resp) => {
+                                        let restored = ctx.into_raw_request()
+                                        req.rx = move restored.rx
+                                        resp.into_raw()
+                                    },
+                                    .Err(err) => {
+                                        let rid_val = ctx.request_id_cloned()
+                                        let rid_hdr = ctx.request_id_header_cloned()
+                                        let rpat = ctx.route_pattern().to_owned()
+                                        let rpath = ctx.path()
+                                        let restored = ctx.into_raw_request()
+                                        req.rx = move restored.rx
+                                        let err_ctx = context_snapshot(route_id, move rpat, move rid_val, move rid_hdr, app.proxy_cfg.trust_proxy, rpath)
+                                        let err_fn = app.error_handler
+                                        err_fn(move err, move err_ctx, app.debug).into_raw()
+                                    },
+                                }
+                                return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
+                            },
+                            .Pure { run } => {
+                                let owned_req = clone_http_request(req)
+                                let ctx = build_matched_context(app, move owned_req, route_id, spans, param_count, "")
+                                let raw = match run(move ctx) {
+                                    .Ok(resp) => resp.into_raw(),
+                                    .Err(err) => {
+                                        let rpat = match app.router.route_info(route_id) {
+                                            .Some(info) => info.pattern.clone(),
+                                            .None => "",
+                                        }
+                                        let err_ctx = context_snapshot(route_id, move rpat, "", "X-Request-ID", app.proxy_cfg.trust_proxy)
+                                        let err_fn = app.error_handler
+                                        err_fn(move err, move err_ctx, app.debug).into_raw()
+                                    },
+                                }
+                                return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
+                            },
+                        }
+                    } else {
+                        // Single-lookup middleware pipeline fast path (avoids second router lookup + PreparedDispatch copy)
+                        let owned_req = clone_http_request(req)
+                        let ctx = build_matched_context(app, move owned_req, route_id, spans, param_count, "")
+                        let rflags = app_chain_flags_for(app, route_id)
+                        let resp = execute_pipeline(
+                            app.mw_store,
+                            app.req_id_counters.view_of(),
+                            app.rate_tables.view_of(),
+                            app.concurrency_counters.view_of(),
+                            app.metrics_registries.view_of(),
+                            app.cache_tables.view_of(),
+                            app.static_bundles.view_of(),
+                            app.health_states.view_of(),
+                            chain_slice,
+                            rflags,
+                            move ctx,
+                            .Some(app.handlers[ridx]),
+                            app.openapi_cache,
+                            0u16,
+                            false,
+                            app.not_found_handler,
+                            app.method_not_allowed_handler,
+                            app.error_handler,
+                            app.debug,
+                        )
+                        let raw = resp.into_raw()
+                        return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
                     }
-                } else {
-                    // Single-lookup middleware pipeline fast path (avoids second router lookup + PreparedDispatch copy)
-                    let owned_req = clone_http_request(req)
-                    let ctx = build_matched_context(app, move owned_req, route_id, spans, param_count, "")
-                    let rflags = app.chain_flags_for(route_id)
-                    let resp = execute_pipeline(
-                        app.mw_store,
-                        app.req_id_counters.view_of(),
-                        app.rate_tables.view_of(),
-                        app.concurrency_counters.view_of(),
-                        app.metrics_registries.view_of(),
-                        app.cache_tables.view_of(),
-                        app.static_bundles.view_of(),
-                        app.health_states.view_of(),
-                        chain_slice,
-                        rflags,
-                        move ctx,
-                        .Some(app.handlers[ridx]),
-                        app.openapi_cache,
-                        0u16,
-                        false,
-                        app.not_found_handler,
-                        app.method_not_allowed_handler,
-                        app.error_handler,
-                        app.debug,
+                }
+            },
+            .MethodNotAllowed { allow_mask } => {
+                if app.global_mw_ids.is_empty()
+                    && (app.method_not_allowed_handler is .None)
+                    && !(req_method is http.Method.Options)
+                {
+                    let allow = format_allow_header(allow_mask)
+                    let err_ctx = context_snapshot(
+                        NO_ROUTE,
+                        "",
+                        "",
+                        "X-Request-ID",
+                        app.proxy_cfg.trust_proxy,
+                        std.text.from_utf8_lossy(req.path()),
                     )
-                    let raw = resp.into_raw()
+                    let err_fn = app.error_handler
+                    let raw = err_fn(HttpError.method_not_allowed(allow), move err_ctx, app.debug).into_raw()
                     return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
                 }
-            }
+            },
+            .NotFound => {
+                if app.global_mw_ids.is_empty() && (app.not_found_handler is .None) {
+                    let err_ctx = context_snapshot(
+                        NO_ROUTE,
+                        "",
+                        "",
+                        "X-Request-ID",
+                        app.proxy_cfg.trust_proxy,
+                        std.text.from_utf8_lossy(req.path()),
+                    )
+                    let err_fn = app.error_handler
+                    let raw = err_fn(HttpError.not_found("not found"), move err_ctx, app.debug).into_raw()
+                    return if is_head && app.auto_head { strip_head_body(move raw) } else { raw }
+                }
+            },
         }
     }
     let owned_req = clone_http_request(req)
@@ -1330,7 +1366,7 @@ priv fn App.prepare_dispatch(app: App, move owned_req: http.Request) -> Prepared
     }
 }
 
-priv fn App.chain_flags_for(app: App, route_id: u32) -> u8 {
+priv fn app_chain_flags_for(app: App, route_id: u32) -> u8 {
     if route_id != NO_ROUTE {
         let ridx = route_id.to_u64()
         if ridx < app.route_flags.len() {
@@ -1470,7 +1506,7 @@ priv fn app_handle_owned_request_with_log(app: App, move owned_req: http.Request
             },
         }
     } else {
-        let rflags = app.chain_flags_for(chain_route_id)
+        let rflags = app_chain_flags_for(app, chain_route_id)
         let resp = execute_pipeline(
             app.mw_store,
             app.req_id_counters.view_of(),
@@ -1510,7 +1546,7 @@ pub fn App.handle_request_with_tasks(app: App, mut req: http.Request) -> http.Re
         .Matched { ctx, chain_route_id, slot_opt, allow_mask, is_405 } => (move ctx, chain_route_id, slot_opt, allow_mask, is_405),
     }
     let chain_slice = app_chain_for(app, chain_route_id)
-    let rflags = app.chain_flags_for(chain_route_id)
+    let rflags = app_chain_flags_for(app, chain_route_id)
 
     let resp = execute_pipeline_tasks(
         app.mw_store,
