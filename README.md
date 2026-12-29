@@ -10,7 +10,7 @@
   <a href="https://simonepelosi.github.io/pulse/"><img src="https://img.shields.io/badge/website-pulse-e11d48.svg" alt="Website"></a>
   <a href="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/simonepelosi/pulse/actions/workflows/security.yml"><img src="https://github.com/simonepelosi/pulse/actions/workflows/security.yml/badge.svg" alt="Security"></a>
-  <a href="https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-blue.svg" alt="Version"></a>
+  <a href="https://github.com/simonepelosi/pulse/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1-blue.svg" alt="Version"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-v0.0.26-crimson.svg" alt="Blood"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="docs/rfc-001.md"><img src="https://img.shields.io/badge/std.Unsafe%20%2F%20FFI-zero-brightgreen.svg" alt="Zero Unsafe/FFI"></a>
@@ -22,7 +22,7 @@ A minimal, ultra-low-overhead, **Post-Quantum-by-default** HTTP web framework bu
 
 `pulse` exceeds Go Echo `v5.5.0` in both features and performance while staying 100% Blood-native: **value-returning handlers**, **compile-time typed domain errors (`IntoHttpError`)**, **`needs`-based dependency injection**, **NIST FIPS 203 (`ML-KEM-768` / `X25519-MLKEM768`) & FIPS 204 (`ML-DSA-65`) Post-Quantum crypto by default**, **zero `std.Unsafe` / zero FFI**, **100.0% symbol & line coverage**, **first-class in-memory testing (`TestApp` & cookie-jar `TestSession`)**, and **zero-overhead opt-in OpenAPI 3.1 / Swagger UI & Scalar**.
 
-> **Release `v0.2.0`:** Built and verified against **Blood `v0.0.26`** and official `pkg/http`. See [`docs/limitations.md`](docs/limitations.md) for documented compiler constraints and idiomatic workarounds.
+> **Release `v0.2.1`:** Built and verified against **Blood `v0.0.26`** and official `pkg/http`. See [`docs/limitations.md`](docs/limitations.md) for documented compiler constraints and idiomatic workarounds.
 
 ---
 
@@ -54,7 +54,7 @@ Add `pulse` (and official `pkg/http`) in one command with `blood pkg`:
 ```bash
 blood new my_api && cd my_api
 blood pkg add http
-blood pkg add github:simonepelosi/pulse@v0.2.0
+blood pkg add github:simonepelosi/pulse@v0.2.1
 blood pkg lock
 ```
 
@@ -68,7 +68,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep {
             name: "pulse"
-            source: .Git { url: "https://github.com/simonepelosi/pulse.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/simonepelosi/pulse.git", tag: "v0.2.1" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
@@ -319,7 +319,7 @@ blood check && blood test && blood lint && python3 scripts/coverage-gate.py --mi
 | [**Container Build (`Dockerfile`)**](Dockerfile) | Reproducible multi-stage Blood `v0.0.26` release build into a minimal non-root `debian:bookworm-slim` image |
 | [**LLM Context (`llms.txt`)**](llms.txt) | Concise AI-ready index of `pulse` APIs, Post-Quantum defaults, module layout, and docs |
 | [**AI Agent Skill (`skills/pulse/SKILL.md`)**](skills/pulse/SKILL.md) | Hallucination-proof coding skill for AI agents authoring `pulse` services in Blood `v0.0.26` |
-| [**Changelog (`CHANGELOG.md`)**](CHANGELOG.md) | Release notes for `v0.2.0` & `v0.1.0-alpha.1` |
+| [**Changelog (`CHANGELOG.md`)**](CHANGELOG.md) | Release notes for `v0.2.1`, `v0.2.0` & `v0.1.0-alpha.1` |
 | [**Contributing (`CONTRIBUTING.md`)**](CONTRIBUTING.md) | Verification gates, coding conventions & commit guidelines |
 
 ---
