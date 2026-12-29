@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Blood `v0.0.26` Upgrade:** Updated toolchain, CI, Pages workflow, `Dockerfile`, SHA-256 installer, locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io`), direct `html`/`tls` declarations in `package.blood` (strict `#8925` dep checking), and direct per-shard `http.Reactor` loops in `pulse.start_sharded_until` (adapting to `http.serve_sharded_until`'s new `std.Storable` bound).
+- **CI & Supply-Chain Hardening:** Pinned `Dockerfile` base image digests (with Dependabot `docker` updates), hash-pinned CI Python linters (`.github/requirements-lint.txt`), and fixed `PATH` propagation in the `blood-test-sanitizers` pre-push hook.
+
 ## [0.2.0] - 2026-12-27
 
 Major feature, performance, and **Post-Quantum Cryptography by Default** release — built and verified on **Blood `v0.0.25`**, surpassing Go Echo `v5.5.0` across router, middleware pipeline, JSON bind+validate, and real HTTP/1.1 Keep-Alive throughput while preserving **zero `std.Unsafe`, zero FFI, zero traps, and 100.0% symbol & line coverage (`1,142/1,142` symbols, `17,475/17,475` lines)**.

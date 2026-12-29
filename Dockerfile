@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage, reproducible container build for a Blood v0.0.25 + pulse HTTP server.
+# Multi-stage, reproducible container build for a Blood v0.0.26 + pulse HTTP server.
 #
 # Build (defaults to serving the pulse documentation site & JSON APIs):
 #   docker build -t pulse-server .
@@ -11,7 +11,7 @@
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS builder
 
 ARG ENTRYPOINT=pulse.examples.site.main
-ENV BLOOD_VERSION=0.0.25 \
+ENV BLOOD_VERSION=0.0.26 \
     PATH="/root/.blood/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 RUN apt-get update \
@@ -25,7 +25,7 @@ RUN apt-get update \
 
 WORKDIR /src
 
-# 1. Install pinned Blood v0.0.25 toolchain (SHA-256 verified for linux/amd64 and linux/arm64)
+# 1. Install pinned Blood v0.0.26 toolchain (SHA-256 verified for linux/amd64 and linux/arm64)
 COPY scripts/install-blood.sh scripts/install-blood.sh
 RUN bash scripts/install-blood.sh
 

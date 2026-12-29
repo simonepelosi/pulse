@@ -135,13 +135,27 @@ test "server: Unix domain socket server with graceful SIGTERM drain" {
 
 test "server: start_sharded_until ergonomic multi-core helper" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let stop = std.sync.Atomic.new<bool>(true)
+        let stop_now = std.sync.Atomic.new<bool>(true)
         let sh_cfg = ShardedConfig { addr: "127.0.0.1:0", shards: 2u64, idle_poll_ms: 5u64 }
-        start_sharded_until(sh_cfg, stop, |_shard_id| {
+        start_sharded_until(sh_cfg, stop_now, |_shard_id| {
             let a = pulse.new()
             let _ = try a.get("/ok", h_srv_ok)
             a.into_handler()
         })?
+
+        let stop_later = std.sync.Atomic.new<bool>(false)
+        scope {
+            let stopper: std.tasks.Task<(), std.tasks.NoError> = fork {
+                stop_later.store(true, std.sync.Ordering.Release)
+            }
+            let run_res: Option<()> = try start_sharded_until(sh_cfg, stop_later, |_shard_id| {
+                let a = pulse.new()
+                let _ = try a.get("/ok", h_srv_ok)
+                a.into_handler()
+            })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move stopper)
+            assert run_res is .Some(())
+        }
     }
 }
 

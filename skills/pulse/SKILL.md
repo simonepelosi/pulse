@@ -1,9 +1,9 @@
 ---
 name: pulse
-description: Build, test, and deploy ultra-fast, Post-Quantum-by-default HTTP services using the `pulse` web framework in Blood (`v0.0.25`). Use whenever creating or editing Blood web apps, REST APIs, middleware, OpenAPI 3.1 specs, JWT/cookie auth, or `TestApp` tests that depend on `pulse`.
+description: Build, test, and deploy ultra-fast, Post-Quantum-by-default HTTP services using the `pulse` web framework in Blood (`v0.0.26`). Use whenever creating or editing Blood web apps, REST APIs, middleware, OpenAPI 3.1 specs, JWT/cookie auth, or `TestApp` tests that depend on `pulse`.
 ---
 
-# `pulse` Skill (Blood `v0.0.25` / `pulse v0.2.0`)
+# `pulse` Skill (Blood `v0.0.26` / `pulse v0.2.0`)
 
 `pulse` is a minimal, ultra-low-overhead, **Post-Quantum-by-default** HTTP framework for Blood over official `pkg/http`. Everything lives in the single namespace `pulse` with **zero `std.Unsafe`** and **zero FFI**.
 
@@ -40,7 +40,7 @@ Package {
 }
 ```
 
-## 2. Critical Blood `v0.0.25` Laws (Avoid Hallucinations)
+## 2. Critical Blood `v0.0.26` Laws (Avoid Hallucinations)
 
 1. **No `mut` or `move` in variable declarations** — `let x = ...` is already reassignable; `mut` and `move` belong at **function signatures and call sites** (`f(mut x)`, `g(move y)`).
 2. **Default parameter convention is read borrow (`view`)** — do NOT write `move` at a call site when the callee borrows a value.

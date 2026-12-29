@@ -1,6 +1,6 @@
 # Contributing to `pulse`
 
-Thank you for your interest in contributing to `pulse`! Because Blood is a rapidly evolving pre-alpha language (`v0.0.25`), strict toolchain discipline and adherence to RFC-001 keep the framework fast, sound, and maintainable.
+Thank you for your interest in contributing to `pulse`! Because Blood is a rapidly evolving pre-alpha language (`v0.0.26`), strict toolchain discipline and adherence to RFC-001 keep the framework fast, sound, and maintainable.
 
 ---
 
@@ -21,7 +21,7 @@ Every contribution must honor all five pillars documented in [`docs/rfc-001.md`]
 ## Local Development Setup
 
 ### Prerequisites
-- **Blood `v0.0.25`** (`blood --version` should report `blood 0.0.25`; or install deterministically via `bash scripts/install-blood.sh`).
+- **Blood `v0.0.26`** (`blood --version` should report `blood 0.0.26`; or install deterministically via `bash scripts/install-blood.sh`).
 - **`pre-commit`** (`brew install pre-commit` or `pipx install pre-commit`).
 
 ### Local Git Hooks (Required)
