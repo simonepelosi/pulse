@@ -434,6 +434,111 @@ pub fn App.start_tls(
     app.start_tls_on_signals(addr, move tls_server, watcher, reuseport, drain_ms, lifecycle)?
 }
 
+priv linear struct PulseShard {
+    shard_id: u64
+    listener: i32
+    reactor: http.Reactor
+}
+
+priv fn pulse_wake_all(wakes: std.sync.Channel<std.sys.Waker>) {
+    wakes.close()
+    let handles: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let _ = wakes.drain(mut handles)
+    for w in move handles {
+        w.wake()
+        w.release()
+    }
+}
+
+priv fn pulse_shard_loop(
+    move shard: PulseShard,
+    stop: std.sync.Atomic<bool>,
+    idle_poll_ms: u64,
+    wakes: std.sync.Channel<std.sys.Waker>,
+    first_err: std.sync.Channel<std.sys.IoError>,
+    tok: std.tasks.CancelToken,
+    make_handler: |u64| -> PulseHandler from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let PulseShard { shard_id, listener, reactor } = move shard
+    let t = http.SocketTransport { listener }
+    defer reactor.close_sockets(t)
+    if stop.load(std.sync.Ordering.Acquire) || tok.is_cancelled() {
+        return
+    }
+    let handler = make_handler(shard_id)
+    let date_cache = http.DateCache.new()
+    let wait_ms = std.sys.Clock.now() / 1_000_000u64
+    while !stop.load(std.sync.Ordering.Acquire) && !tok.is_cancelled() {
+        try {
+            reactor.wait_capped(wait_ms, idle_poll_ms)?
+        } catch {
+            err => {
+                let _ = first_err.try_send(move err)
+                stop.store(true, std.sync.Ordering.Release)
+                tok.cancel()
+                pulse_wake_all(wakes)
+                return
+            },
+        }
+        if stop.load(std.sync.Ordering.Acquire) || tok.is_cancelled() {
+            break
+        }
+        let turn_now = date_cache.now()
+        try {
+            reactor.dispatch_with_sockets(t, mut handler, turn_now)?
+        } catch {
+            err => {
+                let _ = first_err.try_send(move err)
+                stop.store(true, std.sync.Ordering.Release)
+                tok.cancel()
+                pulse_wake_all(wakes)
+                return
+            },
+        }
+        wait_ms = turn_now.ms
+    }
+}
+
+priv fn pulse_run_shards(
+    remaining: u64,
+    stop: std.sync.Atomic<bool>,
+    idle_poll_ms: u64,
+    wakes: std.sync.Channel<std.sys.Waker>,
+    first_err: std.sync.Channel<std.sys.IoError>,
+    tok: std.tasks.CancelToken,
+    primary: std.sync.Channel<PulseShard>,
+    workers: std.sync.Channel<PulseShard>,
+    make_handler: |u64| -> PulseHandler from {},
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if remaining == 0u64 {
+        if primary.try_recv() is .Ok(shard) {
+            pulse_shard_loop(move shard, stop, idle_poll_ms, wakes, first_err, tok, make_handler)
+        }
+        pulse_wake_all(wakes)
+        return
+    }
+    scope {
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if workers.try_recv() is .Ok(shard) {
+                pulse_shard_loop(move shard, stop, idle_poll_ms, wakes, first_err, tok, make_handler)
+            }
+        }
+        pulse_run_shards(
+            remaining - 1u64,
+            stop,
+            idle_poll_ms,
+            wakes,
+            first_err,
+            tok,
+            primary,
+            workers,
+            make_handler,
+        )
+        pulse_wake_all(wakes)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move job)
+    }
+}
+
 /// Starts a shared-nothing multi-core sharded server running `cfg.shards` independent `http.Reactor`
 /// threads bound via `SO_REUSEPORT`, stopping cleanly when `stop` becomes `true`.
 /// Pass `|shard_id| { build_app().into_handler() }` as `make_handler`.
@@ -450,11 +555,105 @@ pub fn start_sharded_until(
     let ls = http.listen_shards(ip, port, shards)?
     defer http.ListenerShards.close(move ls)
     let borrowed = ls.borrowed()
-    http.serve_sharded_until<PulseHandler>(
-        borrowed.view_of(),
-        stop,
-        cfg.idle_poll_ms,
-        make_handler,
-        |move _h| {},
-    )?
+    let listeners = borrowed.view_of()
+    let count = listeners.len()
+    if count == 0u64 {
+        return
+    }
+    let max_conns = http.ServeOptions {}.max_conns
+    let wakes = std.sync.Channel.new<std.sys.Waker>(count)
+    let first_err = std.sync.Channel.new<std.sys.IoError>(1u64)
+    let primary = std.sync.Channel.new<PulseShard>(1u64)
+    let workers = std.sync.Channel.new<PulseShard>(count)
+    scope {
+        let tok = std.tasks.scope_token()
+        let ok = for i in 0u64..count {
+            if stop.load(std.sync.Ordering.Acquire) || tok.is_cancelled() {
+                pulse_wake_all(wakes)
+                break false
+            }
+            let lraw = listeners[i].raw_fd()
+            let r = try {
+                http.Reactor.open(http.Config {}, lraw, max_conns)?
+            } catch {
+                err => {
+                    let _ = first_err.try_send(move err)
+                    stop.store(true, std.sync.Ordering.Release)
+                    tok.cancel()
+                    pulse_wake_all(wakes)
+                    break false
+                },
+            }
+            let w = try {
+                r.waker()?
+            } catch {
+                err => {
+                    let t = http.SocketTransport { listener: lraw }
+                    r.close_sockets(t)
+                    let _ = first_err.try_send(move err)
+                    stop.store(true, std.sync.Ordering.Release)
+                    tok.cancel()
+                    pulse_wake_all(wakes)
+                    break false
+                },
+            }
+            match wakes.try_send(move w) {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    item.release()
+                    let t = http.SocketTransport { listener: lraw }
+                    r.close_sockets(t)
+                    pulse_wake_all(wakes)
+                    break false
+                },
+            }
+            let prepared = PulseShard { shard_id: i, listener: lraw, reactor: move r }
+            let send_res = if i == 0u64 {
+                primary.try_send(move prepared)
+            } else {
+                workers.try_send(move prepared)
+            }
+            match move send_res {
+                .Ok(()) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    let PulseShard { shard_id: _, listener, reactor } = move item
+                    let t = http.SocketTransport { listener }
+                    reactor.close_sockets(t)
+                    pulse_wake_all(wakes)
+                    break false
+                },
+            }
+        } else {
+            true
+        }
+        if ok {
+            pulse_run_shards(
+                count - 1u64,
+                stop,
+                cfg.idle_poll_ms,
+                wakes,
+                first_err,
+                tok,
+                primary,
+                workers,
+                make_handler,
+            )
+        }
+    }
+    primary.close_drain(|move s: PulseShard| {
+        let PulseShard { shard_id: _, listener, reactor } = move s
+        let t = http.SocketTransport { listener }
+        reactor.close_sockets(t)
+    })
+    workers.close_drain(|move s: PulseShard| {
+        let PulseShard { shard_id: _, listener, reactor } = move s
+        let t = http.SocketTransport { listener }
+        reactor.close_sockets(t)
+    })
+    wakes.close_drain(|move w: std.sys.Waker| { w.release() })
+    let err_out: Option<std.sys.IoError> = if first_err.try_recv() is .Ok(err) { .Some(err) } else { .None }
+    std.sync.Channel.release(move first_err)
+    if err_out is .Some(err) {
+        fail err
+    }
 }

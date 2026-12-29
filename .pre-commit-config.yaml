@@ -115,9 +115,8 @@ repos:
       - id: blood-test-sanitizers
         name: blood test --asan & --ubsan (pre-push)
         entry: >-
-          bash -c 'PATH="$HOME/.blood/bin:$PATH"
-          BLOOD_NO_VERDICT_CACHE=1 blood test --asan &&
-          BLOOD_NO_VERDICT_CACHE=1 blood test --ubsan'
+          bash -c 'export PATH="$HOME/.blood/bin:$PATH" BLOOD_NO_VERDICT_CACHE=1;
+          blood test --asan && blood test --ubsan'
         language: system
         pass_filenames: false
         stages: [pre-push, manual]

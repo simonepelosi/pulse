@@ -1,6 +1,6 @@
-# Known Blood Pre-Alpha (`v0.0.25`) Limitations & Workarounds
+# Known Blood Pre-Alpha (`v0.0.26`) Limitations & Workarounds
 
-This document tracks genuine compiler or standard library constraints observed while building `pulse` on Blood `v0.0.25`, along with the idiomatic workarounds adopted.
+This document tracks genuine compiler or standard library constraints observed while building `pulse` on Blood `v0.0.26`, along with the idiomatic workarounds adopted.
 
 ## 1. Stored Function Pointers (`fn(...)`) Cannot Capture, Declare `needs`/`fails`, or Carry `from {}`
 - **Observed compiler diagnostics:**
@@ -37,7 +37,7 @@ This document tracks genuine compiler or standard library constraints observed w
 - **Idiomatic workaround:**
   - `pulse.Dispatch` is declared `pub shareable service Dispatch` so user repositories and dispatch layers stay `Portable + Shareable`.
   - Preemptive `Timeout` middleware (`App.handle_request_with_tasks`) executes directly without requiring a non-`Portable` `App`-holding layer on the `provide` stack; `TestApp.send_full` frames HTTP/1.1 directly through `pkg/http`'s wire parser/serializer so preemptive timeout tests run end-to-end under `std.tasks.PoolTasks`.
-  - In production sharded servers (`pulse.start_sharded_until` / `http.serve_sharded_until`), each shard worker runs its own single-threaded reactor / `http.Handler` or multi-process `SO_REUSEPORT` listener without shipping `fn`-bearing layers across task boundaries.
+  - In production sharded servers (`pulse.start_sharded_until`), each shard worker constructs and owns its own `PulseHandler` inside its thread-local `http.Reactor` loop (avoiding `http.serve_sharded_until`'s `std.Storable` bound on `fn`-bearing handlers in Blood `v0.0.26`), or runs multi-process `SO_REUSEPORT` listeners without shipping `fn`-bearing layers across task boundaries.
 
 ## 6. Upstream `pkg/http` `BoundServer.run*` BIR Lowering Failure (`uring_stream.blood:855`)
 - **Observed compiler diagnostic:**

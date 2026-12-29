@@ -169,7 +169,7 @@ pub fn App.start_reuseport(move app: App, addr: str, options: http.ServeOptions 
 }
 
 /// Low-level `http.Handler` adapter wrapping a pure `pulse.App` for multi-core sharded serving via
-/// `http.listen_shards` + `http.serve_sharded_until<pulse.PulseHandler>`.
+/// `pulse.start_sharded_until` (per-shard `http.Reactor` loops over `http.listen_shards`).
 ///
 /// Each shard thread constructs and owns its own `PulseHandler` (shared-nothing architecture),
 /// giving lock-free multi-core scaling with zero cross-thread contention on routing or handlers
