@@ -30,7 +30,7 @@ Add `pulse` (and `http`) to your Blood package using `blood pkg`:
 blood new my_api
 cd my_api
 blood pkg add http
-blood pkg add github:simonepelosi/pulse@v0.2.0
+blood pkg add github:simonepelosi/pulse@v0.2.1
 blood pkg lock
 ```
 

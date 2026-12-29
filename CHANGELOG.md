@@ -7,8 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **Blood `v0.0.26` Upgrade:** Updated toolchain, CI, Pages workflow, `Dockerfile`, SHA-256 installer, locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io`), direct `html`/`tls` declarations in `package.blood` (strict `#8925` dep checking), and direct per-shard `http.Reactor` loops in `pulse.start_sharded_until` (adapting to `http.serve_sharded_until`'s new `std.Storable` bound).
-- **CI & Supply-Chain Hardening:** Pinned `Dockerfile` base image digests (with Dependabot `docker` updates), hash-pinned CI Python linters (`.github/requirements-lint.txt`), and fixed `PATH` propagation in the `blood-test-sanitizers` pre-push hook.
+## [0.2.1] - 2026-12-29
+
+Maintenance, performance, developer experience, supply-chain hardening, and **Blood `v0.0.26`** release — 100% API-compatible with `v0.2.0`, preserving **zero `std.Unsafe`, zero FFI, zero traps, `0` lint findings, `0` dead private defs, and 100.0% symbol & line coverage**.
+
+### Blood `v0.0.26` Compatibility
+- **Blood `v0.0.26` Upgrade (#25):** Updated toolchain, CI matrix, GitHub Pages workflow, `Dockerfile`, SHA-256 installer, and locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io`) to **Blood `v0.0.26` (`5e39bf1df33b`)**.
+- **Strict Dependency Declarations (`#8925`):** Declared `html` and `tls` as direct dependencies in `package.blood`.
+- **Sharded Multi-Core Serving (`std.Storable`):** Updated `pulse.start_sharded_until` to drive per-shard `http.Reactor` loops directly with `std.sys.Waker` supervision and linear teardown, keeping `PulseHandler`'s zero-copy pure-handler dispatch compatible with `http.serve_sharded_until`'s new `std.Storable` bound.
+
+### Performance & Developer Experience
+- **Single-Lookup Wire Dispatch (#21):** Eliminated redundant radix lookups and allocations on `PulseHandler` hot paths (`/healthz`, `/readyz`, `/metrics`, default `404`/`405`, OpenAPI `PreparedReply`, and single-lookup middleware pipelines).
+- **Official Self-Hosted Site & DX Assets (#17, #18, #19, #20, #22, #23):** Added the GitHub Pages website generated directly by `pulse` (`examples/site.blood` + `html.Buffer` + OpenAPI 3.1), minimal Blood/ECG brand assets, `llms.txt`, AI Agent Skill (`skills/pulse/SKILL.md`), 50-line starter (`examples/hello.blood`), and reproducible multi-stage `Dockerfile`.
+
+### Security & Supply-Chain Hardening
+- **OpenSSF Scorecard `Pinned-Dependencies` 10/10 (#24):** Pinned `Dockerfile` `debian:bookworm-slim` builder and runtime stages to their multi-arch OCI manifest digest (with automated Dependabot `docker` updates), hash-pinned CI Python linters in `.github/requirements-lint.txt` (`--require-hashes --only-binary=:all:`), and fixed `PATH` propagation in the `blood-test-sanitizers` pre-push hook.
 
 ## [0.2.0] - 2026-12-27
 

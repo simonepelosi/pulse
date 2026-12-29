@@ -157,7 +157,7 @@ priv fn build_bench_catalog() -> BenchCatalog {
 
 priv fn build_module_catalog() -> ModuleCatalog {
     ModuleCatalog {
-        version: "0.2.0",
+        version: "0.2.1",
         total_symbols: 1142u64,
         symbol_coverage_pct: "100.0%",
         modules: [
@@ -239,7 +239,7 @@ priv fn write_head(mut b: html.Buffer) {
         ("name", "description"),
         ("content", "A minimal, ultra-low-overhead, Post-Quantum-by-default HTTP web framework built natively for the Blood programming language. Faster than Go Echo v5.5 with zero Unsafe, zero FFI, and 100% symbol coverage."),
     ])
-    b.void_element("meta", [("name", "generator"), ("content", "pulse v0.2.0 (Blood v0.0.26)")])
+    b.void_element("meta", [("name", "generator"), ("content", "pulse v0.2.1 (Blood v0.0.26)")])
     b.void_element("meta", [("name", "theme-color"), ("content", "#070a12")])
     b.void_element("link", [("rel", "canonical"), ("href", "https://simonepelosi.github.io/pulse/")])
     b.void_element("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "./favicon.svg")])
@@ -273,7 +273,7 @@ priv fn write_header(mut b: html.Buffer) {
     b.open("a", [("class", "brand"), ("href", "#top"), ("aria-label", "pulse home")])
     b.raw_trusted("<svg class=\"brand-mark\" viewBox=\"0 0 256 256\" width=\"34\" height=\"34\" aria-hidden=\"true\"><defs><linearGradient id=\"nav-fill\" x1=\"0%\" y1=\"0%\" x2=\"0%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#f01945\" stop-opacity=\"0.28\"/><stop offset=\"100%\" stop-color=\"#8c0a24\" stop-opacity=\"0.14\"/></linearGradient><linearGradient id=\"nav-stroke\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\"><stop offset=\"0%\" stop-color=\"#ff3b61\"/><stop offset=\"100%\" stop-color=\"#c70f33\"/></linearGradient><mask id=\"nav-cut\"><rect x=\"-140\" y=\"-140\" width=\"280\" height=\"280\" fill=\"#fff\"/><rect x=\"-92\" y=\"18\" width=\"28\" height=\"24\" fill=\"#000\"/><rect x=\"64\" y=\"18\" width=\"28\" height=\"24\" fill=\"#000\"/></mask></defs><g transform=\"translate(128, 128)\"><path d=\"M 0 -108 C 0 -108 78 -18 78 34 C 78 78 43 108 0 108 C -43 108 -78 78 -78 34 C -78 -18 0 -108 0 -108 Z\" fill=\"url(#nav-fill)\"/><path d=\"M 0 -108 C 0 -108 78 -18 78 34 C 78 78 43 108 0 108 C -43 108 -78 78 -78 34 C -78 -18 0 -108 0 -108 Z\" fill=\"none\" stroke=\"url(#nav-stroke)\" stroke-width=\"8\" stroke-linejoin=\"round\" mask=\"url(#nav-cut)\"/><path d=\"M -104 30 L -52 30 L -52 -20 L -52 30 M -52 9 L -45 2 L -35 2 L -29 8 L -29 30 L -11 30 L -11 -22 L -11 24 L -5 30 L 13 30 M -19 2 L -2 2 M 13 30 L 13 -44 L 13 24 L 19 30 L 34 30 M 5 2 L 22 2 M 34 30 L 34 66 L 34 2 L 50 2 L 56 8 L 56 24 L 50 30 L 34 30 M 50 30 L 104 30\" fill=\"none\" stroke=\"url(#nav-stroke)\" stroke-width=\"9\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"13\" cy=\"-44\" r=\"8\" fill=\"#f8fafc\" stroke=\"#e11d48\" stroke-width=\"4\"/></g></svg>")
     b.element("span", [("class", "brand-name")], "pulse")
-    b.element("span", [("class", "version-pill")], "v0.2.0")
+    b.element("span", [("class", "version-pill")], "v0.2.1")
     b.close("a")
 
     b.open("nav", [("class", "nav-links"), ("aria-label", "Primary navigation")])
@@ -308,7 +308,7 @@ priv fn write_header(mut b: html.Buffer) {
     b.element("a", [("href", "#quickstart")], "Quickstart")
     b.element("a", [("href", "#docs")], "Docs")
     b.element("a", [("href", "./docs/")], "Live Swagger UI")
-    b.element("a", [("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Release v0.2.0")
+    b.element("a", [("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.1"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Release v0.2.1")
     b.close("div")
     b.close("header")
 }
@@ -322,9 +322,9 @@ priv fn write_hero(mut b: html.Buffer) {
     b.element("span", [("class", "dot")], "")
     b.text("Post-Quantum Default · NIST FIPS 203/204")
     b.close("a")
-    b.open("a", [("class", "badge badge-blood"), ("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"), ("target", "_blank"), ("rel", "noopener noreferrer")])
+    b.open("a", [("class", "badge badge-blood"), ("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.1"), ("target", "_blank"), ("rel", "noopener noreferrer")])
     b.element("span", [("class", "dot")], "")
-    b.text("v0.2.0 · Blood v0.0.26 · Built by pulse")
+    b.text("v0.2.1 · Blood v0.0.26 · Built by pulse")
     b.close("a")
     b.close("div")
 
@@ -661,14 +661,14 @@ priv fn write_footer(mut b: html.Buffer) {
 
     b.open("div", [("class", "footer-left")])
     b.element("strong", [], "pulse")
-    b.element("span", [], "v0.2.0 · Rendered by pulse + Blood html DSL · MIT License · © 2026 Simone Pelosi")
+    b.element("span", [], "v0.2.1 · Rendered by pulse + Blood html DSL · MIT License · © 2026 Simone Pelosi")
     b.close("div")
 
     b.open("div", [("class", "footer-links")])
     b.element("a", [("href", "./docs/")], "Swagger UI")
     b.element("a", [("href", "./openapi.json")], "OpenAPI 3.1")
     b.element("a", [("href", "https://github.com/simonepelosi/pulse"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Repository")
-    b.element("a", [("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.0"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Releases")
+    b.element("a", [("href", "https://github.com/simonepelosi/pulse/releases/tag/v0.2.1"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Releases")
     b.element("a", [("href", "https://github.com/simonepelosi/pulse/blob/main/CHANGELOG.md"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Changelog")
     b.element("a", [("href", "https://github.com/anomalyco/blood"), ("target", "_blank"), ("rel", "noopener noreferrer")], "Blood Lang")
     b.close("div")
@@ -766,8 +766,8 @@ pub fn build_site_app() -> pulse.App fails { pulse.RouteError } {
 
     let oapi_cfg = pulse.OpenApiConfig {
         title: "pulse Official Website & Benchmarks API",
-        version: "0.2.0",
-        description: "Auto-generated by pulse v0.2.0 (Blood v0.0.26) from @derive(pulse.ToSchema) models.",
+        version: "0.2.1",
+        description: "Auto-generated by pulse v0.2.1 (Blood v0.0.26) from @derive(pulse.ToSchema) models.",
         spec_path: "/openapi.json",
         docs_path: "/docs",
         ui: pulse.DocsUi.Swagger,
@@ -921,7 +921,7 @@ test "site generator exports HTML5, JSON APIs, OpenAPI 3.1, and Swagger UI via p
             run_site_cli([])?
             let idx = std.sys.Fs.read_text("site/index.html")?
             assert(idx.starts_with("<!DOCTYPE html>"))
-            assert(idx.contains("pulse v0.2.0 (Blood v0.0.26)"))
+            assert(idx.contains("pulse v0.2.1 (Blood v0.0.26)"))
             assert(idx.contains("Post-Quantum cryptography by default"))
             assert(idx.contains("./docs/"))
 
