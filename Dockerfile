@@ -8,7 +8,7 @@
 # Override ENTRYPOINT to compile any other `pub fn main()` in your Blood package:
 #   docker build --build-arg ENTRYPOINT=my_api.main -t my-api .
 
-FROM debian:bookworm-slim AS builder
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS builder
 
 ARG ENTRYPOINT=pulse.examples.site.main
 ENV BLOOD_VERSION=0.0.25 \
@@ -42,7 +42,7 @@ COPY blood-lint.json ./
 RUN mkdir -p /out \
     && blood build "${ENTRYPOINT}" -o /out/pulse-server --release --opt 3 --lto thin
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

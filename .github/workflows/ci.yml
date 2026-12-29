@@ -181,7 +181,7 @@ jobs:
 
       - name: Python lint & format check (ruff)
         run: |
-          python3 -m pip install --quiet --disable-pip-version-check ruff==0.17.8 yamllint==1.38.0
+          python3 -m pip install -q --disable-pip-version-check --require-hashes --only-binary=:all: -r .github/requirements-lint.txt
           ruff check scripts/
           ruff format --check scripts/
           yamllint -c .yamllint.yml --strict .github/ .pre-commit-config.yaml .yamllint.yml
