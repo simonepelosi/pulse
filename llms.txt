@@ -4,7 +4,7 @@
 
 - **Repository**: https://github.com/simonepelosi/pulse
 - **Website & Live OpenAPI Docs**: https://simonepelosi.github.io/pulse/
-- **Release**: `v0.2.1` (pinned to Blood `v0.0.28`)
+- **Release**: `v0.3.0` (pinned to Blood `v0.0.28`)
 - **License**: MIT
 
 ## Quick Install
@@ -12,7 +12,7 @@
 ```bash
 blood new my_api && cd my_api
 blood pkg add http
-blood pkg add github:simonepelosi/pulse@v0.2.1
+blood pkg add github:simonepelosi/pulse@v0.3.0
 blood pkg lock
 ```
 
@@ -26,7 +26,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep {
             name: "pulse"
-            source: .Git { url: "https://github.com/simonepelosi/pulse.git", tag: "v0.2.1" }
+            source: .Git { url: "https://github.com/simonepelosi/pulse.git", tag: "v0.3.0" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
