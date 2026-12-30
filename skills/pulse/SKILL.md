@@ -1,9 +1,9 @@
 ---
 name: pulse
-description: Build, test, and deploy ultra-fast, Post-Quantum-by-default HTTP services using the `pulse` web framework in Blood (`v0.0.26`). Use whenever creating or editing Blood web apps, REST APIs, middleware, OpenAPI 3.1 specs, JWT/cookie auth, or `TestApp` tests that depend on `pulse`.
+description: Build, test, and deploy ultra-fast, Post-Quantum-by-default HTTP services using the `pulse` web framework in Blood (`v0.0.28`). Use whenever creating or editing Blood web apps, REST APIs, middleware, OpenAPI 3.1 specs, JWT/cookie auth, or `TestApp` tests that depend on `pulse`.
 ---
 
-# `pulse` Skill (Blood `v0.0.26` / `pulse v0.2.1`)
+# `pulse` Skill (Blood `v0.0.28` / `pulse v0.2.1`)
 
 `pulse` is a minimal, ultra-low-overhead, **Post-Quantum-by-default** HTTP framework for Blood over official `pkg/http`. Everything lives in the single namespace `pulse` with **zero `std.Unsafe`** and **zero FFI**.
 
@@ -33,14 +33,14 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
 
-## 2. Critical Blood `v0.0.26` Laws (Avoid Hallucinations)
+## 2. Critical Blood `v0.0.28` Laws (Avoid Hallucinations)
 
 1. **No `mut` or `move` in variable declarations** — `let x = ...` is already reassignable; `mut` and `move` belong at **function signatures and call sites** (`f(mut x)`, `g(move y)`).
 2. **Default parameter convention is read borrow (`view`)** — do NOT write `move` at a call site when the callee borrows a value.
@@ -185,7 +185,7 @@ Use `pulse.test_session(app)` when testing cookies, sessions, or CSRF double-sub
 ## 8. Production Serving & Verification
 
 - Single-reactor TCP with graceful `SIGINT`/`SIGTERM` drain: `app.start("0.0.0.0:8080")?`
-- TLS 1.3: `app.start_tls("0.0.0.0:8443", tls_server)?`
+- TLS 1.3 (provide `tls.Unaudited` or `tls.awslc.Live` for `tls.Tls`): `app.start_tls("0.0.0.0:8443", move tls_server)?`
 - Unix domain socket: `app.start_unix("/run/app.sock")?`
 - Multi-process `SO_REUSEPORT`: `app.start_reuseport("0.0.0.0:8080")?`
 - Multi-core shared-nothing shards (uses `PulseHandler` single-lookup wire fast path): `pulse.start_sharded_until(cfg, stop_flag, |_shard| build_app().into_handler())?`

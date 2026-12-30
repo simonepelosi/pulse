@@ -466,6 +466,7 @@ test "coverage: App.start* lifecycle entrypoints and TLS 1.3 ephemeral server" {
         Dispatch.None,
         std.Log.Null,
         LiveStream.None,
+        tls.Unaudited,
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,

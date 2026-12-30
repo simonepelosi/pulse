@@ -308,43 +308,46 @@ pub fn App.start_unix(
     app.start_unix_on_signals(socket_path, watcher, options, lifecycle)?
 }
 
-/// Builds a `tls.TlsServer` (ALPN `["http/1.1"]`, fallback identity 0) directly from PEM certificate
-/// chain and private key bytes.
+/// Builds a `tls.Server` (ALPN `["http/1.1"]`, fallback identity 0) directly from PEM certificate
+/// chain and private key bytes via the active `tls.Tls` capability (e.g. `tls.Unaudited` or `tls.awslc.Live`).
 pub fn tls_server_from_pem(
     cert_pem: [u8],
     key_pem: [u8],
     move names: Vec<str> = ["localhost"],
-) -> tls.TlsServer fails { tls.ServerConfigError } {
+) -> tls.Server
+    needs { tls.Tls }
+    fails { tls.Error, tls.ServerConfigError }
+{
     let id = tls.ServerIdentity.from_pem(cert_pem, key_pem, move names)?
     let cfg = tls.ServerConfig {
         identities: [move id],
         fallback: .Some(0u64),
         alpn: ["http/1.1"],
     }
-    tls.TlsServer.from_config(move cfg)?
+    tls.Tls.open_server(move cfg)?
 }
 
-/// Loads PEM certificate chain and private key files from disk (`needs { std.sys.Fs }`) and
-/// builds a `tls.TlsServer` ready for `app.start_tls(...)` (Echo `StartTLS` ergonomics).
+/// Loads PEM certificate chain and private key files from disk (`needs { std.sys.Fs, tls.Tls }`)
+/// and builds a `tls.Server` ready for `app.start_tls(...)` (Echo `StartTLS` ergonomics).
 pub fn tls_server_from_files(
     cert_path: str,
     key_path: str,
     move names: Vec<str> = ["localhost"],
-) -> tls.TlsServer
-    needs { std.sys.Fs }
-    fails { std.sys.IoError, tls.ServerConfigError }
+) -> tls.Server
+    needs { std.sys.Fs, tls.Tls }
+    fails { std.sys.IoError, tls.Error, tls.ServerConfigError }
 {
     let cert_bytes = std.sys.Fs.read(cert_path)?
     let key_bytes = std.sys.Fs.read(key_path)?
     tls_server_from_pem(cert_bytes.view_of(), key_bytes.view_of(), move names)?
 }
 
-/// Starts `app` over TLS 1.3 (`tls.TlsServer`) using `pkg/http`'s `http.BoundServer.run_tls_on_signals`
+/// Starts `app` over TLS 1.3 (`tls.Server`) using `pkg/http`'s `http.BoundServer.run_tls_on_signals`
 /// with graceful signal drain, `LiveStream` support, and lifecycle hooks.
 pub fn App.start_tls_on_signals(
     move app: App,
     addr: str,
-    move tls_server: tls.TlsServer,
+    move tls_server: tls.Server,
     signals: std.sys.SignalWatcher,
     reuseport: bool = false,
     drain_ms: u64 = 5000u64,
@@ -354,6 +357,7 @@ pub fn App.start_tls_on_signals(
         Dispatch,
         std.Log,
         LiveStream,
+        tls.Tls,
         http.Ticker,
         http.SseHub,
         http.WorkerLane,
@@ -370,7 +374,7 @@ pub fn App.start_tls_on_signals(
         app.to_server_config(addr, reuseport, drain_ms)?
     } catch {
         e => {
-            tls_server.close()
+            tls.Tls.close_server(move tls_server)
             fail e
         },
     }
@@ -378,7 +382,7 @@ pub fn App.start_tls_on_signals(
         http.BoundServer.bind(move cfg)?
     } catch {
         e => {
-            tls_server.close()
+            tls.Tls.close_server(move tls_server)
             fail e
         },
     }
@@ -401,7 +405,7 @@ pub fn App.start_tls_on_signals(
 pub fn App.start_tls(
     move app: App,
     addr: str,
-    move tls_server: tls.TlsServer,
+    move tls_server: tls.Server,
     reuseport: bool = false,
     drain_ms: u64 = 5000u64,
     lifecycle: ServerLifecycle = ServerLifecycle.default(),
@@ -410,6 +414,7 @@ pub fn App.start_tls(
         Dispatch,
         std.Log,
         LiveStream,
+        tls.Tls,
         http.Ticker,
         http.SseHub,
         http.WorkerLane,
@@ -426,7 +431,7 @@ pub fn App.start_tls(
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     } catch {
         e => {
-            tls_server.close()
+            tls.Tls.close_server(move tls_server)
             fail e
         },
     }

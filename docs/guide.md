@@ -1,6 +1,6 @@
 # `pulse` Developer Guide
 
-A complete, practical manual covering every API and idiom in `pulse`. All code snippets are verified against **Blood `v0.0.26`**.
+A complete, practical manual covering every API and idiom in `pulse`. All code snippets are verified against **Blood `v0.0.28`**.
 
 ---
 
@@ -394,7 +394,7 @@ let r_to = client.send_full(pulse.TestRequest.get("/slow"))?
 `App.start`, `App.start_with`, `App.start_with_log`, `App.start_with_lifecycle`, `App.start_exchange`, `App.start_tls`, `App.start_unix`, and `App.start_reuseport` automatically apply `app.serve_options()` (syncing global `BodyLimit` into `http.Config.max_body`) and accept IPv4 (`"0.0.0.0:8080"`, `":8080"`) or IPv6 (`"[::]:8080"`) bind addresses:
 
 ```blood
-// Native TLS 1.3 from PEM files
+// Native TLS 1.3 from PEM files (provide `tls.Unaudited` or `tls.awslc.Live` at `main`)
 let tls_srv = pulse.tls_server_from_files("/etc/ssl/cert.pem", "/etc/ssl/key.pem")?
 app.start_tls("[::]:8443", move tls_srv)?
 
