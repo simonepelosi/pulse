@@ -162,22 +162,24 @@ test "server: start_sharded_until ergonomic multi-core helper" {
 test "server: TLS PEM and file loaders reject invalid or missing PEM cleanly" {
     let _ = ServerLifecycle.default()
     let _ = ShardedConfig.default()
-    let bad_tls = try tls_server_from_pem(b"not-a-cert", b"not-a-key")
-    assert match move bad_tls {
-        .Err(_) => true,
-        .Ok(srv) => {
-            srv.close()
-            false
-        },
-    }
-    provide { std.sys.Host } {
-        let missing_tls: Option<tls.TlsServer> = try tls_server_from_files("/nonexistent/pulse-cert.pem", "/nonexistent/pulse-key.pem")
-        assert match move missing_tls {
+    provide { tls.Unaudited } {
+        let bad_tls: Option<tls.Server> = try tls_server_from_pem(b"not-a-cert", b"not-a-key")
+        assert match move bad_tls {
             .None => true,
             .Some(srv) => {
-                srv.close()
+                tls.Tls.close_server(move srv)
                 false
             },
+        }
+        provide { std.sys.Host } {
+            let missing_tls: Option<tls.Server> = try tls_server_from_files("/nonexistent/pulse-cert.pem", "/nonexistent/pulse-key.pem")
+            assert match move missing_tls {
+                .None => true,
+                .Some(srv) => {
+                    tls.Tls.close_server(move srv)
+                    false
+                },
+            }
         }
     }
 }

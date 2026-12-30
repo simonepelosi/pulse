@@ -69,7 +69,7 @@ pub fn pulse_pq_status() -> PqSecurityReport {
         cookie_mac_default: "HMAC-SHA-512",
         token_entropy_bits: 256u64,
         tls_ciphers_pq_safe: true,
-        tls_kex_status: "pkg/tls v0.0.26 offers X25519/Secp256r1; X25519MLKEM768 (0x11ec) pending upstream pkg/tls — use PQ edge termination or pulse pq_seal/pq_open envelopes for end-to-end PQ confidentiality",
+        tls_kex_status: "pkg/tls v0.0.28 offers X25519/Secp256r1/Secp384r1; X25519MLKEM768 (0x11ec) pending upstream pkg/tls — use PQ edge termination or pulse pq_seal/pq_open envelopes for end-to-end PQ confidentiality",
     }
 }
 

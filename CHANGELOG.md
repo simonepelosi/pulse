@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Blood `v0.0.28` Upgrade:** Updated toolchain, CI, GitHub Pages workflow, `Dockerfile`, SHA-256 installer, locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io` at `c3b7430d145e`), and root `Grant { source: .Blood, ... }` declarations in `package.blood`.
+- **Explicit `tls.Tls` Capability (`v0.0.27`/`v0.0.28`):** Migrated `tls_server_from_pem`, `tls_server_from_files`, `App.start_tls`, and `App.start_tls_on_signals` from `tls.TlsServer` to `tls.Server` + `needs { tls.Tls }` (`tls.Tls.open_server` / `close_server`), letting callers choose `tls.Unaudited` (pure Blood) or `tls.awslc.Live` (AWS-LC) at `main`/`test` while keeping `pulse` 100% zero-`Unsafe` and zero-FFI.
+
 ## [0.2.1] - 2026-12-29
 
 Maintenance, performance, developer experience, supply-chain hardening, and **Blood `v0.0.26`** release — 100% API-compatible with `v0.2.0`, preserving **zero `std.Unsafe`, zero FFI, zero traps, `0` lint findings, `0` dead private defs, and 100.0% symbol & line coverage**.

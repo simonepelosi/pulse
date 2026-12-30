@@ -125,7 +125,7 @@ Each `RateLimitTable` uses power-of-2 capacity open-addressed hash slots keyed w
 
 ## 5. Dual-Mode `needs` Dependency Injection
 
-Blood `v0.0.26` separates pure stored `fn(...)` pointers from capability-bearing `service` + `layer` definitions (see [`limitations.md`](limitations.md)). `pulse` embraces this cleanly with two interoperable handler modes inside one `App`:
+Blood `v0.0.28` separates pure stored `fn(...)` pointers from capability-bearing `service` + `layer` definitions (see [`limitations.md`](limitations.md)). `pulse` embraces this cleanly with two interoperable handler modes inside one `App`:
 
 - **Mode A (`needs` DI — `pub shareable service pulse.Dispatch`):** Routes register against `u32` handler IDs (`app.get_id`, `group.post_id`). The application provides a `layer` for `pulse.Dispatch` whose `handle(handler_id, mut c)` calls domain handlers declaring narrow `needs { UserRepo, Clock, ... }` and `fails { DomainError }`, bridging errors via `pulse.map_err(try handler(c))?`. Because `Dispatch.handle` declares `from {}`, zero buffer copies cross the dispatch boundary.
 - **Mode B (Direct Pure Handlers):** Stateless handlers (`fn(move Context) -> Result<Response, HttpError>`) register directly via `app.get("/health", health)` with zero boilerplate and verified zero buffer copies.
@@ -147,6 +147,6 @@ Blood `v0.0.26` separates pure stored `fn(...)` pointers from capability-bearing
 `pulse` supports four production deployment models on top of `pkg/http`:
 
 1. **Single-Reactor (`App.start` / `App.start_with_lifecycle` / `App.start_unix`):** Single event-loop thread via `http.serve_on_signals` over IPv4, IPv6, or Unix domain sockets with graceful signal drain and startup/shutdown lifecycle hooks.
-2. **TLS 1.3 & Live Streaming (`App.start_tls` / `App.start_exchange` + `PulseExchange` / `LiveStream`):** Native TLS 1.3 (`tls.TlsServer`) and effect-polymorphic live streaming (`Outcome.Pull`, `Outcome.Sse`, `Outcome.Upgrade`, `Outcome.Pipe`) bridging `pulse.App` onto `pkg/http`'s `http.Exchange` reactor.
+2. **TLS 1.3 & Live Streaming (`App.start_tls` / `App.start_exchange` + `PulseExchange` / `LiveStream`):** Native TLS 1.3 (`tls.Server` via explicit `needs { tls.Tls }`: `tls.Unaudited` pure-Blood or `tls.awslc.Live`) and effect-polymorphic live streaming (`Outcome.Pull`, `Outcome.Sse`, `Outcome.Upgrade`, `Outcome.Pipe`) bridging `pulse.App` onto `pkg/http`'s `http.Exchange` reactor.
 3. **Multi-Core Shared-Nothing Shards (`pulse.start_sharded_until` + `PulseHandler`):** Spawns `N` independent `http.Reactor` threads bound to the same port with `SO_REUSEPORT`. Each shard owns its own `PulseHandler` (zero shared mutable state, zero lock contention, zero GC pauses), sustaining **~203k req/s** in **~3–4 MiB RSS**.
 4. **Multi-Process Horizontal Scaling (`App.start_reuseport`):** Launches `N` independent OS processes bound to the same TCP port with `SO_REUSEPORT` for Mode A `needs { Dispatch }` services with OS-level isolation.
