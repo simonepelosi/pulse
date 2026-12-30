@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **Blood `v0.0.28` Upgrade:** Updated toolchain, CI, GitHub Pages workflow, `Dockerfile`, SHA-256 installer, locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io` at `c3b7430d145e`), and root `Grant { source: .Blood, ... }` declarations in `package.blood`.
-- **Explicit `tls.Tls` Capability (`v0.0.27`/`v0.0.28`):** Migrated `tls_server_from_pem`, `tls_server_from_files`, `App.start_tls`, and `App.start_tls_on_signals` from `tls.TlsServer` to `tls.Server` + `needs { tls.Tls }` (`tls.Tls.open_server` / `close_server`), letting callers choose `tls.Unaudited` (pure Blood) or `tls.awslc.Live` (AWS-LC) at `main`/`test` while keeping `pulse` 100% zero-`Unsafe` and zero-FFI.
+## [0.3.0] - 2026-12-30
+
+**Blood `v0.0.28`** compatibility and **pluggable `tls.Tls` capability** release — preserving **zero `std.Unsafe`, zero FFI, zero traps, `0` lint findings, `0` dead private defs, and 100.0% symbol & line coverage (`657/657` symbols, `7,306/7,306` lines)**.
+
+### Breaking Changes
+- **Explicit `tls.Tls` Capability for TLS 1.3 Servers (#27):** Migrated `tls_server_from_pem`, `tls_server_from_files`, `App.start_tls`, and `App.start_tls_on_signals` from `tls.TlsServer` to `tls.Server` + `needs { tls.Tls }` (`tls.Tls.open_server` / `close_server`), matching Blood `v0.0.27`/`v0.0.28` `pkg/http`. Callers now select their TLS backend once at `main`/`test` (`tls.Unaudited` pure-Blood or `tls.awslc.Live` statically linked AWS-LC) while `pulse` remains 100% zero-`Unsafe` and zero-FFI.
+- **Root `Grant.source` in `package.blood` (#27):** Downstream manifests targeting Blood `v0.0.27+` / `v0.0.28` require `source: .Blood` on root `Grant` entries.
+
+### Blood `v0.0.28` Toolchain & Dependencies
+- **Blood `v0.0.28` Upgrade (#27):** Updated toolchain, CI matrix, GitHub Pages workflow, `Dockerfile`, SHA-256 installer, locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io` at `c3b7430d145e`), P-384 ECDHE transport status (`pulse_pq_status()`), docs, `llms.txt`, AI Agent Skill, and self-hosted site.
 
 ## [0.2.1] - 2026-12-29
 
