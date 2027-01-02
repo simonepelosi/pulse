@@ -3,7 +3,7 @@ name: pulse
 description: Build, test, and deploy ultra-fast, Post-Quantum-by-default HTTP services using the `pulse` web framework in Blood (`v0.0.30`). Use whenever creating or editing Blood web apps, REST APIs, middleware, OpenAPI 3.1 specs, JWT/cookie auth, or `TestApp` tests that depend on `pulse`.
 ---
 
-# `pulse` Skill (Blood `v0.0.30` / `pulse v0.3.0`)
+# `pulse` Skill (Blood `v0.0.30` / `pulse v0.3.1`)
 
 `pulse` is a minimal, ultra-low-overhead, **Post-Quantum-by-default** HTTP framework for Blood over official `pkg/http`. Everything lives in the single namespace `pulse` with **zero `std.Unsafe`** and **zero FFI**.
 
@@ -14,7 +14,7 @@ Add `http` and `pulse` via CLI:
 ```bash
 blood new my_api && cd my_api
 blood pkg add http
-blood pkg add github:simonepelosi/pulse@v0.3.0
+blood pkg add github:simonepelosi/pulse@v0.3.1
 blood pkg lock
 ```
 
@@ -28,7 +28,7 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep {
             name: "pulse"
-            source: .Git { url: "https://github.com/simonepelosi/pulse.git", tag: "v0.3.0" }
+            source: .Git { url: "https://github.com/simonepelosi/pulse.git", tag: "v0.3.1" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
