@@ -441,7 +441,6 @@ pub fn App.start_tls(
 
 priv linear struct PulseShard {
     shard_id: u64
-    listener: i32
     reactor: http.Reactor
 }
 
@@ -457,6 +456,7 @@ priv fn pulse_wake_all(wakes: std.sync.Channel<std.sys.Waker>) {
 
 priv fn pulse_shard_loop(
     move shard: PulseShard,
+    listener: std.os.BorrowedFd,
     stop: std.sync.Atomic<bool>,
     idle_poll_ms: u64,
     wakes: std.sync.Channel<std.sys.Waker>,
@@ -464,7 +464,7 @@ priv fn pulse_shard_loop(
     tok: std.tasks.CancelToken,
     make_handler: |u64| -> PulseHandler from {},
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let PulseShard { shard_id, listener, reactor } = move shard
+    let PulseShard { shard_id, reactor } = move shard
     let t = http.SocketTransport { listener }
     defer reactor.close_sockets(t)
     if stop.load(std.sync.Ordering.Acquire) || tok.is_cancelled() {
@@ -506,6 +506,7 @@ priv fn pulse_shard_loop(
 
 priv fn pulse_run_shards(
     remaining: u64,
+    listeners: [std.os.BorrowedFd],
     stop: std.sync.Atomic<bool>,
     idle_poll_ms: u64,
     wakes: std.sync.Channel<std.sys.Waker>,
@@ -517,7 +518,8 @@ priv fn pulse_run_shards(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if remaining == 0u64 {
         if primary.try_recv() is .Ok(shard) {
-            pulse_shard_loop(move shard, stop, idle_poll_ms, wakes, first_err, tok, make_handler)
+            let lfd = listeners[shard.shard_id]
+            pulse_shard_loop(move shard, lfd, stop, idle_poll_ms, wakes, first_err, tok, make_handler)
         }
         pulse_wake_all(wakes)
         return
@@ -525,11 +527,13 @@ priv fn pulse_run_shards(
     scope {
         let job: std.tasks.Task<(), std.tasks.NoError> = fork {
             if workers.try_recv() is .Ok(shard) {
-                pulse_shard_loop(move shard, stop, idle_poll_ms, wakes, first_err, tok, make_handler)
+                let lfd = listeners[shard.shard_id]
+                pulse_shard_loop(move shard, lfd, stop, idle_poll_ms, wakes, first_err, tok, make_handler)
             }
         }
         pulse_run_shards(
             remaining - 1u64,
+            listeners,
             stop,
             idle_poll_ms,
             wakes,
@@ -577,9 +581,9 @@ pub fn start_sharded_until(
                 pulse_wake_all(wakes)
                 break false
             }
-            let lraw = listeners[i].raw_fd()
+            let lfd = listeners[i]
             let r = try {
-                http.Reactor.open(http.Config {}, lraw, max_conns)?
+                http.Reactor.open(http.Config {}, lfd.raw_fd(), max_conns)?
             } catch {
                 err => {
                     let _ = first_err.try_send(move err)
@@ -593,7 +597,7 @@ pub fn start_sharded_until(
                 r.waker()?
             } catch {
                 err => {
-                    let t = http.SocketTransport { listener: lraw }
+                    let t = http.SocketTransport { listener: lfd }
                     r.close_sockets(t)
                     let _ = first_err.try_send(move err)
                     stop.store(true, std.sync.Ordering.Release)
@@ -606,13 +610,13 @@ pub fn start_sharded_until(
                 .Ok(()) => {},
                 .Err(.Full { item }) | .Err(.Closed { item }) => {
                     item.release()
-                    let t = http.SocketTransport { listener: lraw }
+                    let t = http.SocketTransport { listener: lfd }
                     r.close_sockets(t)
                     pulse_wake_all(wakes)
                     break false
                 },
             }
-            let prepared = PulseShard { shard_id: i, listener: lraw, reactor: move r }
+            let prepared = PulseShard { shard_id: i, reactor: move r }
             let send_res = if i == 0u64 {
                 primary.try_send(move prepared)
             } else {
@@ -621,8 +625,8 @@ pub fn start_sharded_until(
             match move send_res {
                 .Ok(()) => {},
                 .Err(.Full { item }) | .Err(.Closed { item }) => {
-                    let PulseShard { shard_id: _, listener, reactor } = move item
-                    let t = http.SocketTransport { listener }
+                    let PulseShard { shard_id: _, reactor } = move item
+                    let t = http.SocketTransport { listener: lfd }
                     reactor.close_sockets(t)
                     pulse_wake_all(wakes)
                     break false
@@ -634,6 +638,7 @@ pub fn start_sharded_until(
         if ok {
             pulse_run_shards(
                 count - 1u64,
+                listeners,
                 stop,
                 cfg.idle_poll_ms,
                 wakes,
@@ -646,13 +651,13 @@ pub fn start_sharded_until(
         }
     }
     primary.close_drain(|move s: PulseShard| {
-        let PulseShard { shard_id: _, listener, reactor } = move s
-        let t = http.SocketTransport { listener }
+        let PulseShard { shard_id, reactor } = move s
+        let t = http.SocketTransport { listener: listeners[shard_id] }
         reactor.close_sockets(t)
     })
     workers.close_drain(|move s: PulseShard| {
-        let PulseShard { shard_id: _, listener, reactor } = move s
-        let t = http.SocketTransport { listener }
+        let PulseShard { shard_id, reactor } = move s
+        let t = http.SocketTransport { listener: listeners[shard_id] }
         reactor.close_sockets(t)
     })
     wakes.close_drain(|move w: std.sys.Waker| { w.release() })

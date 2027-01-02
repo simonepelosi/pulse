@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Blood `v0.0.30` Upgrade:** Updated toolchain, CI matrix, GitHub Pages workflow, `Dockerfile` (installing `clang-19` / `lld-19` on `debian:bookworm-slim` for the AArch64 Clang 18+ floor), SHA-256 installer, locked dependencies (`html`, `http`, `schedule`, `tls`, `tls.io` at `c28f09053cb2`), and `pulse.start_sharded_until` internal `http.SocketTransport` handling to pass `std.os.BorrowedFd` (Blood `v0.0.29`+).
+
 ## [0.3.0] - 2026-12-30
 
 **Blood `v0.0.28`** compatibility and **pluggable `tls.Tls` capability** release — preserving **zero `std.Unsafe`, zero FFI, zero traps, `0` lint findings, `0` dead private defs, and 100.0% symbol & line coverage (`657/657` symbols, `7,306/7,306` lines)**.
