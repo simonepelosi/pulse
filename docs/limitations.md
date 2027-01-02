@@ -1,6 +1,6 @@
-# Known Blood Pre-Alpha (`v0.0.28`) Limitations & Workarounds
+# Known Blood Pre-Alpha (`v0.0.30`) Limitations & Workarounds
 
-This document tracks genuine compiler or standard library constraints observed while building `pulse` on Blood `v0.0.28`, along with the idiomatic workarounds adopted.
+This document tracks genuine compiler or standard library constraints observed while building `pulse` on Blood `v0.0.30`, along with the idiomatic workarounds adopted.
 
 ## 1. Stored Function Pointers (`fn(...)`) Cannot Capture, Declare `needs`/`fails`, or Carry `from {}`
 - **Observed compiler diagnostics:**

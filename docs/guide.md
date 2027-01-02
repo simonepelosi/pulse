@@ -1,6 +1,6 @@
 # `pulse` Developer Guide
 
-A complete, practical manual covering every API and idiom in `pulse`. All code snippets are verified against **Blood `v0.0.28`**.
+A complete, practical manual covering every API and idiom in `pulse`. All code snippets are verified against **Blood `v0.0.30`**.
 
 ---
 
